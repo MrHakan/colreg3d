@@ -29,17 +29,25 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Syntax-check every module
-        run: |
-          for f in js/*.js sw.js; do
-            echo "checking $f"
-            node --check "$f"
-          done
+      - name: Check syntax, rule geometry, offline shell, and regression tests
+        run: npm run check
 
-      - name: Verify rule data, arc geometry and offline shell
-        # Blocks the deploy on a bad rule citation, a broken arc boundary, a
-        # misclassified encounter, or a precache entry that no longer exists.
-        run: node .github/scripts/verify.mjs
+      - name: Install browser test dependency
+        run: npm ci --ignore-scripts
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Verify browser flows and offline updates
+        run: npm run test:browser
+
+      - name: Retain browser screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-screenshots
+          path: test-results/
+          if-no-files-found: ignore
 
       - name: Enable GitHub Pages
         # This deliberately lives in `verify`, not in `deploy`. A job that

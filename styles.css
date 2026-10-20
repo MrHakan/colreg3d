@@ -910,7 +910,7 @@ code {
 }
 
 /* Tablets (portrait ≈768–1023px): stack viewport over panels. Minimum
-   supported width is 768px, per the spec. */
+   widths are handled by the phone layout below. */
 @media (max-width: 1023px) {
   .stage {
     grid-template-columns: 1fr;
@@ -928,8 +928,42 @@ code {
   .viewtool { padding: 0 12px; }
 }
 
+/* Phones: keep the header and both panels inside the viewport. */
+@media (max-width: 600px) {
+  :root { --h-topbar: 106px; }
+  .app { min-width: 0; width: 100%; }
+  .topbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: 44px 44px;
+    gap: 4px 8px;
+    padding: 6px 12px;
+    min-width: 0;
+  }
+  .topbar__brand { gap: 8px; grid-column: 1; grid-row: 1; }
+  .brand__text strong { font-size: 12px; }
+  .brand__text small { display: none; }
+  .topbar__tools { gap: 4px; grid-column: 2; grid-row: 1; }
+  .tool { min-width: 36px; padding: 0 10px; }
+  .net-badge { padding: 0 8px; }
+  #net-badge-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .modes { grid-column: 1 / -1; grid-row: 2; margin: 0; }
+  .modes__list { justify-content: space-between; }
+  .mode { flex: 1; justify-content: center; min-height: 36px; padding: 6px 10px; }
+  .stage { min-width: 0; padding: 8px; gap: 8px; grid-template-rows: minmax(220px, 38dvh) minmax(0, 1fr); }
+  .panels { min-width: 0; flex-direction: column; overflow-x: hidden; overflow-y: auto; }
+  .panel, .panel--grow { flex: 0 0 auto; min-width: 0; }
+  .panel__body { overflow-y: visible; }
+  .aspect { max-width: calc(100% - 24px); }
+  .kv__row { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); }
+  .kv__row dd { overflow-wrap: anywhere; }
+  .lightlist__row { grid-template-columns: 12px minmax(0, 1fr) auto; }
+  .toasts { left: 12px; right: 12px; }
+  .toast { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+}
+
 /* Short screens: give the 3D view priority. */
-@media (max-height: 620px) {
+@media (max-height: 620px) and (min-width: 601px) {
   :root { --h-topbar: 50px; }
   .aspect__rose { width: 66px; height: 66px; }
   .aspect__value { font-size: 22px; }
@@ -938,8 +972,8 @@ code {
 /* Coarse pointers: enlarge hit targets to ≥44px where it matters. */
 @media (pointer: coarse) {
   .btn, .field__input { height: 44px; }
-  .viewtool, .tool { height: 40px; }
-  .chip { height: 34px; }
+  .viewtool, .tool { height: 44px; }
+  .chip { min-height: 44px; }
   .answer { padding: var(--s-4); }
 }
 

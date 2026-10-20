@@ -1,6 +1,6 @@
 /* ==========================================================================
    COLREG 3D — Rule database loader
-   STATUS: loader + validation skeleton. The full dataset lands in STEP 4.
+   Invalid documents are rejected before they reach the catalogue or quiz.
 
    Keeping fetch + validation here (rather than inline in main.js) means the
    quiz and the simulator consume one already-checked structure, and a
@@ -15,12 +15,13 @@ const DATA_URL = './data/colreg-rules.json';
   validator below, which fails loudly rather than silently drawing a light on
   a made-up arc.
 */
-const ARC_NAMES = new Set(['MASTHEAD', 'SIDELIGHT', 'STERNLIGHT', 'TOWING', 'ALL_ROUND']);
-const CENTRE_NAMES = new Set([
-  'MASTHEAD', 'SIDELIGHT_STBD', 'SIDELIGHT_PORT', 'STERNLIGHT', 'TOWING', 'ALL_ROUND'
-]);
+import { ARCS, ARC_CENTRES } from './navigation.js';
+const ARC_NAMES = new Set(Object.keys(ARCS));
+const CENTRE_NAMES = new Set(Object.keys(ARC_CENTRES));
 const COLOURS = new Set(['white', 'red', 'green', 'yellow', 'blue']);
-const SHAPES = new Set(['ball', 'cone', 'diamond', 'cylinder']);
+const SHAPES = new Set(['ball', 'cone', 'diamond', 'cylinder', 'flag-a']);
+const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const text = (value) => typeof value === 'string' && value.trim().length > 0;
 
 /**
  * Structural and referential check over the whole document.
@@ -33,65 +34,58 @@ const SHAPES = new Set(['ball', 'cone', 'diamond', 'cylinder']);
  */
 export function validate(doc) {
   const problems = [];
-
-  if (!doc || typeof doc !== 'object') {
-    problems.push('document is not an object');
-    return problems;
-  }
-  if (typeof doc.schemaVersion !== 'number') problems.push('missing numeric "schemaVersion"');
-  if (!Array.isArray(doc.entries)) {
-    problems.push('missing "entries" array');
-    return problems;
-  }
-
+  if (!object(doc)) return ['document is not an object'];
+  if (doc.schemaVersion !== 1) problems.push('unsupported schemaVersion (expected 1)');
+  if (!Array.isArray(doc.entries)) return [...problems, 'missing "entries" array'];
+  if (!doc.entries.length) problems.push('entries must not be empty');
+  const ids = new Set(doc.entries.filter(object).map((entry) => entry.id).filter(text));
   const seen = new Set();
-
   doc.entries.forEach((entry, i) => {
-    const where = `entries[${i}] (${entry?.id ?? 'no id'})`;
-
-    if (!entry.id) problems.push(`${where}: missing "id"`);
-    else if (seen.has(entry.id)) problems.push(`${where}: duplicate id`);
+    const where = `entries[${i}]`;
+    const fail = (message) => problems.push(`${where}: ${message}`);
+    if (!object(entry)) { fail('entry is not an object'); return; }
+    if (!text(entry.id)) fail('missing string id');
+    else if (seen.has(entry.id)) fail(`duplicate id ${entry.id}`);
     else seen.add(entry.id);
-
-    if (!entry.name) problems.push(`${where}: missing "name"`);
-    if (!entry.rule?.citation) problems.push(`${where}: missing "rule.citation"`);
-    if (!entry.rule?.number) problems.push(`${where}: missing "rule.number"`);
-
-    if (!Array.isArray(entry.lights)) {
-      problems.push(`${where}: missing "lights" array`);
-    } else if (entry.lights.length === 0) {
-      problems.push(`${where}: has no lights`);
-    } else {
-      entry.lights.forEach((l, j) => {
-        const lw = `${where}.lights[${j}] (${l?.id ?? 'no id'})`;
-        if (!l.id) problems.push(`${lw}: missing "id"`);
-        if (!COLOURS.has(l.colour)) problems.push(`${lw}: unknown colour "${l.colour}"`);
-        if (typeof l.arc !== 'number' && !ARC_NAMES.has(l.arc)) {
-          problems.push(`${lw}: unknown arc "${l.arc}"`);
-        }
-        if (l.arcCentre !== undefined &&
-            typeof l.arcCentre !== 'number' && !CENTRE_NAMES.has(l.arcCentre)) {
-          problems.push(`${lw}: unknown arcCentre "${l.arcCentre}"`);
-        }
-        if (!l.rule) problems.push(`${lw}: missing "rule" citation`);
+    if (!text(entry.name)) fail('missing string name');
+    for (const key of ['summary', 'category', 'status'])
+      if (entry[key] !== undefined && typeof entry[key] !== 'string') fail(`${key} must be a string`);
+    if (!text(entry.rule?.citation)) fail('missing rule.citation');
+    if (!/^(2[3-9]|30|31)$/.test(String(entry.rule?.number))) fail('invalid rule.number');
+    if (!Array.isArray(entry.lights) || !entry.lights.length) fail('missing non-empty lights array');
+    else {
+      const lightIds = new Set();
+      entry.lights.forEach((light, j) => {
+        if (!object(light)) { fail(`lights[${j}] is not an object`); return; }
+        const label = `lights[${j}]`;
+        for (const key of ['label', 'position'])
+          if (light[key] !== undefined && typeof light[key] !== 'string') fail(`${label}: ${key} must be a string`);
+        if (!text(light.id) || lightIds.has(light.id)) fail(`${label}: missing or duplicate id`);
+        lightIds.add(light.id);
+        if (!COLOURS.has(light.colour)) fail(`${label}: unknown colour`);
+        if (!(ARC_NAMES.has(light.arc) || (Number.isFinite(light.arc) && light.arc > 0 && light.arc <= 360)))
+          fail(`${label}: invalid arc`);
+        if (light.arcCentre !== undefined && !(CENTRE_NAMES.has(light.arcCentre) || Number.isFinite(light.arcCentre)))
+          fail(`${label}: invalid arcCentre`);
+        if (light.flashing !== undefined && typeof light.flashing !== 'boolean') fail(`${label}: flashing must be boolean`);
+        if (!text(light.rule)) fail(`${label}: missing rule citation`);
       });
     }
-
-    (entry.dayShapes || []).forEach((s, j) => {
-      if (!SHAPES.has(s.shape)) {
-        problems.push(`${where}.dayShapes[${j}]: unknown shape "${s.shape}"`);
-      }
-      if (!s.rule) problems.push(`${where}.dayShapes[${j}]: missing "rule" citation`);
+    if (!Array.isArray(entry.dayShapes)) fail('missing dayShapes array');
+    else entry.dayShapes.forEach((shape, j) => {
+      if (!object(shape)) { fail(`dayShapes[${j}] is not an object`); return; }
+      if (shape.arrangement !== undefined && typeof shape.arrangement !== 'string') fail(`dayShapes[${j}]: arrangement must be a string`);
+      if (!SHAPES.has(shape.shape)) fail(`dayShapes[${j}]: unknown shape`);
+      if (!Number.isInteger(shape.count) || shape.count < 1 || shape.count > 3) fail(`dayShapes[${j}]: invalid count`);
+      if (!text(shape.rule)) fail(`dayShapes[${j}]: missing rule citation`);
     });
-
-    // Cross-references used by the quiz to build plausible distractors.
-    (entry.quizHints?.commonConfusions || []).forEach((ref) => {
-      if (!doc.entries.some((e) => e.id === ref)) {
-        problems.push(`${where}: quizHints.commonConfusions → unknown id "${ref}"`);
-      }
-    });
+    if (entry.quizHints !== undefined && !object(entry.quizHints)) fail('quizHints must be an object');
+    const refs = entry.quizHints?.commonConfusions;
+    if (refs !== undefined && !Array.isArray(refs)) fail('commonConfusions must be an array');
+    else for (const ref of refs ?? []) {
+      if (!ids.has(ref)) fail(`commonConfusions: unknown id ${ref}`);
+    }
   });
-
   return problems;
 }
 
@@ -112,7 +106,10 @@ export async function loadColregData() {
   }
 
   const problems = validate(doc);
-  if (problems.length) console.warn('[colreg-data] validation:', problems);
+  if (problems.length) {
+    console.error('[colreg-data] validation:', problems);
+    return { pending: true, schemaVersion: doc.schemaVersion ?? 0, entries: [], byRule: new Map(), problems };
+  }
 
   const byRule = new Map();
   for (const entry of doc.entries || []) {

@@ -1,0 +1,147 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { validate, loadColregData } from '../js/colreg-data.js';
+import { loadPreferences, loadProgress, readStored, writeStored, PROGRESS_KEY } from '../js/storage.js';
+import { ARCS, ARC_CENTRES, inSector, resolveLight } from '../js/navigation.js';
+import { classifyEncounter } from '../js/encounter.js';
+import { createQuestion, lightSignature } from '../js/quiz-core.js';
+import { toSceneConfig, dayShapeLayout, buildDayShape } from '../js/lights.js';
+import { formatTime } from '../js/simulator.js';
+import * as THREE from '../vendor/three/three.module.min.js';
+const doc = JSON.parse(readFileSync(new URL('../data/colreg-rules.json', import.meta.url)));
+const memory = (value) => ({ getItem: () => JSON.stringify(value), setItem() {} });
+const encounter = (values) => classifyEncounter({ range: 600, relBearing: 0, targetHeading: 180, targetSpeed: 12, ...values });
+
+test('validation reports arbitrary malformed documents without throwing', () => {
+  for (const value of [null, [], {}, { entries: null }, { entries: [null, [], 7, 'bad'] }])
+    assert.ok(validate(value).length);
+  assert.deepEqual(validate(doc), []);
+  for (const mutate of [
+    (entry) => { entry.lights = [null]; },
+    (entry) => { entry.dayShapes = {}; },
+    (entry) => { entry.lights[0].label = 123; },
+    (entry) => { entry.quizHints = []; },
+    (entry) => { entry.dayShapes = [{ shape: 'ball', count: 1, rule: 'Rule 30', arrangement: 42 }]; },
+    (entry) => { entry.dayShapes = [null]; },
+    (entry) => { entry.lights[0].arc = -1; },
+    (entry) => { entry.lights[0].arc = Infinity; },
+    (entry) => { entry.lights[0].arcCentre = NaN; },
+    (entry) => { entry.lights.push(entry.lights[0]); },
+    (entry) => { entry.quizHints.commonConfusions = {}; },
+    (entry) => { entry.quizHints.commonConfusions = ['missing']; },
+    (entry) => { entry.dayShapes = [{ shape: 'ball', count: 0 }]; }
+  ]) {
+    const copy = structuredClone(doc); mutate(copy.entries[0]);
+    assert.ok(validate(copy).length);
+  }
+});
+
+test('the loader rejects invalid data rather than handing it to a quiz', async () => {
+  const fetch = globalThis.fetch;
+  const error = console.error;
+  try {
+    console.error = () => {};
+    globalThis.fetch = async () => new Response(JSON.stringify({ schemaVersion: 1, entries: [null] }));
+    const result = await loadColregData();
+    assert.equal(result.pending, true); assert.deepEqual(result.entries, []);
+  } finally { globalThis.fetch = fetch; console.error = error; }
+});
+
+test('preferences and progress recover from corrupt, blocked, and incompatible storage', () => {
+  for (const value of [null, [], 1, 'bad', { perRule: null }, { perRule: [null] }]) {
+    assert.equal(loadPreferences(memory(value)).mode, 'learn');
+    assert.ok(loadProgress(memory(value)).perRule);
+  }
+  const blocked = { getItem() { throw new Error('blocked'); }, setItem() { throw new Error('blocked'); } };
+  assert.deepEqual(readStored('x', blocked), {});
+  assert.equal(writeStored('x', {}, blocked), false);
+  assert.equal(loadPreferences(blocked).daylight, 'night');
+  const bad = memory({ mode: 'broken', shapes: 'false', answered: -2, correct: 999,
+    best: '1000', perRule: { 27: { seen: 5, missed: 100 }, bad: null } });
+  assert.equal(loadPreferences(bad).shapes, false);
+  assert.equal(loadProgress(bad).correct, 0);
+  assert.deepEqual(loadProgress(bad).perRule, { 27: { seen: 5, missed: 5 } });
+  assert.equal(PROGRESS_KEY, 'colreg3d:quiz'); // retain existing learner progress
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  try {
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('SecurityError'); } });
+    assert.equal(loadPreferences().mode, 'learn'); assert.equal(writeStored('x', {}), false);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'localStorage', descriptor); else delete globalThis.localStorage;
+  }
+});
+
+test('every configuration uses the same arc resolver in renderer and quiz', () => {
+  for (const entry of doc.entries) {
+    const config = toSceneConfig(entry);
+    entry.lights.forEach((light, index) => {
+      const resolved = resolveLight(light);
+      assert.equal(config.lights[index].arc, resolved.arc);
+      assert.equal(config.lights[index].centre, resolved.centre);
+      assert.equal(config.lights[index].flashing, light.flashing === true);
+      for (let bearing = 0; bearing < 360; bearing += 0.5)
+        assert.equal(inSector(light, bearing), inSector(config.lights[index], bearing));
+    });
+  }
+  assert.equal(ARCS.SIDELIGHT, 112.5); assert.equal(ARC_CENTRES.SIDELIGHT_STBD, 56.25);
+});
+
+test('6,000 seeded questions have one answer, unique labels, and distinguishable night signals', () => {
+  let seed = 123456;
+  const random = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 2 ** 32; };
+  for (const mode of ['A', 'B', 'C']) for (let i = 0; i < 2000; i++) {
+    const question = createQuestion(mode, doc.entries, { random });
+    assert.equal(question.options.length, 4);
+    assert.equal(question.options.filter((option) => option.id === question.correctId).length, 1);
+    assert.equal(new Set(question.options.map((option) => option.text)).size, 4);
+    if (mode === 'A') {
+      const correct = lightSignature(question.entry, question.bearing);
+      for (const option of question.options.filter((option) => option.id !== question.correctId))
+        assert.notEqual(lightSignature(option.entry, question.bearing), correct);
+    }
+  }
+});
+
+test('encounter geometry is rotation-invariant and rejects impossible inputs', () => {
+  for (const values of [{ range: 0 }, { targetSpeed: -1 }, { ownSpeed: NaN }, { relBearing: Infinity }])
+    assert.throws(() => encounter(values));
+  const baseline = encounter({ relBearing: 55, targetHeading: 300 });
+  for (let rotation = 0; rotation < 360; rotation += 5) {
+    const rotated = encounter({ relBearing: 55, ownHeading: rotation, targetHeading: 300 + rotation });
+    assert.equal(rotated.rule, baseline.rule);
+    assert.ok(Math.abs(rotated.cpa - baseline.cpa) < 1e-9);
+    assert.ok(Math.abs(rotated.tcpa - baseline.tcpa) < 1e-9);
+  }
+  assert.equal(encounter({ targetHeading: 0 }).situation, 'Range steady');
+});
+
+test('overtaking follows relative motion, including equal-speed converging courses', () => {
+  const result = encounter({ relBearing: 0, targetHeading: 30, targetSpeed: 12 });
+  assert.equal(result.rule, 'Rule 13(a)'); assert.equal(result.ownRole, 'giveway');
+  const boundary = encounter({ relBearing: 0, targetHeading: 67.5, targetSpeed: 6 });
+  assert.equal(boundary.rule, 'Rule 13(c)');
+  assert.equal(encounter({ relBearing: 180, targetHeading: 180 }).rule, 'Rule 7');
+});
+
+test('day-shape geometry faces and mounts the prescribed signals', () => {
+  const pair = dayShapeLayout({ shape: 'cone', count: 2, arrangement: 'apexes-together' });
+  assert.equal(pair[0].rotation, Math.PI); assert.equal(pair[1].rotation, 0);
+  assert.ok(Math.abs(pair[0].position[1] - pair[1].position[1] - 2.2) < 1e-9);
+  assert.equal(dayShapeLayout({ shape: 'cone', count: 1, arrangement: 'apex downwards' })[0].rotation, Math.PI);
+  const mine = doc.entries.find((entry) => entry.id === 'mine-clearance');
+  const layout = dayShapeLayout(mine.dayShapes[0]);
+  assert.ok(layout[1].position[0] > 0 && layout[2].position[0] < 0);
+  assert.equal(layout[1].position[1], layout[2].position[1]);
+  const diamond = buildDayShape(THREE, { shape: 'diamond', count: 1 }, 1);
+  const bounds = new THREE.Box3().setFromObject(diamond);
+  assert.ok(Math.abs(bounds.getCenter(new THREE.Vector3()).y - dayShapeLayout({ count: 1 }, 1)[0].position[1]) < 1e-5);
+  const diving = doc.entries.find((entry) => entry.rule.citation === 'Rule 27(e)');
+  assert.equal(diving.dayShapes[0].shape, 'flag-a');
+  assert.equal(buildDayShape(THREE, diving.dayShapes[0], 0).children[0].children.length, 2);
+});
+
+test('TCPA display rounds minutes without printing 60 seconds', () => {
+  assert.equal(formatTime(59.6), '1m 00s'); assert.equal(formatTime(119.6), '2m 00s');
+  assert.equal(formatTime(Infinity), '—');
+});

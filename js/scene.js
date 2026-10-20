@@ -1,5 +1,5 @@
 /* ==========================================================================
-   COLREG 3D — 3D scene & render engine  (STEP 2)
+   COLREG 3D — 3D scene & render engine
    --------------------------------------------------------------------------
    Three.js r185 (three@0.185.1). See the import map in index.html.
 
@@ -17,10 +17,10 @@
      water 128×128 grid ......... 32 768   (64×64 = 8 192 in Lite FX)
      sky dome 24×16 ..............   768
      stars ...................... points, no triangles
-     vessel + light cones ....... ~12 000  (STEP 3)
-     leaves headroom for the simulator's second vessel (STEP 6).
+     vessel + light cones ....... ~12 000
+     leaves headroom for the simulator's second vessel.
 
-   Three.js is imported DYNAMICALLY so that a blocked or cold CDN degrades to
+   Three.js is imported DYNAMICALLY so that a missing asset or unsupported GPU degrades to
    "3D unavailable" instead of taking the whole application down with it —
    the catalogue, the rule text and the quiz still work without WebGL.
    ========================================================================== */
@@ -246,35 +246,24 @@ export async function initScene(ctx) {
   const { host, bus, prefs } = ctx;
   if (!host) return { pending: true, dispose() {} };
 
-  let THREE, OrbitControls;
+  const lite = prefs?.perf === 'lite';
+  let THREE, OrbitControls, renderer;
   try {
     ({ THREE, OrbitControls } = await loadThree());
+    renderer = new THREE.WebGLRenderer({ antialias: !lite, powerPreference: 'high-performance', stencil: false });
   } catch (err) {
-    console.error('[scene] Three.js failed to load', err);
-    host.innerHTML =
-      '<div class="placeholder" style="position:absolute;left:50%;top:50%;' +
-      'transform:translate(-50%,-50%);max-width:min(400px,78%);text-align:center">' +
-      '<p><strong>3D view unavailable</strong></p>' +
-      '<p>Three.js could not be loaded. Connect once to complete the offline ' +
-      'install — the catalogue and quiz still work.</p></div>';
-    return { pending: true, failed: true, dispose() { host.innerHTML = ''; } };
+    console.warn('[scene] 3D unavailable', err);
+    host.innerHTML = '<div class="placeholder" style="padding:2rem;max-width:400px">' +
+      '<p><strong>3D view unavailable</strong></p><p>Your browser could not initialise WebGL. ' +
+      'The vessel catalogue and text quiz modes remain available.</p></div>';
+    return { pending: true, failed: true, dispose() { host.replaceChildren(); } };
   }
-
-  host.innerHTML = '';
-
-  /* ── Renderer ── */
-  const lite = prefs?.perf === 'lite';
-  const renderer = new THREE.WebGLRenderer({
-    antialias: !lite,
-    powerPreference: 'high-performance',
-    stencil: false
-  });
+  host.replaceChildren(renderer.domElement);
   renderer.setPixelRatio(lite ? 1 : Math.min(devicePixelRatio, 2));
   renderer.setSize(host.clientWidth || 1, host.clientHeight || 1, false);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.0;
-  host.append(renderer.domElement);
 
   /* ── Scene graph ── */
   const scene = new THREE.Scene();
@@ -286,7 +275,7 @@ export async function initScene(ctx) {
   const vesselAnchor = new THREE.Group();
   scene.add(vesselAnchor);
 
-  /** Second vessel for the encounter simulator (STEP 6). */
+  /** Second vessel for the encounter simulator. */
   const targetAnchor = new THREE.Group();
   targetAnchor.visible = false;
   scene.add(targetAnchor);
@@ -522,8 +511,9 @@ export async function initScene(ctx) {
   // Reused each frame — no per-frame allocation in the hot path.
   const frameInfo = { dt: 0, elapsed: 0, bearing: 0, range: 0, fps: 0 };
 
+  const events = new AbortController();
   renderer.setAnimationLoop(() => {
-    if (!running) return;
+    if (!running || document.hidden) { clock.getDelta(); return; }
 
     const dt = Math.min(clock.getDelta(), 0.1);
     const elapsed = clock.elapsedTime;
@@ -584,13 +574,14 @@ export async function initScene(ctx) {
     resize();
   }
 
-  bus?.addEventListener('scene:daylight', (e) => setDaylight(e.detail.daylight));
-  bus?.addEventListener('scene:perf', (e) => setPerf(e.detail.perf));
-  bus?.addEventListener('camera:reset', () => resetCamera());
+  bus?.addEventListener('scene:daylight', (e) => setDaylight(e.detail.daylight), { signal: events.signal });
+  bus?.addEventListener('scene:perf', (e) => setPerf(e.detail.perf), { signal: events.signal });
+  bus?.addEventListener('camera:reset', () => resetCamera(), { signal: events.signal });
 
   /* ── Teardown ── */
   function dispose() {
     running = false;
+    events.abort();
     renderer.setAnimationLoop(null);
     ro.disconnect();
     controls.dispose();

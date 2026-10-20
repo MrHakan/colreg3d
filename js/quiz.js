@@ -1,5 +1,5 @@
 /* ==========================================================================
-   COLREG 3D — Quiz engine  (STEP 5)
+   COLREG 3D — Quiz engine
    --------------------------------------------------------------------------
    Three question modes, all generated from data/colreg-rules.json rather than
    from a fixed question bank, so adding a configuration to the data adds
@@ -20,7 +20,9 @@
    Progress panel can flag weak areas.
    ========================================================================== */
 
-const STORE_KEY = 'colreg3d:quiz';
+import { emptyProgress, loadProgress, writeStored, PROGRESS_KEY } from './storage.js';
+import { inSector } from './navigation.js';
+import { createQuestion, describeShapes, phraseLight, describeLights } from './quiz-core.js';
 
 const MODE_LABELS = {
   A: 'Mode A · Identify the aspect',
@@ -37,66 +39,6 @@ const multiplierFor = (streak) => Math.min(MAX_MULTIPLIER, 1 + streak * 0.2);
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
-
-const rnd = (n) => Math.floor(Math.random() * n);
-const pick = (arr) => arr[rnd(arr.length)];
-
-function shuffle(arr) {
-  const a = [...arr];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = rnd(i + 1);
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
-}
-
-/* ── Persistence ───────────────────────────────────────────────────────── */
-
-const emptyProgress = () => ({
-  best: 0, answered: 0, correct: 0, bestStreak: 0,
-  perRule: {}          // { "27": { seen, missed } }
-});
-
-function loadProgress() {
-  try {
-    return { ...emptyProgress(), ...JSON.parse(localStorage.getItem(STORE_KEY) || '{}') };
-  } catch {
-    return emptyProgress();
-  }
-}
-
-function saveProgress(p) {
-  try {
-    localStorage.setItem(STORE_KEY, JSON.stringify(p));
-  } catch {
-    /* quota or private mode — the session still works, it just won't persist */
-  }
-}
-
-/* ── Day-shape phrasing, shared by modes B and the explanations ────────── */
-
-function describeShapes(entry) {
-  const shapes = entry.dayShapes || [];
-  if (!shapes.length) return 'No day shapes required';
-
-  return shapes.map((s) => {
-    const n = s.count > 1 ? `${s.count} ` : 'a ';
-    const plural = s.count > 1 ? 's' : '';
-    const name = `${n}${s.shape}${plural}`;
-    return s.arrangement ? `${name} (${s.arrangement})` : name;
-  }).join(', ');
-}
-
-/* Most labels already name their colour ("All-round red (upper)"), so only
-   prefix it when they don't — otherwise the prompt reads "red all-round red". */
-function phraseLight(l) {
-  const label = (l.label ?? l.id).toLowerCase();
-  return label.includes(l.colour) ? label : `${l.colour} ${label}`;
-}
-
-function describeLights(entry) {
-  return (entry.lights || []).map(phraseLight).join(', ');
-}
 
 /* ── Entry point ───────────────────────────────────────────────────────── */
 
@@ -127,130 +69,15 @@ export async function initQuiz(ctx) {
   const entries = data.entries;
 
   let progress = loadProgress();
-  let mode = 'A';
+  const hasScene = scene && !scene.pending && !scene.failed;
+  let mode = ['A', 'B', 'C'].includes(ctx.initialMode) ? ctx.initialMode : 'A';
+  if (!hasScene && mode === 'A') mode = 'B';
   let score = 0;
   let streak = 0;
   let questionNo = 0;
   let current = null;      // the live question
   let selected = null;     // index of the chosen answer
   let answered = false;
-
-  /* ── Question builders ─────────────────────────────────────────────── */
-
-  /**
-   * Chooses distractors: confusable configurations first, then random padding.
-   * @returns {object[]} `count` entries, excluding `correct`
-   */
-  function distractorsFor(correct, count, pool = entries) {
-    const out = [];
-    const seen = new Set([correct.id]);
-
-    for (const id of correct.quizHints?.commonConfusions ?? []) {
-      if (out.length >= count) break;
-      const e = pool.find((x) => x.id === id);
-      if (e && !seen.has(e.id)) { out.push(e); seen.add(e.id); }
-    }
-
-    const rest = shuffle(pool.filter((e) => !seen.has(e.id)));
-    while (out.length < count && rest.length) {
-      const e = rest.pop();
-      out.push(e); seen.add(e.id);
-    }
-    return out;
-  }
-
-  /** Mode A — identify her from a random aspect. */
-  function buildModeA() {
-    const correct = pick(entries);
-    const bearing = rnd(360);
-    const range = 70 + rnd(140);
-
-    const options = shuffle([correct, ...distractorsFor(correct, 3)]);
-
-    return {
-      mode: 'A',
-      entry: correct,
-      bearing,
-      range,
-      prompt: 'You are viewing this vessel from the bearing shown on the aspect meter. ' +
-              'What is she, and what is her status?',
-      options: options.map((e) => ({ id: e.id, text: e.name, entry: e })),
-      correctId: correct.id,
-      explain: (chosen) => explainIdentity(correct, chosen, bearing),
-      highlight: () => (correct.lights || []).map((l) => l.id)
-    };
-  }
-
-  /** Mode B — night display in, daytime shapes out. */
-  function buildModeB() {
-    // Only ask about configurations whose day signal is distinctive.
-    const withShapes = entries.filter((e) => (e.dayShapes || []).length);
-    const correct = pick(withShapes.length ? withShapes : entries);
-
-    const pool = distractorsFor(correct, 3);
-    const texts = new Set([describeShapes(correct)]);
-    const options = [{ id: correct.id, text: describeShapes(correct), entry: correct }];
-
-    for (const e of pool) {
-      const t = describeShapes(e);
-      if (texts.has(t)) continue;        // never offer two identical answers
-      texts.add(t);
-      options.push({ id: e.id, text: t, entry: e });
-    }
-
-    // If confusables shared a day signal, pad from anywhere that differs.
-    for (const e of shuffle(entries)) {
-      if (options.length >= 4) break;
-      const t = describeShapes(e);
-      if (texts.has(t)) continue;
-      texts.add(t);
-      options.push({ id: e.id, text: t, entry: e });
-    }
-
-    return {
-      mode: 'B',
-      entry: correct,
-      bearing: 20 + rnd(320),
-      range: 80 + rnd(90),
-      prompt: `She is showing: ${describeLights(correct)}. ` +
-              'By day, what shapes would she exhibit?',
-      options: shuffle(options),
-      correctId: correct.id,
-      explain: (chosen) => explainShapes(correct, chosen),
-      highlight: () => []
-    };
-  }
-
-  /** Mode C — scenario in, Rule number out. */
-  function buildModeC() {
-    const correct = pick(entries);
-
-    const correctRule = correct.rule.citation;
-    const texts = new Set([correctRule]);
-    const options = [{ id: correct.id, text: correctRule, entry: correct }];
-
-    for (const e of [...distractorsFor(correct, 6), ...shuffle(entries)]) {
-      if (options.length >= 4) break;
-      if (texts.has(e.rule.citation)) continue;
-      texts.add(e.rule.citation);
-      options.push({ id: e.id, text: e.rule.citation, entry: e });
-    }
-
-    return {
-      mode: 'C',
-      entry: correct,
-      bearing: rnd(360),
-      range: 80 + rnd(120),
-      prompt: `At night you observe: ${describeLights(correct)}. ` +
-              'Which Rule prescribes this display?',
-      options: shuffle(options),
-      correctId: correct.id,
-      explain: (chosen) => explainRule(correct, chosen),
-      highlight: () => (correct.lights || []).map((l) => l.id)
-    };
-  }
-
-  const builders = { A: buildModeA, B: buildModeB, C: buildModeC };
 
   /* ── Explanations ──────────────────────────────────────────────────── */
 
@@ -309,23 +136,12 @@ export async function initQuiz(ctx) {
   /** Names the lights actually inside their arcs from this bearing. */
   function visibleFromHere(entry, bearing) {
     const visible = (entry.lights || []).filter((l) => {
-      const arc = typeof l.arc === 'number' ? l.arc : ARC_LOOKUP[l.arc] ?? 360;
-      if (arc >= 360) return true;
-      const centre = CENTRE_LOOKUP[l.arcCentre] ?? 0;
-      let d = ((bearing - centre) % 360 + 360) % 360;
-      if (d > 180) d -= 360;
-      return Math.abs(d) <= arc / 2;
+      return inSector(l, bearing);
     });
 
     if (!visible.length) return 'none of her lights bear on you';
     return `you can see her ${visible.map(phraseLight).join(' and ')}`;
   }
-
-  const ARC_LOOKUP = { MASTHEAD: 225, SIDELIGHT: 112.5, STERNLIGHT: 135, TOWING: 135, ALL_ROUND: 360 };
-  const CENTRE_LOOKUP = {
-    MASTHEAD: 0, SIDELIGHT_STBD: 56.25, SIDELIGHT_PORT: 303.75,
-    STERNLIGHT: 180, TOWING: 180, ALL_ROUND: 0
-  };
 
   /* ── Rendering ─────────────────────────────────────────────────────── */
 
@@ -449,7 +265,7 @@ export async function initQuiz(ctx) {
     const rec = progress.perRule[ruleNo] ??= { seen: 0, missed: 0 };
     rec.seen += 1;
     if (!isCorrect) rec.missed += 1;
-    saveProgress(progress);
+    writeStored(PROGRESS_KEY, progress);
 
     // Mark the options
     $$('#quiz-answers .answer').forEach((btn, j) => {
@@ -496,11 +312,14 @@ export async function initQuiz(ctx) {
 
   function nextQuestion() {
     questionNo += 1;
-    current = builders[mode]();
+    current = createQuestion(mode, entries);
+    current.explain = (chosen) => mode === 'A'
+      ? explainIdentity(current.entry, chosen, current.bearing)
+      : mode === 'B' ? explainShapes(current.entry, chosen) : explainRule(current.entry, chosen);
 
     lights?.setHighlight?.([]);
     lights?.setConfiguration?.(current.entry);
-    scene?.lookFromBearing?.(current.bearing, current.range, 66 + rnd(14));
+    scene?.lookFromBearing?.(current.bearing, current.range, 72);
 
     renderQuestion();
 
@@ -509,17 +328,18 @@ export async function initQuiz(ctx) {
   }
 
   function setMode(next) {
-    if (!builders[next]) return;
+    if (!['A', 'B', 'C'].includes(next) || (!hasScene && next === 'A')) return;
     mode = next;
     $$('[data-quiz-mode]').forEach((btn) => {
       btn.setAttribute('aria-checked', String(btn.dataset.quizMode === next));
     });
+    bus?.dispatchEvent(new CustomEvent('quiz:mode', { detail: { mode } }));
     nextQuestion();
   }
 
   function resetProgress() {
     progress = emptyProgress();
-    saveProgress(progress);
+    writeStored(PROGRESS_KEY, progress);
     score = 0;
     streak = 0;
     renderScoreboard();
@@ -562,7 +382,7 @@ export async function initQuiz(ctx) {
   /* N advances, but only while the quiz is the visible mode. */
   document.addEventListener('keydown', (ev) => {
     if (document.documentElement.dataset.mode !== 'quiz') return;
-    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || document.querySelector('#help-dialog')?.open) return;
     const tag = ev.target?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || ev.target?.isContentEditable) return;
 
@@ -576,12 +396,24 @@ export async function initQuiz(ctx) {
      the Learn view is not left with a pulsing light. */
   bus?.addEventListener('mode:change', (e) => {
     if (e.detail.mode === 'quiz') {
-      if (!current) nextQuestion(); else lights?.setConfiguration?.(current.entry);
+      if (!current) nextQuestion();
+      else {
+        lights?.setConfiguration?.(current.entry);
+        scene?.lookFromBearing?.(current.bearing, current.range, 72);
+        if (answered) lights?.setHighlight?.(current.highlight());
+      }
     } else {
       lights?.setHighlight?.([]);
     }
   });
 
+  $$('[data-quiz-mode]').forEach((button) => {
+    button.setAttribute('aria-checked', String(button.dataset.quizMode === mode));
+    if (!hasScene && button.dataset.quizMode === 'A') {
+      button.disabled = true;
+      button.title = 'Aspect identification requires a working 3D view';
+    }
+  });
   renderScoreboard();
   if (document.documentElement.dataset.mode === 'quiz') nextQuestion();
 

@@ -1,0 +1,167 @@
+/** Run with a local Playwright install: npm ci; npx playwright install chromium. */
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { readFile, mkdir } from 'node:fs/promises';
+import { resolve, extname } from 'node:path';
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright');
+const root = resolve(new URL('..', import.meta.url).pathname);
+let revision = '1.2.0';
+const server = createServer(async (request, response) => {
+  try {
+    const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).replace(/^\/colreg3d/, '') || '/';
+    const path = resolve(root, `.${pathname === '/' ? '/index.html' : pathname}`);
+    if (!path.startsWith(`${root}/`)) { response.writeHead(403).end(); return; }
+    let content = await readFile(path);
+    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.2.0'", `APP_VERSION = '${revision}'`));
+    response.setHeader('Content-Type', ({ '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' })[extname(path)] || 'application/octet-stream');
+    response.setHeader('Cache-Control', 'no-store'); response.end(content);
+  } catch { response.writeHead(404).end(); }
+});
+await new Promise((done) => server.listen(0, '127.0.0.1', done));
+const origin = `http://127.0.0.1:${server.address().port}`;
+const base = `${origin}/colreg3d/`;
+const browser = await chromium.launch({ executablePath: process.env.BROWSER_EXECUTABLE_PATH || undefined,
+  headless: true, args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+const errors = [], external = [];
+const ready = async (page) => {
+  await page.waitForFunction(() => window.__COLREG__?.simulator && document.getElementById('boot').classList.contains('is-gone'));
+};
+try {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  context.on('request', (request) => { if (!request.url().startsWith(origin)) external.push(request.url()); });
+  const page = await context.newPage();
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.addInitScript(() => {
+    if (localStorage.getItem('browser-seeded')) return;
+    localStorage.setItem('browser-seeded', '1');
+    localStorage.setItem('colreg3d:prefs', JSON.stringify({ mode: 'learn', shapes: true, arcs: true, selectedEntry: 'mine-clearance' }));
+  });
+  await page.goto(base); await ready(page);
+  assert.equal(await page.locator('.catalogue__item').count(), 33);
+  assert.equal(await page.evaluate(() => __COLREG__.scene.pending), false);
+  assert.equal(await page.evaluate(() => __COLREG__.lights.config.id), 'mine-clearance');
+  assert.equal(await page.locator('#btn-shapes').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.evaluate(() => __COLREG__.scene.vesselAnchor.children.filter((child) => child.children.some((node) => node.geometry?.type === 'SphereGeometry') && child.visible).length > 0), true);
+  await page.waitForFunction(() => document.getElementById('stat-sw').textContent === 'offline ready');
+  console.log('PASS: project-path startup, saved selection and overlays, 33 configurations, offline readiness');
+
+  await page.locator('.catalogue__item').first().focus();
+  await page.keyboard.press('ArrowDown');
+  assert.equal(await page.locator('.catalogue__item[aria-selected="true"]').getAttribute('data-entry-id'), 'power-under-50m');
+  await page.locator('#catalogue-search').fill('mine clearance');
+  assert.ok(await page.locator('.catalogue__item').count() < 33);
+  assert.equal(await page.locator('[data-entry-id="mine-clearance"]').count(), 1);
+  await page.locator('#catalogue-search').fill('');
+  await page.evaluate(() => __COLREG__.lights.setConfiguration(__COLREG__.data.entries.find((entry) => entry.id === 'air-cushion')));
+  await page.evaluate(() => {
+    const definition = __COLREG__.lights.config.lights.find((light) => light.flashing);
+    const rig = __COLREG__.scene.vesselAnchor.children.find((group) => group.position.y === definition.pos[1] && group.children.some((child) => child.isSprite));
+    window.flashSprite = rig.children.find((child) => child.isSprite);
+  });
+  await page.waitForFunction(() => flashSprite.visible);
+  await page.waitForFunction(() => !flashSprite.visible);
+  await page.waitForFunction(() => flashSprite.visible);
+  console.log('PASS: catalogue keyboard navigation, search, flashing signals');
+
+  await page.click('#tab-quiz');
+  assert.equal(await page.locator('#quiz-answers .answer').count(), 4);
+  const answer = await page.evaluate(() => __COLREG__.quiz.current.options.findIndex((option) => option.id === __COLREG__.quiz.current.correctId));
+  await page.locator(`#quiz-answers .answer[data-index="${answer}"]`).click();
+  await page.click('#btn-quiz-submit');
+  assert.equal(await page.evaluate(() => __COLREG__.quiz.score), 100);
+  const questionId = await page.evaluate(() => __COLREG__.quiz.current.entry.id);
+  await page.click('#tab-simulator');
+  assert.equal(await page.evaluate(() => __COLREG__.lights.config.id), 'power-50m-and-over');
+  await page.click('[data-sim-preset="headon"]');
+  assert.equal(await page.locator('#sim-rule').textContent(), 'Rule 14(a)');
+  await page.click('#tab-quiz');
+  assert.equal(await page.evaluate(() => __COLREG__.lights.config.id), questionId);
+  assert.ok(await page.evaluate(() => __COLREG__.scene.getRange()) < 350);
+  await page.click('[data-quiz-mode="C"]');
+  await page.click('#btn-help');
+  const index = await page.locator('#quiz-index').textContent();
+  await page.keyboard.press('n'); assert.equal(await page.locator('#quiz-index').textContent(), index);
+  await page.keyboard.press('Escape');
+  await page.reload(); await ready(page);
+  assert.equal(await page.evaluate(() => __COLREG__.quiz.mode), 'C');
+  assert.equal(await page.evaluate(() => __COLREG__.quiz.progress.answered), 1);
+  console.log('PASS: quiz scoring and persistence, vessel/camera restoration, presets, modal keyboard isolation');
+
+  for (const width of [1440, 768, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const mode of ['learn', 'quiz', 'simulator']) {
+      await page.click(`#tab-${mode}`);
+      const fits = await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+      if (!fits) {
+        console.log(await page.evaluate(() => [...document.querySelectorAll('body *')].map((element) => ({
+          tag: element.tagName, id: element.id, class: element.className, right: element.getBoundingClientRect().right
+        })).filter((element) => element.right > innerWidth + 1).slice(0, 15)));
+        await mkdir(resolve(root, 'test-results'), { recursive: true });
+        await page.screenshot({ path: resolve(root, 'test-results/overflow.png'), fullPage: true });
+      }
+      assert.ok(fits, `${mode} overflows at ${width}`);
+      assert.ok(await page.evaluate(() => {
+        const header = document.querySelector('.topbar').getBoundingClientRect();
+        return [...document.querySelector('.topbar').children].every((child) => {
+          const bounds = child.getBoundingClientRect();
+          return bounds.top >= header.top && bounds.bottom <= header.bottom;
+        });
+      }), `header controls are clipped at ${width}`);
+    }
+  }
+  await mkdir(resolve(root, 'test-results'), { recursive: true });
+  await page.screenshot({ path: resolve(root, 'test-results/mobile.png'), fullPage: true });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.screenshot({ path: resolve(root, 'test-results/desktop.png'), fullPage: true });
+  console.log('PASS: all modes at 1440, 768, and 390 pixels');
+
+  // The running worker must serve its installed snapshot even after a new install.
+  revision = '1.2.1';
+  await page.evaluate(async () => { const reg = await navigator.serviceWorker.getRegistration(); await reg.update(); });
+  await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.getRegistration()).waiting));
+  await page.waitForFunction(() => [...document.querySelectorAll('.toast__action')].some((button) => button.textContent === 'Reload'));
+  assert.equal(await page.evaluate(async () => {
+    const channel = new MessageChannel();
+    const status = new Promise((done) => { channel.port1.onmessage = (event) => done(event.data.appVersion); });
+    navigator.serviceWorker.controller.postMessage({ type: 'GET_STATUS' }, [channel.port2]); return status;
+  }), '1.2.0');
+  await Promise.all([page.waitForEvent('load'), page.getByRole('button', { name: 'Reload', exact: true }).click()]);
+  await ready(page);
+  assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).waiting), null);
+  console.log('PASS: real service-worker update waits for explicit Reload');
+
+  await context.setOffline(true);
+  await page.goto(`${base}?mode=quiz`); await ready(page);
+  assert.equal(await page.locator('#quiz-answers .answer').count(), 4);
+  assert.equal(await page.evaluate(() => __COLREG__.scene.pending), false);
+  await page.click('#tab-simulator'); await page.click('[data-sim-preset="overtaking"]');
+  assert.equal(await page.locator('#sim-rule').textContent(), 'Rule 13(a)');
+  console.log('PASS: fully offline reload, 3D, quiz, and encounters');
+  await context.close();
+
+  const fallback = await browser.newContext();
+  const fallbackPage = await fallback.newPage();
+  fallbackPage.on('pageerror', (error) => errors.push(error.message));
+  await fallbackPage.addInitScript(() => {
+    localStorage.setItem('colreg3d:prefs', '{"mode":"broken","shapes":"false"}');
+    localStorage.setItem('colreg3d:quiz', '{"perRule":null,"best":"broken"}');
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+      return type.startsWith('webgl') ? null : original.call(this, type, ...args);
+    };
+  });
+  await fallbackPage.goto(base); await ready(fallbackPage);
+  assert.equal(await fallbackPage.evaluate(() => __COLREG__.scene.failed), true);
+  assert.equal(await fallbackPage.locator('.catalogue__item').count(), 33);
+  await fallbackPage.click('#tab-quiz');
+  assert.equal(await fallbackPage.evaluate(() => __COLREG__.quiz.mode), 'B');
+  assert.equal(await fallbackPage.locator('[data-quiz-mode="A"]').isDisabled(), true);
+  await fallbackPage.click('#tab-simulator'); await fallbackPage.click('[data-sim-preset="headon"]');
+  assert.equal(await fallbackPage.locator('#sim-rule').textContent(), 'Rule 14(a)');
+  console.log('PASS: WebGL failure and corrupted persistence preserve catalogue, text quizzes, and simulator');
+  await fallback.close();
+  assert.deepEqual(errors, []); assert.deepEqual(external, []);
+  console.log('Browser checks passed: zero uncaught errors or third-party requests.');
+} finally {
+  await browser.close(); await new Promise((done) => server.close(done));
+}

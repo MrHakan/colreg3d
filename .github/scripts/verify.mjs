@@ -17,13 +17,13 @@
    published site.
    ========================================================================== */
 
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
 import { validate } from '../../js/colreg-data.js';
 import { runArcSelfTest, DEFAULT_CONFIG, visibilityAt, ARCS, ARC_CENTRES } from '../../js/lights.js';
-import { classifyEncounter } from '../../js/simulator.js';
+import { classifyEncounter } from '../../js/encounter.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const read = (p) => readFileSync(resolve(ROOT, p), 'utf8');
@@ -151,8 +151,8 @@ if (shellMatch) {
 
   check('every js/*.js module is precached', () => {
     const declared = new Set(files);
-    const onDisk = ['main', 'scene', 'lights', 'colreg-data', 'quiz', 'simulator']
-      .map((n) => `./js/${n}.js`);
+    const onDisk = readdirSync(resolve(ROOT, 'js')).filter((name) => name.endsWith('.js'))
+      .map((name) => `./js/${name}`);
     const missing = onDisk.filter((f) => !declared.has(f));
     return missing.length === 0 || `not in APP_SHELL: ${missing.join(', ')}`;
   });
@@ -203,9 +203,8 @@ check('no third-party host is referenced anywhere in the app', () => {
   // Deliberately not comment-aware — a spurious failure that makes a human
   // look is far cheaper than a missed third-party fetch, so absolute URLs are
   // banned from these files outright, comments included.
-  const sources = ['index.html', 'sw.js', 'manifest.json',
-                   'js/main.js', 'js/scene.js', 'js/lights.js',
-                   'js/colreg-data.js', 'js/quiz.js', 'js/simulator.js'];
+  const sources = ['index.html', 'styles.css', 'sw.js', 'manifest.json',
+    ...readdirSync(resolve(ROOT, 'js')).filter((name) => name.endsWith('.js')).map((name) => `js/${name}`)];
   const offenders = [];
   for (const f of sources) {
     const text = read(f);
@@ -237,6 +236,12 @@ check('all manifest icons exist', () => {
 
 check('a maskable icon is declared', () =>
   manifest.icons.some((i) => (i.purpose || '').includes('maskable')));
+
+check('release versions agree in app, worker, and package', () => {
+  const version = JSON.parse(read('package.json')).version;
+  return ['js/main.js', 'sw.js'].every((file) =>
+    read(file).match(/const APP_VERSION\s*= '([^']+)'/)?.[1] === version);
+});
 
 /* ── Result ────────────────────────────────────────────────────────────── */
 console.log(

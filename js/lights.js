@@ -1,5 +1,5 @@
 /* ==========================================================================
-   COLREG 3D — Navigational light & sector engine  (STEP 3)
+   COLREG 3D — Navigational light & sector engine
    --------------------------------------------------------------------------
    Builds the procedural vessel, hangs her prescribed lights and day shapes on
    it, and fades each light in or out live from the camera's relative bearing.
@@ -8,7 +8,7 @@
    source of truth for the scene, the quiz and the simulator alike.
 
    SCALE NOTE — deliberate, documented exaggeration
-   Lights and day shapes are drawn far larger than scale (a Rule 31 ball is
+   Lights and day shapes are drawn far larger than scale (a day-shape ball is
    0.6 m across per Annex I §6; at a 95 m eye distance that is roughly one
    pixel). Sizes here are chosen for legibility, since the point of the app is
    to teach which lights are showing, not to model lamp optics. Positions,
@@ -17,54 +17,8 @@
 
 import { loadThree } from './scene.js';
 
-/* ── Arcs of visibility — Rule 21 ──────────────────────────────────────── */
-
-/**
- * Prescribed arcs, in degrees, measured on the horizontal.
- * COLREG 1972 as amended, Rule 21 — Definitions.
- */
-export const ARCS = Object.freeze({
-  /** Rule 21(a): masthead light — 225°, centred dead ahead, i.e. from right
-   *  ahead to 22.5° abaft the beam on either side. */
-  MASTHEAD: 225,
-
-  /** Rule 21(b): sidelights — 112.5° each, from right ahead to 22.5° abaft
-   *  the beam on their own side. Green to starboard, red to port. */
-  SIDELIGHT: 112.5,
-
-  /** Rule 21(c): sternlight — 135°, centred right aft, i.e. 67.5° from right
-   *  aft on each side. Note 135 + 2 × 112.5 = 360: the sidelights and the
-   *  sternlight exactly tile the horizon, with no gap and no overlap. */
-  STERNLIGHT: 135,
-
-  /** Rule 21(d): towing light — yellow, same characteristics as the
-   *  sternlight of Rule 21(c). Rule 24(a)(iv) places it above that light. */
-  TOWING: 135,
-
-  /** Rule 21(e): all-round light — unbroken over 360°. */
-  ALL_ROUND: 360
-});
-
-/**
- * Arc centres as relative bearings from the bow (000° = right ahead,
- * increasing to starboard).
- */
-export const ARC_CENTRES = Object.freeze({
-  MASTHEAD: 0,
-  SIDELIGHT_STBD: ARCS.SIDELIGHT / 2,        // 056.25°
-  SIDELIGHT_PORT: 360 - ARCS.SIDELIGHT / 2,  // 303.75°
-  STERNLIGHT: 180,
-  TOWING: 180,
-  ALL_ROUND: 0
-});
-
-/**
- * Annex I §9(a)(i): intensity "shall decrease to reach practical cut-off
- * between 1 degree and 3 degrees outside the prescribed sectors". A real
- * light therefore does not vanish at a knife edge, and neither does this one.
- * 2° sits in the middle of the permitted band.
- */
-export const CUT_OFF_DEG = 2;
+import { ARCS, ARC_CENTRES, norm360, angleDelta, visibilityAt, resolveLight } from './navigation.js';
+export { ARCS, ARC_CENTRES, CUT_OFF_DEG, norm360, angleDelta, visibilityAt } from './navigation.js';
 
 /** Display approximations of the Annex I §7 chromaticities. */
 export const LIGHT_COLOURS = Object.freeze({
@@ -74,37 +28,6 @@ export const LIGHT_COLOURS = Object.freeze({
   yellow: 0xffd400,
   blue: 0x4f9bff
 });
-
-/* ── Pure geometry helpers (exported so the quiz can reuse them) ────────── */
-
-export const norm360 = (deg) => ((deg % 360) + 360) % 360;
-
-/** Smallest signed difference a → b, in (-180, 180]. */
-export function angleDelta(a, b) {
-  let d = norm360(b) - norm360(a);
-  if (d > 180) d -= 360;
-  if (d <= -180) d += 360;
-  return d;
-}
-
-/**
- * How brightly a light shows to an observer on a given relative bearing.
- *
- * @param {{arc:number, centre:number}} light
- * @param {number} observerBearing relative bearing of the observer from the bow
- * @returns {number} 1 inside the prescribed sector, ramping to 0 across the
- *                   Annex I §9(a)(i) cut-off band just outside it
- */
-export function visibilityAt(light, observerBearing) {
-  if (light.arc >= 360) return 1;
-
-  const half = light.arc / 2;
-  const off = Math.abs(angleDelta(light.centre, observerBearing));
-
-  if (off <= half) return 1;
-  if (off >= half + CUT_OFF_DEG) return 0;
-  return 1 - (off - half) / CUT_OFF_DEG;
-}
 
 /* ── Default vessel: power-driven, 50 m or more, underway ──────────────── */
 
@@ -209,7 +132,8 @@ export async function initLights(ctx) {
   let shapesVisible = false;
   let debugVisible = false;
 
-  const disposables = new Set();
+  const lampGeometry = new THREE.SphereGeometry(0.55, 8, 6);
+  const events = new AbortController();
 
   // Declared before build(), which renders into it on the first pass.
   const debugList = document.querySelector('#debug-list');
@@ -219,7 +143,7 @@ export async function initLights(ctx) {
     for (const item of [...rig, ...shapes]) {
       item.root.removeFromParent();
       item.root.traverse((o) => {
-        o.geometry?.dispose();
+        if (o.geometry && !o.isSprite && o.geometry !== lampGeometry) o.geometry.dispose();
         const mats = Array.isArray(o.material) ? o.material : [o.material];
         mats.forEach((m) => m?.dispose());
       });
@@ -241,7 +165,7 @@ export async function initLights(ctx) {
       // The lamp itself: a small emissive bead, so the source has a position
       // even when the glow is faded out.
       const lampMat = new THREE.MeshBasicMaterial({ color: colour });
-      const lamp = new THREE.Mesh(sharedLampGeo(THREE), lampMat);
+      const lamp = new THREE.Mesh(lampGeometry, lampMat);
       root.add(lamp);
 
       // Additive sprite glow — always faces the eye, which is exactly how a
@@ -263,8 +187,10 @@ export async function initLights(ctx) {
       rig.push({ def, root, sprite, lamp, sector, colour });
     }
 
-    for (const [i, shapeDef] of (cfg.dayShapes || []).entries()) {
-      const root = buildDayShape(THREE, shapeDef, i);
+    let shapeIndex = 0;
+    for (const shapeDef of cfg.dayShapes || []) {
+      const root = buildDayShape(THREE, shapeDef, shapeIndex);
+      shapeIndex += shapeDef.count ?? 1;
       root.visible = shapesVisible;
       anchor.add(root);
       shapes.push({ def: shapeDef, root });
@@ -280,7 +206,7 @@ export async function initLights(ctx) {
   let lastBearing = -999;
   let highlighted = new Set();
 
-  scene.onFrame(({ bearing, elapsed }) => {
+  const unsubscribe = scene.onFrame(({ bearing, elapsed }) => {
     // Orbiting is the only thing that changes an arc, so a still camera does
     // no work here — except when a light is pulsing for quiz feedback.
     const moved = Math.abs(bearing - lastBearing) >= 0.05;
@@ -312,15 +238,24 @@ export async function initLights(ctx) {
       if (debugVisible) updateDebugRows(bearing);
     }
 
-    // Quiz feedback: pulse the light the explanation is talking about.
+    // Flashing is part of the prescribed display, including at a still camera.
+    for (const item of rig) {
+      if (!item.def.flashing) continue;
+      const on = elapsed % 1 < 0.5;
+      item.sprite.visible = on && (item.visibility ?? 0) > 0.001;
+      item.sprite.material.opacity = on ? item.visibility ?? 0 : 0;
+      item.lamp.visible = on;
+    }
+
+    // Quiz feedback: pulse only lights inside their sector.
     if (highlighted.size) {
       const pulse = 1 + 0.45 * Math.sin(elapsed * 7);
       for (const item of rig) {
-        if (!highlighted.has(item.def.id)) continue;
+        if (!highlighted.has(item.def.id) || !(item.visibility > 0.001) || (item.def.flashing && elapsed % 1 >= 0.5)) continue;
         const base = item.baseScale ?? 5;
         item.sprite.scale.setScalar(base * pulse);
         item.sprite.visible = true;
-        item.sprite.material.opacity = Math.max(item.visibility ?? 1, 0.55);
+        item.sprite.material.opacity = item.visibility;
       }
     }
   });
@@ -424,9 +359,9 @@ export async function initLights(ctx) {
     lastBearing = -999;
   }
 
-  bus?.addEventListener('scene:arcs', (e) => setArcsVisible(e.detail.enabled));
-  bus?.addEventListener('scene:shapes', (e) => setShapesVisible(e.detail.enabled));
-  bus?.addEventListener('scene:debug', (e) => setDebugVisible(e.detail.enabled));
+  bus?.addEventListener('scene:arcs', (e) => setArcsVisible(e.detail.enabled), { signal: events.signal });
+  bus?.addEventListener('scene:shapes', (e) => setShapesVisible(e.detail.enabled), { signal: events.signal });
+  bus?.addEventListener('scene:debug', (e) => setDebugVisible(e.detail.enabled), { signal: events.signal });
 
   return {
     pending: false,
@@ -436,7 +371,7 @@ export async function initLights(ctx) {
     visibleLights: (bearing) =>
       rig.filter((r) => visibilityAt(r.def, bearing) > 0.5).map((r) => r.def),
     setConfiguration, setArcsVisible, setShapesVisible, setDebugVisible, setHighlight,
-    dispose() { clearRig(); glowTexture.dispose(); disposables.forEach((d) => d.dispose?.()); }
+    dispose() { events.abort(); unsubscribe(); clearRig(); lampGeometry.dispose(); glowTexture.dispose(); }
   };
 }
 
@@ -512,12 +447,6 @@ export function runArcSelfTest(config = DEFAULT_CONFIG) {
 /* ══════════════════════════════════════════════════════════════════════════
    Geometry builders
    ══════════════════════════════════════════════════════════════════════════ */
-
-let _lampGeo = null;
-function sharedLampGeo(THREE) {
-  _lampGeo ??= new THREE.SphereGeometry(0.55, 8, 6);
-  return _lampGeo;
-}
 
 /** Soft radial gradient used by every light sprite. Built once, tinted per light. */
 export function makeGlowTexture(THREE) {
@@ -603,53 +532,62 @@ function buildSector(THREE, def, colour) {
   return new THREE.Mesh(geo, mat);
 }
 
-/** Rule 31 / Annex I §6 shapes: ball, cone, diamond, cylinder. */
-function buildDayShape(THREE, def, index) {
-  const group = new THREE.Group();
-  const mat = new THREE.MeshStandardMaterial({
-    color: 0x11151b, roughness: 0.95, metalness: 0
-  });
-
-  const R = 1.1;          // exaggerated for legibility; Annex I §6(a)(i) is 0.6 m
+/** Shapes use the same vertical and lateral layout tested by the verifier. */
+export function dayShapeLayout(def, index = 0) {
+  const [x, y, z] = MOUNTS.shapeStack(index);
   const count = def.count ?? 1;
+  return Array.from({ length: count }, (_, i) => {
+    if (def.arrangement?.includes('fore yard')) {
+      return { position: [i === 0 ? 0 : i === 1 ? 6 : -6, y - (i === 0 ? 0 : 4), z], rotation: 0 };
+    }
+    const paired = def.shape === 'cone' && def.arrangement === 'apexes-together';
+    const rotation = def.shape === 'cone' &&
+      (def.arrangement === 'apex downwards' || (paired && i === 0)) ? Math.PI : 0;
+    return { position: [x, y - i * (paired ? 2.2 : 3.4), z], rotation };
+  });
+}
 
-  for (let i = 0; i < count; i++) {
-    let geo;
-    switch (def.shape) {
-      case 'cone':
-        geo = new THREE.ConeGeometry(R, R * 2, 14);
-        break;
-      case 'cylinder':
-        geo = new THREE.CylinderGeometry(R, R, R * 2, 16);
-        break;
-      case 'diamond': {
-        // Two cones base to base — Annex I §6(a)(iv).
-        geo = new THREE.ConeGeometry(R, R * 1.6, 14);
-        const lower = new THREE.Mesh(new THREE.ConeGeometry(R, R * 1.6, 14), mat);
-        lower.rotation.x = Math.PI;
-        lower.position.y = -R * 1.6;
-        group.add(lower);
-        break;
+export function buildDayShape(THREE, def, index) {
+  const group = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color: 0x11151b, roughness: 0.95 });
+  const R = 1.1;
+  for (const placement of dayShapeLayout(def, index)) {
+    let mesh;
+    if (def.shape === 'diamond') {
+      // Two circular cones share a base at the mount, with their apexes outwards.
+      mesh = new THREE.Group();
+      for (const direction of [-1, 1]) {
+        const cone = new THREE.Mesh(new THREE.ConeGeometry(R, R * 1.6, 14), mat);
+        cone.position.y = direction * R * 0.8;
+        cone.rotation.x = direction < 0 ? Math.PI : 0;
+        mesh.add(cone);
       }
-      case 'ball':
-      default:
-        geo = new THREE.SphereGeometry(R, 14, 10);
+    } else if (def.shape === 'flag-a') {
+      // Two perpendicular rigid replicas keep the white/blue swallowtail visible.
+      mesh = new THREE.Group();
+      for (const rotation of [0, Math.PI / 2]) {
+        const flag = new THREE.Group();
+        const white = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 2.2),
+          new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide }));
+        white.position.x = -0.8;
+        const outline = new THREE.Shape();
+        outline.moveTo(0, -1.1); outline.lineTo(1.6, -1.1); outline.lineTo(0.9, 0);
+        outline.lineTo(1.6, 1.1); outline.lineTo(0, 1.1); outline.closePath();
+        const blue = new THREE.Mesh(new THREE.ShapeGeometry(outline),
+          new THREE.MeshBasicMaterial({ color: 0x205cd6, side: THREE.DoubleSide }));
+        flag.add(white, blue); flag.rotation.y = rotation; mesh.add(flag);
+      }
+    } else {
+      const geo = def.shape === 'cone' ? new THREE.ConeGeometry(R, R * 2, 14)
+        : def.shape === 'cylinder' ? new THREE.CylinderGeometry(R, R, R * 2, 16)
+        : new THREE.SphereGeometry(R, 14, 10);
+      mesh = new THREE.Mesh(geo, mat);
     }
-
-    const mesh = new THREE.Mesh(geo, mat);
-
-    // Rule 27(b)(i) and Rule 30 stacks read top-to-bottom.
-    const [x, y, z] = MOUNTS.shapeStack(index + i);
-    mesh.position.set(x, y, z);
-
-    // "Apexes together" for the Rule 26 trawling / Rule 27(d) cone pairs.
-    if (def.shape === 'cone' && def.arrangement === 'apexes-together' && i === 1) {
-      mesh.rotation.x = Math.PI;
-    }
-
+    mesh.position.fromArray(placement.position);
+    mesh.rotation.x = placement.rotation;
     group.add(mesh);
   }
-
+  if (def.shape === 'flag-a') mat.dispose();
   return group;
 }
 
@@ -761,7 +699,7 @@ export function buildVessel(THREE) {
 /* ══════════════════════════════════════════════════════════════════════════
    Data adaptor
    ══════════════════════════════════════════════════════════════════════════
-   Turns a data/colreg-rules.json entry (STEP 4) into the scene-side shape the
+   Turns a data/colreg-rules.json entry into the scene-side shape the
    builders above expect: resolves named arcs to degrees and named mount
    points to coordinates.
 */
@@ -772,6 +710,9 @@ export function toSceneConfig(entry) {
   const M = VESSEL.mast.main;
 
   const named = {
+    'allround-green-mast': [0, F.y + 7, F.z],
+    'allround-green-stbd': [6, F.y + 3, F.z],
+    'allround-green-port': [-6, F.y + 3, F.z],
     'masthead-fwd': [0, F.y, F.z],
     'masthead-aft': [0, M.y, M.z],
     'sidelight-stbd': [VESSEL.beam / 2, 9, 8],
@@ -798,16 +739,13 @@ export function toSceneConfig(entry) {
 
   let stackIndex = 0;
   const lights = (entry.lights || []).map((l) => {
-    const arc = typeof l.arc === 'number' ? l.arc : (ARCS[l.arc] ?? ARCS.ALL_ROUND);
-    const centre = typeof l.arcCentre === 'number'
-      ? l.arcCentre
-      : (ARC_CENTRES[l.arcCentre] ?? defaultCentreFor(l.id, arc));
+    const { arc, centre } = resolveLight(l);
 
     const pos = named[l.id] ?? MOUNTS.stack(stackIndex++, 3);
 
     return {
       id: l.id, label: l.label ?? l.id, colour: l.colour ?? 'white',
-      arc, centre, pos, rule: l.rule ?? entry.rule?.citation
+      arc, centre, pos, flashing: l.flashing === true, rule: l.rule ?? entry.rule?.citation
     };
   });
 
@@ -818,12 +756,4 @@ export function toSceneConfig(entry) {
     lights: lights.length ? lights : DEFAULT_LIGHTS,
     dayShapes: entry.dayShapes || []
   };
-}
-
-function defaultCentreFor(id = '', arc) {
-  if (arc >= 360) return 0;
-  if (id.includes('stbd')) return ARC_CENTRES.SIDELIGHT_STBD;
-  if (id.includes('port')) return ARC_CENTRES.SIDELIGHT_PORT;
-  if (id.includes('stern') || id.includes('towing')) return ARC_CENTRES.STERNLIGHT;
-  return ARC_CENTRES.MASTHEAD;
 }

@@ -4,7 +4,7 @@
   "source": "Convention on the International Regulations for Preventing Collisions at Sea, 1972 (COLREG 72), as amended. Part C, Rules 20-31 (Lights and Shapes) and Annex I (Positioning and technical details of lights and shapes).",
   "disclaimer": "Training aid. Wording is summarised, not quoted verbatim; the official IMO publication governs.",
   "conventions": {
-    "arc": "Named arcs resolve against ARCS in js/lights.js: MASTHEAD 225, SIDELIGHT 112.5, STERNLIGHT 135, TOWING 135, ALL_ROUND 360.",
+    "arc": "Named arcs resolve against ARCS in js/navigation.js: MASTHEAD 225, SIDELIGHT 112.5, STERNLIGHT 135, TOWING 135, ALL_ROUND 360.",
     "arcCentre": "Relative bearing of the arc centre from the bow: MASTHEAD 0, SIDELIGHT_STBD 56.25, SIDELIGHT_PORT 303.75, STERNLIGHT 180, ALL_ROUND 0.",
     "order": "Lights that share a vertical stack are listed highest first, matching how the Rules describe them."
   },
@@ -479,7 +479,7 @@
         { "id": "allround-red-lower", "label": "All-round red (lowest)", "colour": "red", "arc": "ALL_ROUND", "arcCentre": "ALL_ROUND", "position": "Lowest of the three", "rule": "Rule 27(e)(i)" }
       ],
       "dayShapes": [
-        { "shape": "cylinder", "count": 1, "arrangement": "rigid code flag A replica", "rule": "Rule 27(e)(ii)", "note": "Not less than 1 m in height; measures taken to ensure all-round visibility." }
+        { "shape": "flag-a", "count": 1, "arrangement": "rigid code flag A replica", "rule": "Rule 27(e)(ii)", "note": "Not less than 1 m in height; measures taken to ensure all-round visibility." }
       ],
       "quizHints": { "keySignature": "Red–white–red on a small craft with flag A — divers down.", "commonConfusions": ["ram", "ram-dredging"] }
     },

@@ -13,7 +13,7 @@
      scene:daylight   {daylight}        day/night toggled
      scene:perf       {perf}            Full FX / Lite FX toggled
      scene:arcs       {enabled}         arc wedges toggled
-     scene:shapes     {enabled}         Rule 31 day shapes toggled
+     scene:shapes     {enabled}         COLREG day shapes toggled
      scene:debug      {enabled}         arc-verification overlay toggled
      camera:reset     -                 reset the view
      ui:set-arcs      {enabled}         a module asks the shell to flip the
@@ -24,14 +24,16 @@
      app:ready        {version}
    ========================================================================== */
 
-import { initScene }         from './scene.js';     // STEP 2
-import { initLights, ARCS }  from './lights.js';    // STEP 3
-import { loadColregData } from './colreg-data.js';  // STEP 4
-import { initQuiz }       from './quiz.js';         // STEP 5
-import { initSimulator }  from './simulator.js';    // STEP 6
+import { initScene }         from './scene.js';
+import { initLights } from './lights.js';
+import { ARCS } from './navigation.js';
+import { initCatalogue } from './catalogue.js';
+import { loadPreferences, writeStored, PREFERENCES_KEY } from './storage.js';
+import { loadColregData } from './colreg-data.js';
+import { initQuiz }       from './quiz.js';
+import { initSimulator }  from './simulator.js';
 
-const APP_VERSION = '1.1.0';
-const STORE_KEY = 'colreg3d:prefs';
+const APP_VERSION = '1.2.0';
 
 /** App-wide event bus. Modules listen instead of importing each other. */
 export const bus = new EventTarget();
@@ -44,33 +46,11 @@ const root = document.documentElement;
 
 /* ── Preferences ───────────────────────────────────────────────────────── */
 
-const defaults = {
-  mode: 'learn',
-  daylight: 'night',
-  perf: 'full',
-  quizMode: 'A',
-  shapes: false,
-  arcs: false,
-  debug: false
-};
-
-function loadPrefs() {
-  try {
-    return { ...defaults, ...JSON.parse(localStorage.getItem(STORE_KEY) || '{}') };
-  } catch {
-    return { ...defaults };
-  }
-}
-
 function savePrefs() {
-  try {
-    localStorage.setItem(STORE_KEY, JSON.stringify(prefs));
-  } catch {
-    /* private browsing / quota — preferences simply don't persist */
-  }
+  writeStored(PREFERENCES_KEY, prefs);
 }
 
-const prefs = loadPrefs();
+const prefs = loadPreferences();
 
 /* A ?mode= query (used by the manifest shortcuts) wins over the stored value. */
 const requestedMode = new URLSearchParams(location.search).get('mode');
@@ -355,188 +335,12 @@ function buildAspectTicks() {
  */
 export function setAspect(bearingDeg, rangeM) {
   const b = ((bearingDeg % 360) + 360) % 360;
-  if (aspect.value) aspect.value.textContent = String(Math.round(b)).padStart(3, '0');
+  if (aspect.value) aspect.value.textContent = String(Math.round(b) % 360).padStart(3, '0');
   if (aspect.sector) aspect.sector.textContent = describeBearing(Math.round(b));
   if (aspect.needle) aspect.needle.style.transform = `rotate(${b}deg)`;
   if (aspect.range && Number.isFinite(rangeM)) {
     aspect.range.textContent = Math.round(rangeM).toLocaleString('en');
   }
-}
-
-/* ── Learn mode: vessel catalogue ──────────────────────────────────────── */
-
-const catalogue = {
-  list: $('#catalogue'),
-  empty: $('#catalogue-empty'),
-  search: $('#catalogue-search'),
-  title: $('#detail-title'),
-  rule: $('#detail-rule'),
-  body: $('#detail-body'),
-  lights: $('#detail-lights')
-};
-
-/**
- * Renders the Rules 21–31 catalogue and drives the 3D scene from it.
- * @param {object} data   result of loadColregData()
- * @param {object} lights result of initLights()
- */
-function initCatalogue(data, lights) {
-  if (!catalogue.list || !data?.entries?.length) return;
-
-  let filterRule = 'all';
-  let query = '';
-  let selectedId = null;
-
-  const arcLabel = (l) =>
-    typeof l.arc === 'number' ? `${l.arc}°` : `${ARCS[l.arc] ?? '?'}°`;
-
-  function matches(entry) {
-    if (filterRule !== 'all' && String(entry.rule.number) !== filterRule) return false;
-    if (!query) return true;
-    const hay = `${entry.name} ${entry.summary ?? ''} ${entry.category} ${entry.rule.citation}`;
-    return hay.toLowerCase().includes(query);
-  }
-
-  function render() {
-    const visible = data.entries.filter(matches);
-    catalogue.list.replaceChildren();
-
-    if (!visible.length) {
-      const li = document.createElement('li');
-      li.className = 'catalogue__empty';
-      li.textContent = 'No configuration matches that filter.';
-      catalogue.list.append(li);
-      return;
-    }
-
-    for (const entry of visible) {
-      const li = document.createElement('li');
-
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'catalogue__item';
-      btn.setAttribute('role', 'option');
-      btn.setAttribute('aria-selected', String(entry.id === selectedId));
-      btn.dataset.entryId = entry.id;
-
-      const text = document.createElement('span');
-      const name = document.createElement('span');
-      name.className = 'catalogue__name';
-      name.textContent = entry.name;
-      const meta = document.createElement('span');
-      meta.className = 'catalogue__meta';
-      meta.textContent = `${entry.lights.length} light${entry.lights.length === 1 ? '' : 's'}` +
-        (entry.dayShapes?.length ? ` · ${entry.dayShapes.length} shape${entry.dayShapes.length === 1 ? '' : 's'}` : '');
-      text.append(name, document.createElement('br'), meta);
-
-      const rule = document.createElement('span');
-      rule.className = 'catalogue__rule';
-      rule.textContent = `R${entry.rule.number}`;
-
-      btn.append(text, rule);
-      btn.addEventListener('click', () => select(entry.id));
-      li.append(btn);
-      catalogue.list.append(li);
-    }
-  }
-
-  function select(id) {
-    const entry = data.entries.find((e) => e.id === id);
-    if (!entry) return;
-    selectedId = id;
-
-    $$('.catalogue__item').forEach((el) => {
-      el.setAttribute('aria-selected', String(el.dataset.entryId === id));
-    });
-
-    // Drive the 3D scene.
-    lights?.setConfiguration?.(entry);
-
-    // Detail panel.
-    if (catalogue.title) catalogue.title.textContent = entry.name;
-    if (catalogue.rule) catalogue.rule.textContent = entry.rule.citation;
-
-    const placeholder = catalogue.body?.querySelector('.placeholder');
-    if (placeholder) placeholder.remove();
-
-    let summary = catalogue.body?.querySelector('.detail-summary');
-    if (!summary && catalogue.body) {
-      summary = document.createElement('p');
-      summary.className = 'detail-summary';
-      catalogue.body.prepend(summary);
-    }
-    if (summary) summary.textContent = entry.summary ?? '';
-
-    if (catalogue.lights) {
-      catalogue.lights.hidden = false;
-      catalogue.lights.replaceChildren();
-
-      for (const l of entry.lights) {
-        const row = document.createElement('div');
-        row.className = 'lightlist__row';
-
-        const swatch = document.createElement('span');
-        swatch.className = 'lightlist__swatch';
-        swatch.dataset.colour = l.colour;
-
-        const dt = document.createElement('dt');
-        dt.className = 'lightlist__name';
-        dt.textContent = l.label ?? l.id;
-
-        const dd = document.createElement('dd');
-        dd.className = 'lightlist__arc';
-        dd.textContent = arcLabel(l);
-        dd.title = `${l.position ?? ''} — ${l.rule ?? ''}`;
-
-        row.append(swatch, dt, dd);
-        catalogue.lights.append(row);
-      }
-
-      for (const s of entry.dayShapes ?? []) {
-        const row = document.createElement('div');
-        row.className = 'lightlist__row';
-
-        const swatch = document.createElement('span');
-        swatch.className = 'lightlist__swatch';
-        swatch.dataset.colour = 'shape';
-
-        const dt = document.createElement('dt');
-        dt.className = 'lightlist__name';
-        dt.textContent = `${s.count > 1 ? `${s.count} × ` : ''}${s.shape}` +
-          (s.arrangement ? ` (${s.arrangement})` : '');
-
-        const dd = document.createElement('dd');
-        dd.className = 'lightlist__arc';
-        dd.textContent = s.rule ?? '';
-
-        row.append(swatch, dt, dd);
-        catalogue.lights.append(row);
-      }
-    }
-
-    emit('catalogue:select', { entry });
-  }
-
-  catalogue.search?.addEventListener('input', () => {
-    query = catalogue.search.value.trim().toLowerCase();
-    render();
-  });
-
-  $$('[data-rule-filter]').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      filterRule = chip.dataset.ruleFilter;
-      $$('[data-rule-filter]').forEach((c) => {
-        c.setAttribute('aria-pressed', String(c === chip));
-      });
-      render();
-    });
-  });
-
-  catalogue.empty?.remove();
-  render();
-  select(data.entries.find((e) => e.id === 'power-50m-and-over')?.id ?? data.entries[0].id);
-
-  return { select, get selectedId() { return selectedId; } };
 }
 
 /* ── Status bar ────────────────────────────────────────────────────────── */
@@ -587,7 +391,7 @@ async function registerServiceWorker() {
   }
 
   try {
-    const reg = await navigator.serviceWorker.register('./sw.js', { scope: './' });
+    const reg = await navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' });
     if (stats.sw) stats.sw.textContent = 'installing…';
 
     // A worker waiting on first load means an update is ready to apply.
@@ -622,9 +426,10 @@ function offerUpdate(reg) {
     action: {
       label: 'Reload',
       onClick: () => {
-        reg.waiting?.postMessage({ type: 'SKIP_WAITING' });
-        // controllerchange fires once the new worker takes over.
+        const waiting = reg.waiting;
+        if (!waiting) { location.reload(); return; }
         navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), { once: true });
+        waiting.postMessage({ type: 'SKIP_WAITING' });
       }
     }
   });
@@ -636,10 +441,14 @@ function reportCacheStatus() {
   if (!worker) return;
 
   const channel = new MessageChannel();
-  const timer = setTimeout(() => { if (stats.sw) stats.sw.textContent = 'active'; }, 2500);
+  const timer = setTimeout(() => {
+    channel.port1.close();
+    if (stats.sw) stats.sw.textContent = 'active';
+  }, 2500);
 
   channel.port1.onmessage = ({ data }) => {
     clearTimeout(timer);
+    channel.port1.close();
     if (!stats.sw) return;
     stats.sw.textContent = data.complete
       ? 'offline ready'
@@ -664,25 +473,28 @@ async function start() {
   updateNetwork();
 
   boot.progress(30, 'Registering offline cache…');
-  await registerServiceWorker();
+  void registerServiceWorker();
 
-  /* Modules 2-6 are stubs in STEP 1. Each returns a descriptor so the shell
-     can report honestly what is and isn't wired up yet, instead of pretending
-     the scene exists. */
+  // Data loading and WebGL setup are independent; neither waits for PWA installation.
   boot.progress(50, 'Preparing render engine…');
-  const scene = await initScene({ host: $('#canvas-host'), bus, prefs });
+  const [scene, data] = await Promise.all([
+    initScene({ host: $('#canvas-host'), bus, prefs }), loadColregData()
+  ]);
 
   if (scene && !scene.pending) {
     /* The render loop runs at 60 Hz; the DOM does not need to. Bearing text
        is rewritten only when the rounded value actually changes, and the
        counters four times a second. */
     let lastBearing = -1;
+    let lastRange = -1;
     let statsAccum = 0;
 
     scene.onFrame((f) => {
-      const b = Math.round(f.bearing);
-      if (b !== lastBearing) {
+      const b = Math.round(f.bearing) % 360;
+      const range = Math.round(f.range);
+      if (b !== lastBearing || range !== lastRange) {
         lastBearing = b;
+        lastRange = range;
         setAspect(b, f.range);
       }
 
@@ -699,13 +511,17 @@ async function start() {
   const lights = await initLights({ scene, bus });
 
   boot.progress(78, 'Loading COLREG database…');
-  const data = await loadColregData();
+  lights?.setArcsVisible?.(prefs.arcs);
+  lights?.setShapesVisible?.(prefs.shapes);
+  lights?.setDebugVisible?.(prefs.debug);
 
-  const catalogueApi = initCatalogue(data, lights);
+  const catalogueApi = initCatalogue({ data, lights, bus, selectedId: prefs.selectedEntry,
+    onSelect: (id) => { prefs.selectedEntry = id; savePrefs(); } });
 
   bus.addEventListener('mode:change', (e) => {
     if (e.detail.mode === 'learn' && catalogueApi?.selectedId) {
       catalogueApi.select(catalogueApi.selectedId);
+      scene?.resetCamera?.();
     }
   });
 
@@ -714,26 +530,26 @@ async function start() {
       { kind: 'warn', timeout: 9000 });
   }
 
+  bus.addEventListener('quiz:mode', (e) => { prefs.quizMode = e.detail.mode; savePrefs(); });
   boot.progress(88, 'Preparing quiz engine…');
-  const quiz = await initQuiz({ bus, data, scene, lights });
+  const quiz = await initQuiz({ bus, data, scene, lights, initialMode: prefs.quizMode });
 
   boot.progress(94, 'Preparing encounter simulator…');
-  const simulator = await initSimulator({ bus, data, scene });
+  const simulator = await initSimulator({ bus, data, scene, lights });
 
   boot.progress(100, 'Ready');
   setTimeout(() => boot.dismiss(), 260);
 
-  /* Report what is genuinely not wired up yet, rather than a hardcoded
-     message that drifts out of date as the steps land. */
+  // Report degraded capabilities without blocking the remaining modes.
   const pending = [
     ['3D scene', scene], ['light engine', lights], ['rule database', data],
     ['quiz', quiz], ['simulator', simulator]
   ].filter(([, m]) => m?.pending).map(([label]) => label);
 
   if (scene?.failed) {
-    toast('3D view unavailable — Three.js could not be loaded.', { kind: 'warn', timeout: 9000 });
+    toast('3D view unavailable — the catalogue, text quizzes and encounter readout remain available.', { kind: 'warn', timeout: 9000 });
   } else if (pending.length) {
-    toast(`Not yet wired up: ${pending.join(', ')}.`, { kind: 'info', timeout: 6000 });
+    toast(`Unavailable: ${pending.join(', ')}.`, { kind: 'info', timeout: 6000 });
   }
 
   /* Live handles for the arc-verification workflow described in lights.js:
@@ -748,7 +564,7 @@ window.__COLREG__ = { bus, setAspect, setStats, toast, prefs, version: APP_VERSI
 
 start().catch((err) => {
   console.error('[app] boot failed', err);
-  boot.progress(100, 'Startup failed — see console');
+  boot.dismiss();
   toast(`Startup failed: ${err.message}`, { kind: 'err', timeout: 0 });
 });
 
