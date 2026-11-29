@@ -33,7 +33,7 @@ import { loadColregData } from './colreg-data.js';
 import { initQuiz }       from './quiz.js';
 import { initSimulator }  from './simulator.js';
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 
 /** App-wide event bus. Modules listen instead of importing each other. */
 export const bus = new EventTarget();
@@ -296,6 +296,17 @@ function describeBearing(deg) {
   return 'Port bow';
 }
 
+/* Which sidelight an observer at this bearing sees, using the same sector
+   split as the rose ticks: both from right ahead, green to 112.5°, red from
+   247.5°, and only the white sternlight between them. */
+function sidelightAt(deg) {
+  const b = ((deg % 360) + 360) % 360;
+  if (b === 0) return 'both';
+  if (b <= SIDELIGHT_ARC) return 'green';
+  if (b >= 360 - SIDELIGHT_ARC) return 'red';
+  return 'white';
+}
+
 const aspect = {
   value: $('#aspect-value'),
   sector: $('#aspect-sector'),
@@ -336,7 +347,10 @@ function buildAspectTicks() {
 export function setAspect(bearingDeg, rangeM) {
   const b = ((bearingDeg % 360) + 360) % 360;
   if (aspect.value) aspect.value.textContent = String(Math.round(b) % 360).padStart(3, '0');
-  if (aspect.sector) aspect.sector.textContent = describeBearing(Math.round(b));
+  if (aspect.sector) {
+    aspect.sector.textContent = describeBearing(Math.round(b));
+    aspect.sector.dataset.lamp = sidelightAt(Math.round(b));
+  }
   if (aspect.needle) aspect.needle.style.transform = `rotate(${b}deg)`;
   if (aspect.range && Number.isFinite(rangeM)) {
     aspect.range.textContent = Math.round(rangeM).toLocaleString('en');

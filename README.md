@@ -4,7 +4,7 @@ An offline, client-side trainer with 33 vessel configurations, three quiz modes,
 and a two-vessel encounter explorer. Three.js is vendored; the application makes
 no third-party requests and works on GitHub Pages project paths.
 
-**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.2.0
+**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.3.0
 
 ## Run
 

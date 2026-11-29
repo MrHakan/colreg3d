@@ -23,6 +23,15 @@ export function initCatalogue({ data, lights, bus, selectedId: initialId, onSele
   const arcLabel = (l) =>
     typeof l.arc === 'number' ? `${l.arc}°` : `${ARCS[l.arc] ?? '?'}°`;
 
+  /** A lamp dot in a light's real colour; flashing lights are drawn hollow. */
+  function lamp(colour, flashing = false) {
+    const dot = document.createElement('i');
+    dot.className = 'lamp';
+    dot.dataset.colour = colour;
+    if (flashing) dot.dataset.flashing = 'true';
+    return dot;
+  }
+
   function matches(entry) {
     if (filterRule !== 'all' && String(entry.rule.number) !== filterRule) return false;
     if (!query) return true;
@@ -59,9 +68,15 @@ export function initCatalogue({ data, lights, bus, selectedId: initialId, onSele
       name.textContent = entry.name;
       const meta = document.createElement('span');
       meta.className = 'catalogue__meta';
-      meta.textContent = `${entry.lights.length} light${entry.lights.length === 1 ? '' : 's'}` +
+      const lamps = document.createElement('span');
+      lamps.className = 'lamps';
+      lamps.setAttribute('aria-hidden', 'true');
+      for (const l of entry.lights) lamps.append(lamp(l.colour, l.flashing));
+      const count = document.createElement('span');
+      count.textContent = `${entry.lights.length} light${entry.lights.length === 1 ? '' : 's'}` +
         (entry.dayShapes?.length ? ` · ${entry.dayShapes.length} shape${entry.dayShapes.length === 1 ? '' : 's'}` : '');
-      text.append(name, document.createElement('br'), meta);
+      meta.append(lamps, count);
+      text.append(name, meta);
 
       const rule = document.createElement('span');
       rule.className = 'catalogue__rule';
@@ -111,9 +126,9 @@ export function initCatalogue({ data, lights, bus, selectedId: initialId, onSele
         const row = document.createElement('div');
         row.className = 'lightlist__row';
 
-        const swatch = document.createElement('span');
-        swatch.className = 'lightlist__swatch';
-        swatch.dataset.colour = l.colour;
+        const swatch = lamp(l.colour, l.flashing);
+        swatch.classList.add('lightlist__swatch');
+        swatch.setAttribute('aria-hidden', 'true');
 
         const dt = document.createElement('dt');
         dt.className = 'lightlist__name';
@@ -132,9 +147,9 @@ export function initCatalogue({ data, lights, bus, selectedId: initialId, onSele
         const row = document.createElement('div');
         row.className = 'lightlist__row';
 
-        const swatch = document.createElement('span');
-        swatch.className = 'lightlist__swatch';
-        swatch.dataset.colour = 'shape';
+        const swatch = lamp('shape');
+        swatch.classList.add('lightlist__swatch');
+        swatch.setAttribute('aria-hidden', 'true');
 
         const dt = document.createElement('dt');
         dt.className = 'lightlist__name';

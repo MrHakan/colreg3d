@@ -37,7 +37,26 @@ export async function initSimulator({ bus, scene, lights, data }) {
     const roles = { standon: 'Stand-on — keep course and speed', giveway: 'Give-way — keep out of the way', none: 'Continue monitoring' };
     text('own-role', roles[verdict.ownRole]); text('target-role', roles[verdict.targetRole]);
     text('aspect', `${degrees(verdict.aspectFromTarget)} on her`);
-    text('visible-lights', verdict.visibleLights.map((light) => light.label).join(', ') || 'none');
+    const visible = $('visible-lights');
+    if (visible) {
+      visible.replaceChildren();
+      if (!verdict.visibleLights.length) visible.textContent = 'none';
+      else {
+        const list = document.createElement('span');
+        list.className = 'lamp-list';
+        for (const light of verdict.visibleLights) {
+          const tag = document.createElement('span');
+          tag.className = 'lamp-tag';
+          const dot = document.createElement('i');
+          dot.className = 'lamp';
+          dot.dataset.colour = light.colour;
+          dot.setAttribute('aria-hidden', 'true');
+          tag.append(dot, light.label);
+          list.append(tag);
+        }
+        visible.append(list);
+      }
+    }
     text('bearing-trend', verdict.closing ? verdict.riskOfCollision ? 'closing — inside model CPA threshold' : 'closing'
       : verdict.rangeRate > 0.05 ? 'opening' : 'steady range');
     text('cpa', !Number.isFinite(verdict.tcpa) ? 'No relative motion'
