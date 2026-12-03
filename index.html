@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 
   <title>COLREG 3D — Navigational Lights &amp; Shapes Trainer</title>
-  <meta name="description" content="Offline 3D trainer for COLREG Rules 13-31: navigational light arcs, day shapes, aspect identification and multi-vessel encounter classification.">
+  <meta name="description" content="Offline 3D trainer for COLREG Rules 5-31: navigational light arcs, day shapes, aspect identification, encounter classification and a ship-handling simulation with live traffic.">
   <meta name="author" content="COLREG 3D">
 
   <!-- Theme / PWA -->
@@ -129,6 +129,12 @@
             <span class="mode__name">Encounters</span>
             <kbd class="mode__idx" aria-hidden="true">3</kbd>
           </button>
+          <button class="mode" role="tab" id="tab-voyage"
+                  aria-selected="false" aria-controls="panel-region"
+                  data-mode-target="voyage" tabindex="-1">
+            <span class="mode__name">Simulation</span>
+            <kbd class="mode__idx" aria-hidden="true">4</kbd>
+          </button>
         </div>
       </nav>
 
@@ -235,6 +241,91 @@
           <ul class="debug__list" id="debug-list">
             <li class="debug__row"><span>Waiting for the light engine</span></li>
           </ul>
+        </div>
+
+        <!-- Simulation heads-up display (js/voyage.js) -->
+        <div class="voy-hud" id="voy-hud" hidden data-view="bridge" data-paused="false">
+          <div class="voy-conn" role="group" aria-label="Conning display">
+            <div class="voy-conn__cell voy-conn__cell--hdg">
+              <span class="voy-k">HDG</span><b class="voy-v" id="voy-hdg">000.0°</b>
+            </div>
+            <div class="voy-conn__cell">
+              <span class="voy-k">STW kn</span><b class="voy-v" id="voy-spd">0.0</b>
+            </div>
+            <div class="voy-conn__cell">
+              <span class="voy-k">ROT</span><b class="voy-v" id="voy-rot">0°/min</b>
+            </div>
+            <div class="voy-conn__row">
+              <span class="voy-k">Rudder</span>
+              <span class="voy-rudder" id="voy-rudder-bar" aria-hidden="true"><i></i></span>
+              <b id="voy-rudder">Midships</b>
+            </div>
+            <div class="voy-conn__row">
+              <span class="voy-k">Engine</span>
+              <b class="voy-telegraph" id="voy-telegraph" data-order="0">Stop</b>
+              <span class="voy-thruster" id="voy-thruster"></span>
+            </div>
+            <div class="voy-conn__row voy-conn__row--time">
+              <span id="voy-clock">00:00:00</span>
+              <b class="voy-warp" id="voy-warp">×1</b>
+              <span class="voy-view" id="voy-view">Bridge</span>
+              <span class="voy-pct" id="voy-progress-text">0%</span>
+            </div>
+          </div>
+
+          <div class="voy-alerts" id="voy-alerts" role="status" aria-live="polite"></div>
+
+          <div class="voy-marker" id="voy-marker" hidden aria-hidden="true">
+            <span class="voy-marker__box"></span>
+            <span class="voy-marker__text" id="voy-marker-text"></span>
+          </div>
+
+          <figure class="voy-radar">
+            <canvas id="voy-radar" width="232" height="232" role="img"
+                    aria-label="Radar, north up, true vectors of six minutes"></canvas>
+            <figcaption class="voy-radar__cap">
+              <span id="voy-radar-range">3 NM</span>
+              <span class="voy-radar__btns">
+                <button type="button" class="voy-mini" data-voy-cmd="range-in" aria-label="Radar range down" title="Range down (−)">−</button>
+                <button type="button" class="voy-mini" data-voy-cmd="range-out" aria-label="Radar range up" title="Range up (+)">+</button>
+              </span>
+            </figcaption>
+          </figure>
+
+          <div class="voy-pad" role="toolbar" aria-label="Ship controls">
+            <span class="voy-pad__group" role="group" aria-label="Rudder">
+              <button type="button" class="voy-btn" data-voy-cmd="port" title="Rudder 5° port (←; Shift = hard over)">◀ Port</button>
+              <button type="button" class="voy-btn" data-voy-cmd="mid" title="Midships (X)">Mid</button>
+              <button type="button" class="voy-btn" data-voy-cmd="stbd" title="Rudder 5° starboard (→; Shift = hard over)">Stbd ▶</button>
+            </span>
+            <span class="voy-pad__group" role="group" aria-label="Engine telegraph">
+              <button type="button" class="voy-btn" data-voy-cmd="astern" aria-label="Telegraph one step astern" title="Telegraph astern (↓)">▼</button>
+              <button type="button" class="voy-btn" data-voy-cmd="ahead" aria-label="Telegraph one step ahead" title="Telegraph ahead (↑)">▲</button>
+            </span>
+            <span class="voy-pad__group" role="group" aria-label="Bow thruster">
+              <button type="button" class="voy-btn" data-voy-cmd="thr-port" aria-label="Bow thruster to port" title="Bow thruster port (Q)">⇠ Thr</button>
+              <button type="button" class="voy-btn" data-voy-cmd="thr-stbd" aria-label="Bow thruster to starboard" title="Bow thruster starboard (E)">Thr ⇢</button>
+            </span>
+            <span class="voy-pad__group" role="group" aria-label="Signals, view and time">
+              <button type="button" class="voy-btn" data-voy-cmd="short" title="Short blast (H); prolonged blast (J)">Horn</button>
+              <button type="button" class="voy-btn" data-voy-cmd="view" title="Bridge, chase or overhead view (C)">View</button>
+              <button type="button" class="voy-btn" data-voy-cmd="slower" aria-label="Slower time" title="Slower time ([)">«</button>
+              <button type="button" class="voy-btn" data-voy-cmd="pause" aria-label="Pause or resume" title="Pause (Space)">❚❚</button>
+              <button type="button" class="voy-btn" data-voy-cmd="faster" aria-label="Faster time" title="Faster time (])">»</button>
+            </span>
+          </div>
+
+          <div class="voy-debrief" id="voy-debrief" hidden role="dialog" aria-modal="false"
+               aria-labelledby="voy-debrief-title" data-kind="success">
+            <h2 class="voy-debrief__title" id="voy-debrief-title">Voyage complete</h2>
+            <p class="voy-debrief__text" id="voy-debrief-text"></p>
+            <dl class="kv" id="voy-debrief-stats"></dl>
+            <div class="panel__actions">
+              <button class="btn btn--primary" type="button" id="voy-again">Restart same traffic</button>
+              <button class="btn btn--ghost" type="button" id="voy-fresh">New traffic</button>
+              <button class="btn btn--ghost" type="button" id="voy-resume">Continue sailing</button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -492,6 +583,115 @@
             </div>
           </div>
         </section>
+
+        <!-- ========== SIMULATION ========== -->
+        <section class="panel" data-for="voyage" aria-label="Simulation setup">
+          <header class="panel__head">
+            <h2 class="panel__title">Simulation</h2>
+            <p class="panel__sub">Ship handling in live traffic · Rules 5–19</p>
+          </header>
+
+          <div class="panel__body">
+            <div class="voy-scenarios" role="radiogroup" aria-label="Scenario">
+              <button class="voy-scenario" type="button" role="radio" aria-checked="true" data-voy-scenario="strait">
+                <b>Strait transit</b><small>Traffic lanes, ferries, bridge</small>
+              </button>
+              <button class="voy-scenario" type="button" role="radio" aria-checked="false" data-voy-scenario="harbour">
+                <b>Harbour departure</b><small>Unberth, buoyed channel</small>
+              </button>
+              <button class="voy-scenario" type="button" role="radio" aria-checked="false" data-voy-scenario="open">
+                <b>Open sea</b><small>Head-on, crossing, overtaking</small>
+              </button>
+            </div>
+            <p class="field__note" id="voy-brief"></p>
+
+            <div class="voy-fields">
+              <label class="field voy-fields__wide">
+                <span class="field__label">Own ship</span>
+                <select class="field__input" id="voy-ship">
+                  <option value="container">Container ship · 220 m</option>
+                  <option value="ferry">Ro-Pax ferry · 140 m</option>
+                  <option value="coaster">General cargo · 95 m</option>
+                  <option value="tug">Harbour tug · 32 m</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field__label">Traffic</span>
+                <select class="field__input" id="voy-density">
+                  <option value="light">Light</option>
+                  <option value="moderate">Moderate</option>
+                  <option value="heavy">Heavy</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field__label">Visibility</span>
+                <select class="field__input" id="voy-visibility">
+                  <option value="clear">Clear</option>
+                  <option value="haze">Haze · about 2 nm</option>
+                  <option value="fog">Fog · about 0.3 nm</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field__label">Sea</span>
+                <select class="field__input" id="voy-sea">
+                  <option value="calm">Calm</option>
+                  <option value="moderate">Moderate</option>
+                  <option value="rough">Rough</option>
+                </select>
+              </label>
+            </div>
+            <p class="field__note">
+              Day or night: the <strong>Day/Night</strong> button (<kbd>D</kbd>). Visibility and
+              sea apply at once; scenario, ship and traffic on the next start.
+            </p>
+
+            <div class="panel__actions">
+              <button class="btn btn--primary" type="button" id="voy-start">Start voyage</button>
+            </div>
+
+            <div class="voy-objective">
+              <p class="voy-objective__text" id="voy-objective"></p>
+              <div class="voy-meter" aria-hidden="true"><i id="voy-progress"></i></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel panel--grow" data-for="voyage" aria-label="Traffic and rules">
+          <header class="panel__head">
+            <h2 class="panel__title">Traffic &amp; rules</h2>
+            <p class="panel__sub" id="voy-traffic-sub">Nearest vessels · <kbd>T</kbd> selects</p>
+          </header>
+
+          <div class="panel__body">
+            <div class="voy-targets" id="voy-targets" role="group" aria-label="Nearest vessels">
+              <div class="voy-target voy-target--head" aria-hidden="true">
+                <span></span><span>Vessel</span><span>BRG</span><span>NM</span><span>CPA</span><span>TCPA</span>
+              </div>
+            </div>
+            <p class="field__note" id="voy-targets-empty" hidden>No vessels within 12 nm.</p>
+
+            <div class="verdict" id="voy-verdict" data-state="idle">
+              <p class="verdict__rule" id="voy-rule">Rule —</p>
+              <p class="verdict__name" id="voy-situation">—</p>
+            </div>
+
+            <dl class="kv">
+              <div class="kv__row"><dt>Vessel</dt><dd id="voy-t-name">—</dd></div>
+              <div class="kv__row"><dt>Heading · speed</dt><dd id="voy-t-motion">—</dd></div>
+              <div class="kv__row"><dt>Status</dt><dd id="voy-t-status">—</dd></div>
+              <div class="kv__row"><dt>Responsibility</dt><dd id="voy-t-roles">—</dd></div>
+              <div class="kv__row"><dt>Lights you see</dt><dd id="voy-t-lights">—</dd></div>
+              <div class="kv__row"><dt>Day shapes</dt><dd id="voy-t-shapes">—</dd></div>
+            </dl>
+
+            <div class="advice" id="voy-advice">
+              <p>Guidance for the selected vessel, with its rule, appears here.</p>
+            </div>
+
+            <h3 class="subhead">Bridge log</h3>
+            <ol class="voy-log" id="voy-log"></ol>
+          </div>
+        </section>
       </div>
     </main>
 
@@ -516,7 +716,7 @@
         <span class="stat__k">Cache</span>
         <span class="stat__v" id="stat-sw">checking…</span>
       </span>
-      <span class="stat stat--muted" id="stat-version">v1.3.0</span>
+      <span class="stat stat--muted" id="stat-version">v1.4.0</span>
     </footer>
   </div>
 
@@ -535,7 +735,7 @@
       <div class="dialog__body">
         <h3 class="subhead">Global</h3>
         <ul class="keys">
-          <li><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> <span>Switch mode</span></li>
+          <li><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd> <span>Switch mode</span></li>
           <li><kbd>D</kbd> <span>Day / night</span></li>
           <li><kbd>P</kbd> <span>Performance mode</span></li>
           <li><kbd>R</kbd> <span>Reset camera</span></li>
@@ -543,6 +743,21 @@
           <li><kbd>A</kbd> <span>Toggle light arcs</span></li>
           <li><kbd>G</kbd> <span>Arc verification</span></li>
           <li><kbd>?</kbd> <span>This dialog</span></li>
+        </ul>
+
+        <h3 class="subhead">Simulation</h3>
+        <ul class="keys">
+          <li><kbd>←</kbd><kbd>→</kbd> <span>Rudder 5° port / starboard (Shift: hard over)</span></li>
+          <li><kbd>X</kbd> <span>Midships</span></li>
+          <li><kbd>↑</kbd><kbd>↓</kbd> <span>Engine telegraph ahead / astern</span></li>
+          <li><kbd>Q</kbd><kbd>E</kbd> <span>Bow thruster port / starboard</span></li>
+          <li><kbd>H</kbd><kbd>J</kbd> <span>Short / prolonged blast</span></li>
+          <li><kbd>C</kbd> <span>Bridge, chase or overhead view</span></li>
+          <li><kbd>T</kbd> <span>Select next vessel</span></li>
+          <li><kbd>+</kbd><kbd>−</kbd> <span>Radar range</span></li>
+          <li><kbd>Space</kbd> <span>Pause</span></li>
+          <li><kbd>[</kbd><kbd>]</kbd> <span>Slower / faster time (up to ×16)</span></li>
+          <li><kbd>Drag</kbd> <span>Look around from the bridge; wheel to zoom</span></li>
         </ul>
 
         <h3 class="subhead">Quiz</h3>

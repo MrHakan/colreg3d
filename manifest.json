@@ -1,7 +1,7 @@
 {
   "name": "COLREG 3D — Navigational Lights & Shapes Trainer",
   "short_name": "COLREG 3D",
-  "description": "Offline 3D trainer for the International Regulations for Preventing Collisions at Sea: light arcs, day shapes, aspect identification and encounter classification (Rules 13-31).",
+  "description": "Offline 3D trainer for the International Regulations for Preventing Collisions at Sea: light arcs, day shapes, aspect identification, encounter classification and ship-handling simulation in live traffic (Rules 5-31).",
   "id": "./",
   "start_url": "./",
   "scope": "./",
@@ -58,6 +58,12 @@
       "short_name": "Encounters",
       "description": "Classify head-on, crossing and overtaking situations",
       "url": "./?mode=simulator"
+    },
+    {
+      "name": "Ship-handling simulation",
+      "short_name": "Simulation",
+      "description": "Strait transit, harbour departure and open-sea passage in live traffic",
+      "url": "./?mode=voyage"
     }
   ]
 }

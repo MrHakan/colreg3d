@@ -16,9 +16,10 @@
    ========================================================================== */
 
 import { loadThree } from './scene.js';
+import { buildTrainerVessel } from './ship-models.js';
 
-import { ARCS, ARC_CENTRES, norm360, angleDelta, visibilityAt, resolveLight } from './navigation.js';
-export { ARCS, ARC_CENTRES, CUT_OFF_DEG, norm360, angleDelta, visibilityAt } from './navigation.js';
+import { ARCS, ARC_CENTRES, STARBOARD_X, visibilityAt, resolveLight, localAtBearing } from './navigation.js';
+export { ARCS, ARC_CENTRES, CUT_OFF_DEG, STARBOARD_X, norm360, angleDelta, visibilityAt } from './navigation.js';
 
 /** Display approximations of the Annex I §7 chromaticities. */
 export const LIGHT_COLOURS = Object.freeze({
@@ -63,13 +64,13 @@ const DEFAULT_LIGHTS = [
   {
     id: 'sidelight-stbd', label: 'Starboard sidelight', colour: 'green',
     arc: ARCS.SIDELIGHT, centre: ARC_CENTRES.SIDELIGHT_STBD,
-    pos: [VESSEL.beam / 2, 9, 8],
+    pos: [STARBOARD_X * VESSEL.beam / 2, 9, 8],
     rule: 'Rule 23(a)(iii)'
   },
   {
     id: 'sidelight-port', label: 'Port sidelight', colour: 'red',
     arc: ARCS.SIDELIGHT, centre: ARC_CENTRES.SIDELIGHT_PORT,
-    pos: [-VESSEL.beam / 2, 9, 8],
+    pos: [-STARBOARD_X * VESSEL.beam / 2, 9, 8],
     rule: 'Rule 23(a)(iii)'
   },
   {
@@ -122,6 +123,12 @@ export async function initLights(ctx) {
   anchor.add(hull.group);
   // Published so the simulator can tint her for stand-on / give-way.
   anchor.userData.hullMaterials = hull.materials;
+  // Windows glow at night and turn to dark glass by day, following the sky.
+  let lastDay = -1;
+  const unDaylight = scene.onFrame(() => {
+    const t = scene.dayMix ?? 0;
+    if (t !== lastDay) { lastDay = t; hull.setDaylight(t); }
+  });
 
   /* ── Mutable light rig ── */
   let rig = [];                 // [{ def, sprite, lamp, sector, materials }]
@@ -371,7 +378,7 @@ export async function initLights(ctx) {
     visibleLights: (bearing) =>
       rig.filter((r) => visibilityAt(r.def, bearing) > 0.5).map((r) => r.def),
     setConfiguration, setArcsVisible, setShapesVisible, setDebugVisible, setHighlight,
-    dispose() { events.abort(); unsubscribe(); clearRig(); lampGeometry.dispose(); glowTexture.dispose(); }
+    dispose() { events.abort(); unsubscribe(); unDaylight(); clearRig(); lampGeometry.dispose(); glowTexture.dispose(); }
   };
 }
 
@@ -473,8 +480,8 @@ export function makeGlowTexture(THREE) {
 /**
  * Horizontal wedge showing a light's arc of visibility.
  * Built as an explicit triangle fan in the vessel's frame — direction for a
- * relative bearing θ is (sin θ, 0, cos θ), so there is no rotation to get
- * backwards.
+ * relative bearing θ comes from localAtBearing(), so there is no rotation to
+ * get backwards.
  */
 function buildSector(THREE, def, colour) {
   const radius = 42;
@@ -485,9 +492,8 @@ function buildSector(THREE, def, colour) {
   const fades = [1];
 
   for (let i = 0; i <= segments; i++) {
-    const deg = start + (def.arc * i) / segments;
-    const rad = THREE.MathUtils.degToRad(deg);
-    positions.push(Math.sin(rad) * radius, 0, Math.cos(rad) * radius);
+    const p = localAtBearing(start + (def.arc * i) / segments, radius);
+    positions.push(p.x, 0, p.z);
     fades.push(0);
   }
 
@@ -592,108 +598,12 @@ export function buildDayShape(THREE, def, index) {
 }
 
 /**
- * Procedural low-poly vessel: hull, forecastle, superstructure, funnel and
- * two masts. Roughly 3 400 triangles.
+ * The trainer's own vessel: an 80 m general-cargo ship from the procedural
+ * ship library, built around VESSEL's fixed light mounts. Returns
+ * { group, materials: [paint, glow, sail], setDaylight(t), dispose }.
  */
 export function buildVessel(THREE) {
-  const group = new THREE.Group();
-  const { loa, beam, freeboard, draft } = VESSEL;
-
-  const hullMat = new THREE.MeshStandardMaterial({
-    color: 0x1a2430, roughness: 0.82, metalness: 0.08,
-    // A little self-illumination keeps the silhouette readable at night,
-    // where a physically correct hull would be a black hole.
-    emissive: 0x121b26, emissiveIntensity: 1
-  });
-  const deckMat = new THREE.MeshStandardMaterial({
-    color: 0x2a3646, roughness: 0.75, metalness: 0.1, emissive: 0x0c141d
-  });
-  const houseMat = new THREE.MeshStandardMaterial({
-    color: 0x3d4a5c, roughness: 0.7, metalness: 0.05, emissive: 0x121a24
-  });
-  const mastMat = new THREE.MeshStandardMaterial({
-    color: 0x4a5666, roughness: 0.6, metalness: 0.2, emissive: 0x10161e
-  });
-
-  /* Hull: a plan-view outline (pointed bow, transom stern) extruded
-     vertically. Built in the shape's XY plane then rotated so the bow ends up
-     on +Z and the extrusion becomes height. */
-  const half = beam / 2;
-  const shape = new THREE.Shape();
-  shape.moveTo(0, loa / 2);                       // stem
-  shape.quadraticCurveTo(half * 0.9, loa * 0.34, half, loa * 0.16);
-  shape.lineTo(half, -loa * 0.36);
-  shape.quadraticCurveTo(half * 0.95, -loa / 2, half * 0.72, -loa / 2);
-  shape.lineTo(-half * 0.72, -loa / 2);           // transom
-  shape.quadraticCurveTo(-half * 0.95, -loa / 2, -half, -loa * 0.36);
-  shape.lineTo(-half, loa * 0.16);
-  shape.quadraticCurveTo(-half * 0.9, loa * 0.34, 0, loa / 2);
-
-  const hullGeo = new THREE.ExtrudeGeometry(shape, {
-    depth: freeboard + draft,
-    bevelEnabled: true,
-    bevelThickness: 1.1,
-    bevelSize: 0.9,
-    bevelSegments: 2,
-    curveSegments: 6
-  });
-  hullGeo.rotateX(Math.PI / 2);   // shape +Y (length) → +Z, extrusion → -Y
-  hullGeo.translate(0, freeboard, 0);
-  hullGeo.computeVertexNormals();
-  group.add(new THREE.Mesh(hullGeo, hullMat));
-
-  // Main deck
-  const deck = new THREE.Mesh(
-    new THREE.BoxGeometry(beam * 0.98, 0.5, loa * 0.97), deckMat);
-  deck.position.y = freeboard + 0.25;
-  group.add(deck);
-
-  // Forecastle
-  const fc = new THREE.Mesh(
-    new THREE.BoxGeometry(beam * 0.8, 1.6, loa * 0.13), deckMat);
-  fc.position.set(0, freeboard + 1.1, loa * 0.4);
-  group.add(fc);
-
-  // Superstructure block, stepped, aft of midships
-  const houseZ = VESSEL.mast.main.z + 2;
-  const house = new THREE.Mesh(
-    new THREE.BoxGeometry(beam * 0.78, 7.5, 15), houseMat);
-  house.position.set(0, freeboard + 4.2, houseZ);
-  group.add(house);
-
-  const bridge = new THREE.Mesh(
-    new THREE.BoxGeometry(beam * 0.92, 3.2, 8.5), houseMat);
-  bridge.position.set(0, freeboard + 9.5, houseZ + 2);
-  group.add(bridge);
-
-  // Funnel
-  const funnel = new THREE.Mesh(
-    new THREE.CylinderGeometry(1.9, 2.3, 6.5, 12), houseMat);
-  funnel.position.set(0, freeboard + 11.5, houseZ - 5.5);
-  group.add(funnel);
-
-  // Masts — the mounting points for the masthead and all-round lights
-  const foremast = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.32, 0.42, VESSEL.mast.fore.y - freeboard, 8), mastMat);
-  foremast.position.set(0, freeboard + (VESSEL.mast.fore.y - freeboard) / 2, VESSEL.mast.fore.z);
-  group.add(foremast);
-
-  const mainmast = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.32, 0.45, VESSEL.mast.main.y - freeboard - 9, 8), mastMat);
-  mainmast.position.set(
-    0, freeboard + 9 + (VESSEL.mast.main.y - freeboard - 9) / 2, VESSEL.mast.main.z);
-  group.add(mainmast);
-
-  // Sidelight screens — Annex I §5 requires inboard screens matt black, and
-  // they are what physically produces the 112.5° cut-off.
-  const screenMat = new THREE.MeshStandardMaterial({ color: 0x05070a, roughness: 1 });
-  for (const sx of [-1, 1]) {
-    const screen = new THREE.Mesh(new THREE.BoxGeometry(0.3, 1.6, 1.4), screenMat);
-    screen.position.set(sx * (beam / 2 - 0.25), 9, 8);
-    group.add(screen);
-  }
-
-  return { group, materials: [hullMat, deckMat, houseMat, mastMat, screenMat] };
+  return buildTrainerVessel(THREE, VESSEL);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -711,12 +621,12 @@ export function toSceneConfig(entry) {
 
   const named = {
     'allround-green-mast': [0, F.y + 7, F.z],
-    'allround-green-stbd': [6, F.y + 3, F.z],
-    'allround-green-port': [-6, F.y + 3, F.z],
+    'allround-green-stbd': [STARBOARD_X * 6, F.y + 3, F.z],
+    'allround-green-port': [-STARBOARD_X * 6, F.y + 3, F.z],
     'masthead-fwd': [0, F.y, F.z],
     'masthead-aft': [0, M.y, M.z],
-    'sidelight-stbd': [VESSEL.beam / 2, 9, 8],
-    'sidelight-port': [-VESSEL.beam / 2, 9, 8],
+    'sidelight-stbd': [STARBOARD_X * VESSEL.beam / 2, 9, 8],
+    'sidelight-port': [-STARBOARD_X * VESSEL.beam / 2, 9, 8],
     'sternlight': [0, 7, -VESSEL.loa / 2 + 1],
     /* Rule 24(a)(iv): the towing light sits in a vertical line ABOVE the
        sternlight, which is why it gets its own mount rather than sharing. */
@@ -730,11 +640,11 @@ export function toSceneConfig(entry) {
        stern and lower than the forward one. */
     'anchor-fwd': [0, 13, VESSEL.loa / 2 - 6],
     'anchor-aft': [0, 8, -VESSEL.loa / 2 + 4],
-    /* Rule 27(d)(i)/(ii): obstruction and safe-pass sides, shown abeam. */
-    'obstruction-upper': [-VESSEL.beam / 2 - 2, 14, 2],
-    'obstruction-lower': [-VESSEL.beam / 2 - 2, 11, 2],
-    'safepass-upper': [VESSEL.beam / 2 + 2, 14, 2],
-    'safepass-lower': [VESSEL.beam / 2 + 2, 11, 2]
+    /* Rule 27(d)(i)/(ii): obstruction (here to port) and safe-pass sides. */
+    'obstruction-upper': [-STARBOARD_X * (VESSEL.beam / 2 + 2), 14, 2],
+    'obstruction-lower': [-STARBOARD_X * (VESSEL.beam / 2 + 2), 11, 2],
+    'safepass-upper': [STARBOARD_X * (VESSEL.beam / 2 + 2), 14, 2],
+    'safepass-lower': [STARBOARD_X * (VESSEL.beam / 2 + 2), 11, 2]
   };
 
   let stackIndex = 0;

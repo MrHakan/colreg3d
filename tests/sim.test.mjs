@@ -1,0 +1,324 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import * as THREE from '../vendor/three/three.module.min.js';
+import { STARBOARD_X } from '../js/navigation.js';
+import {
+  KN, SHIP_TYPES, OWN_SHIPS, STATUSES, SCENARIOS, SCENARIO_IDS, mulberry32, makeShipSpec, colregEntryId,
+  mountLights, lightRangeNm, parseCharacter, characterOn, createOwnShip, stepOwnShip, assessTarget,
+  createTraffic, shipsCollide, groundingPoints, closestApproach, distance
+} from '../js/sim-core.js';
+import { buildShip, createShipMaterials, DESIGN_TYPES } from '../js/ship-models.js';
+import { buildWorld } from '../js/sim-world.js';
+import { sanitiseVoyagePrefs, formatClock, VOYAGE_DEFAULTS, VISIBILITY } from '../js/voyage.js';
+import { VOYAGE_CHOICES, loadPreferences } from '../js/storage.js';
+
+const doc = JSON.parse(readFileSync(new URL('../data/colreg-rules.json', import.meta.url)));
+const entries = new Map(doc.entries.map((entry) => [entry.id, entry]));
+const materials = createShipMaterials(THREE);
+
+/** Statuses each kind of vessel is given by the traffic generator. */
+const STATUSES_FOR = {
+  container: ['underway', 'anchored', 'moored', 'ram', 'nuc'], tanker: ['underway', 'cbd', 'anchored', 'nuc'],
+  bulk: ['underway', 'anchored'], lng: ['underway', 'cbd'], coaster: ['underway', 'anchored', 'moored'],
+  cruise: ['underway', 'anchored'], ferry: ['underway', 'moored'], tug: ['underway', 'towing'], barge: ['towed'],
+  trawler: ['trawling', 'fishing', 'underway'], sailboat: ['sailing'], motorboat: ['underway'], pilot: ['pilot']
+};
+
+test('every vessel type has a 3D design, and every status maps to a rule-database entry', () => {
+  assert.deepEqual([...DESIGN_TYPES].sort(), Object.keys(SHIP_TYPES).sort());
+  const rng = mulberry32(3);
+  for (const [type, statuses] of Object.entries(STATUSES_FOR)) {
+    for (const L of SHIP_TYPES[type].L) {
+      const spec = makeShipSpec(type, rng, { L });
+      for (const status of statuses) {
+        assert.ok(STATUSES[status], status);
+        const id = colregEntryId(spec, status);
+        if (status === 'moored') { assert.equal(id, null); continue; }
+        assert.ok(entries.has(id), `${type} ${L} m ${status} → ${id}`);
+      }
+    }
+  }
+  assert.equal(colregEntryId(makeShipSpec('motorboat', rng, { L: 10 }), 'underway'), 'power-under-12m');
+  assert.equal(colregEntryId(makeShipSpec('container', rng, { L: 200 }), 'anchored'), 'anchored-50m-and-over');
+});
+
+test('lights land on Annex I positions for every design, size and status', () => {
+  const rng = mulberry32(7);
+  for (const type of DESIGN_TYPES) {
+    for (const L of SHIP_TYPES[type].L) {
+      const spec = makeShipSpec(type, rng, { L });
+      const ship = buildShip(THREE, spec, materials);
+      ship.group.traverse((node) => {
+        if (node.isMesh) assert.ok(node.geometry.attributes.position.array.every(Number.isFinite), `${type} geometry`);
+      });
+      const fb = spec.D - spec.T;
+      for (const status of STATUSES_FOR[type]) {
+        const entry = entries.get(colregEntryId(spec, status));
+        if (!entry) continue;
+        const where = `${type} ${L} m ${status}`;
+        const lights = mountLights(entry, ship.mounts);
+        assert.equal(lights.length, entry.lights.length, where);
+        for (const light of lights) assert.ok(light.pos.length === 3 && light.pos.every(Number.isFinite), `${where} ${light.id}`);
+        const get = (id) => lights.find((light) => light.id === id);
+        const fwd = get('masthead-fwd'), aft = get('masthead-aft'), stbd = get('sidelight-stbd'), port = get('sidelight-port');
+        if (stbd) {
+          assert.equal(Math.sign(stbd.pos[0]), Math.sign(STARBOARD_X), `${where}: green sidelight on the starboard side`);
+          assert.equal(Math.sign(port.pos[0]), -Math.sign(STARBOARD_X), `${where}: red sidelight on the port side`);
+        }
+        if (fwd && aft && L >= 50) {
+          assert.ok(aft.pos[1] - fwd.pos[1] >= 4.5, `${where}: aft masthead 4.5 m above the forward one (Annex I 2(a)(ii))`);
+          assert.ok(fwd.pos[2] - aft.pos[2] >= Math.min(L / 2, 100) - 0.5, `${where}: masthead separation (Annex I 3(a))`);
+          assert.ok(L / 2 - fwd.pos[2] <= L / 4 + 0.5, `${where}: forward masthead in the forward quarter (Annex I 3(a))`);
+        }
+        if (fwd && L >= 20) {
+          assert.ok(fwd.pos[1] - fb >= Math.min(Math.max(spec.B, 6), 12) - 0.3, `${where}: masthead height (Annex I 2(a)(i))`);
+        }
+        if (fwd && stbd) {
+          assert.ok(stbd.pos[1] - fb <= 0.75 * (fwd.pos[1] - fb) + 0.05, `${where}: sidelights below ¾ of the masthead (Annex I 2(g))`);
+        }
+        const stack = lights.filter((light) => light.arc >= 360 && !/anchor/.test(light.id));
+        for (let i = 1; i < stack.length; i++) assert.ok(stack[i].pos[1] < stack[i - 1].pos[1], `${where}: all-round lights stack top-down`);
+        const stern = get('sternlight');
+        if (stern) assert.ok(stern.pos[2] < 0, `${where}: sternlight aft`);
+      }
+      ship.dispose();
+    }
+  }
+});
+
+test('large ships keep the SOLAS V/22 view of the sea ahead clear of cargo', () => {
+  const rng = mulberry32(11);
+  for (const type of ['container', 'tanker', 'bulk', 'lng', 'cruise', 'ferry']) {
+    for (const L of SHIP_TYPES[type].L) {
+      const spec = makeShipSpec(type, rng, { L });
+      const ship = buildShip(THREE, spec, materials);
+      ship.group.updateMatrixWorld(true);
+      const eye = new THREE.Vector3().fromArray(ship.mounts.eye);
+      const ahead = spec.L / 2 + Math.min(2 * spec.L, 500);
+      let blocked = 0;
+      for (let k = -8; k <= 8; k++) {
+        const target = new THREE.Vector3(Math.tan((k * 1.25 * Math.PI) / 180) * (ahead - eye.z), 0, ahead);
+        const direction = target.clone().sub(eye);
+        const far = direction.length();
+        const ray = new THREE.Raycaster(eye, direction.normalize(), 0.3, far - 1);
+        if (ray.intersectObjects(ship.group.children, false).some((hit) => hit.object.userData.bucket !== 'glass')) blocked++;
+      }
+      // Masts and cargo cranes may hide narrow blind sectors (V/22.1.3 allows
+      // up to 10° each); a tier of containers or a tank dome would hide the
+      // whole 20° sector.
+      assert.ok(blocked <= 4, `${type} ${L} m: ${blocked} of 17 sightlines blocked`);
+      ship.dispose();
+    }
+  }
+});
+
+test('Rule 22 ranges and chart light characters', () => {
+  assert.equal(lightRangeNm('masthead-fwd', 200), 6);
+  assert.equal(lightRangeNm('sidelight-stbd', 200), 3);
+  assert.equal(lightRangeNm('masthead-fwd', 30), 5);
+  assert.equal(lightRangeNm('sidelight-port', 30), 2);
+  assert.equal(lightRangeNm('masthead-fwd', 15), 3);
+  assert.equal(lightRangeNm('masthead-fwd', 10), 2);
+  assert.equal(lightRangeNm('sidelight-stbd', 10), 1);
+  assert.equal(lightRangeNm('sternlight', 10), 2);
+  assert.equal(lightRangeNm('all-round-1', 100), 3);
+
+  const fl2 = parseCharacter('Fl(2) W 10s');
+  assert.equal(fl2.colour, 'white'); assert.equal(fl2.period, 10);
+  assert.deepEqual([0.2, 0.8, 1.7, 2.2, 6].map((t) => characterOn(fl2, t)), [true, false, true, false, false]);
+  assert.equal(characterOn(fl2, 10.2), true);
+  const iso = parseCharacter('Iso G 4s');
+  assert.equal(iso.colour, 'green');
+  assert.deepEqual([0.5, 1.9, 2.1, 3.9].map((t) => characterOn(iso, t)), [true, true, false, false]);
+  const oc = parseCharacter('Oc R 6s');
+  assert.deepEqual([1, 4.4, 4.6, 5.9].map((t) => characterOn(oc, t)), [true, true, false, false]);
+  const fixed = parseCharacter('F R');
+  assert.ok([0, 3.3, 1e6].every((t) => characterOn(fixed, t)));
+  assert.equal(parseCharacter('LFl W 10s').period, 10);
+  assert.equal(parseCharacter('Q').period, 1);
+  assert.equal(parseCharacter('VQ(3) 5s').period, 5);
+  assert.throws(() => parseCharacter('Mo(A) 8s'), SyntaxError);
+});
+
+test('own-ship model: big ships carry their way, rudder needs flow, thrusters work at rest', () => {
+  const spec = makeShipSpec('container', mulberry32(1), { L: 220 });
+  const own = createOwnShip(spec, { e: 0, n: 0, heading: 0, telegraph: 0 });
+  own.telegraph = 4;
+  for (let t = 0; t < 120; t += 0.25) stepOwnShip(own, 0.25);
+  const after2min = own.speed / KN;
+  assert.ok(after2min > 3 && after2min < spec.maxSpeedKn * 0.9, `accelerates gradually (${after2min.toFixed(1)} kn)`);
+  for (let t = 0; t < 900; t += 0.25) stepOwnShip(own, 0.25);
+  assert.ok(Math.abs(own.speed / KN - spec.maxSpeedKn) < 0.5);
+  assert.ok(Math.abs(own.heading) < 1e-6 || Math.abs(own.heading - 360) < 1e-6, 'holds her head with the rudder amidships');
+
+  own.rudder = 35;
+  for (let t = 0; t < 30; t += 0.25) stepOwnShip(own, 0.25);
+  assert.ok(own.heading > 10 && own.heading < 180, `starboard rudder turns her to starboard (${own.heading.toFixed(0)}°)`);
+  own.rudder = 0; own.telegraph = 0;
+  const n0 = own.n;
+  for (let t = 0; t < 300; t += 0.25) stepOwnShip(own, 0.25);
+  assert.ok(own.speed > 0.5 * KN, 'still carrying way five minutes after stopping engines');
+  assert.ok(Math.hypot(own.e, own.n - n0) > 500);
+
+  const tug = createOwnShip(makeShipSpec('tug', mulberry32(2), { L: 32 }), { e: 0, n: 0, heading: 90, telegraph: 0 });
+  tug.rudder = 35;
+  for (let t = 0; t < 20; t += 0.25) stepOwnShip(tug, 0.25);
+  assert.ok(Math.abs(tug.heading - 90) < 0.5, 'no steerage way, no turn');
+  tug.thruster = -1;
+  for (let t = 0; t < 20; t += 0.25) stepOwnShip(tug, 0.25);
+  assert.ok(tug.heading < 85, 'bow thruster to port swings her head to port at rest');
+});
+
+test('target assessment applies Rules 13–19 and the Rule 18 hierarchy', () => {
+  const spec = makeShipSpec('container', mulberry32(1), { L: 200 });
+  const own = { e: 0, n: 0, heading: 0, speed: 12 * KN, spec };
+  const at = (bearing, range, heading, kn, status = 'underway') => ({
+    e: range * Math.sin((bearing * Math.PI) / 180), n: range * Math.cos((bearing * Math.PI) / 180),
+    heading, speed: kn * KN, status, spec
+  });
+  const crossing = assessTarget(own, at(45, 3000, 270, 12));
+  assert.ok(crossing.rule.startsWith('Rule 15')); assert.equal(crossing.ownRole, 'giveway');
+  const fromPort = assessTarget(own, at(315, 3000, 90, 12));
+  assert.equal(fromPort.ownRole, 'standon');
+  const nuc = assessTarget(own, at(315, 3000, 90, 6, 'nuc'));
+  assert.equal(nuc.rule, 'Rule 18(a)'); assert.equal(nuc.ownRole, 'giveway');
+  const overtakingNuc = assessTarget(own, at(0, 1500, 0, 3, 'nuc'));
+  assert.equal(overtakingNuc.rule, 'Rule 13(a)'); assert.equal(overtakingNuc.ownRole, 'giveway');
+  const cbd = assessTarget(own, at(315, 3000, 90, 10, 'cbd'));
+  assert.equal(cbd.rule, 'Rule 18(d)');
+  const anchored = assessTarget(own, at(10, 2000, 200, 0, 'anchored'));
+  assert.equal(anchored.rule, 'Rule 30 / Rule 8'); assert.equal(anchored.targetRole, 'none');
+  const headOn = assessTarget(own, at(0, 4000, 180, 12));
+  assert.equal(headOn.rule, 'Rule 14(a)');
+
+  const fog = { visualRange: VISIBILITY.fog.visual, riskCpa: 926 };
+  const unseen = assessTarget(own, at(315, 3000, 90, 12), fog);
+  assert.equal(unseen.rule, 'Rule 19'); assert.equal(unseen.ownRole, 'giveway');
+  assert.match(unseen.action, /avoid an alteration of course to port/);
+  const astern = assessTarget(own, at(160, 3000, 340, 18), fog);
+  assert.equal(astern.rule, 'Rule 19'); assert.match(astern.action, /towards her/);
+  const opening = assessTarget(own, at(90, 3000, 90, 12), fog);
+  assert.equal(opening.ownRole, 'none');
+  assert.notEqual(assessTarget(own, at(315, 400, 90, 12), fog).rule, 'Rule 19', 'in sight inside the visual range');
+});
+
+test('scenarios start own ship afloat with room around her', () => {
+  for (const id of SCENARIO_IDS) {
+    const scenario = SCENARIOS[id];
+    for (const [key, choice] of Object.entries(OWN_SHIPS)) {
+      const spec = makeShipSpec(choice.type, mulberry32(5), { L: choice.L });
+      const own = createOwnShip(spec, scenario.start(spec));
+      assert.deepEqual(groundingPoints(own, scenario.isLand), [], `${id}/${key} starts afloat`);
+      assert.equal(scenario.done(own), false);
+      assert.ok(scenario.progress(own) < 0.05);
+      const traffic = createTraffic(scenario, { seed: 4, density: 'heavy', own });
+      for (const ship of traffic.ships) {
+        assert.equal(shipsCollide(own, ship), false, `${id}/${key}: ${ship.spec.name} placed on top of own ship`);
+      }
+    }
+  }
+});
+
+test('traffic keeps clear of itself and the land, and gives way to own ship', () => {
+  for (const id of SCENARIO_IDS) {
+    const scenario = SCENARIOS[id];
+    for (const seed of [1, 2]) {
+      const spec = makeShipSpec('container', mulberry32(seed), { L: 220 });
+      const own = createOwnShip(spec, scenario.start(spec));
+      own.speed = 0; own.telegraph = 0;          // a stationary own ship tests only the traffic
+      own.e += 20000;                            // …and keeps her out of its way
+      const traffic = createTraffic(scenario, { seed, density: 'heavy', own });
+      for (let t = 0; t < 900; t += 0.5) {
+        traffic.step(0.5, own);
+        const ships = traffic.ships.filter((ship) => ship.mode !== 'moored');
+        for (const ship of ships) {
+          assert.ok(Number.isFinite(ship.e) && Number.isFinite(ship.n) && Number.isFinite(ship.heading), `${id}/${seed} ${ship.spec.name} NaN`);
+          if (ship.mode === 'route' && ship.speed > 0.5) {
+            assert.deepEqual(groundingPoints(ship, scenario.isLand), [], `${id}/${seed} ${ship.spec.name} aground at ${t} s`);
+          }
+        }
+        for (let i = 0; i < ships.length; i++) {
+          for (let j = i + 1; j < ships.length; j++) {
+            const a = ships[i], b = ships[j];
+            if (a.towedBy === b.id || b.towedBy === a.id || a.tow?.barge === b.id || b.tow?.barge === a.id) continue;
+            assert.equal(shipsCollide(a, b), false, `${id}/${seed}: ${a.spec.name} and ${b.spec.name} collide at ${t} s`);
+          }
+        }
+      }
+    }
+  }
+
+  // Own ship on a steady course in open water: vessels crossing from her port
+  // side must keep out of her way (Rule 15) rather than wait for the last moment.
+  const scenario = SCENARIOS.open;
+  const closest = [];
+  for (let seed = 1; seed <= 8; seed++) {
+    const spec = makeShipSpec('container', mulberry32(seed), { L: 220 });
+    const own = createOwnShip(spec, scenario.start(spec));
+    const traffic = createTraffic(scenario, { seed, density: 'moderate', own });
+    const seen = new Map();
+    for (let t = 0; t < 1800; t += 0.5) {
+      stepOwnShip(own, 0.5); traffic.step(0.5, own);
+      for (const ship of traffic.ships) {
+        if (ship.mode !== 'route' || ship.towedBy || ship.tow) continue;
+        let record = seen.get(ship.id);
+        if (!record) { record = { min: Infinity, rule: null }; seen.set(ship.id, record); }
+        const { cpa, tcpa } = closestApproach(own, ship);
+        if (!record.rule && tcpa > 0 && tcpa < 900 && cpa < 1500) {
+          const verdict = assessTarget(own, ship);
+          record.rule = verdict.ownRole === 'standon' && verdict.rule.startsWith('Rule 15') ? 'crossing' : 'other';
+        }
+        record.min = Math.min(record.min, distance(own, ship));
+      }
+    }
+    for (const record of seen.values()) if (record.rule === 'crossing') closest.push(record.min);
+  }
+  assert.ok(closest.length >= 5, `only ${closest.length} crossing encounters`);
+  assert.ok(Math.min(...closest) > 400, `give-way vessels passed own ship at ${Math.round(Math.min(...closest))} m`);
+});
+
+test('3D worlds build headless with terrain that matches the scenario chart', () => {
+  for (const id of SCENARIO_IDS) {
+    const scenario = SCENARIOS[id];
+    const world = buildWorld(THREE, scenario, { lite: true, glowTexture: null, materials });
+    let meshes = 0;
+    world.group.traverse((node) => {
+      if (!node.isMesh) return;
+      meshes++;
+      assert.ok(node.geometry.attributes.position.array.every(Number.isFinite), `${id}: finite geometry`);
+    });
+    assert.ok(meshes > 0);
+    const spec = makeShipSpec('container', mulberry32(1), { L: 220 });
+    const start = scenario.start(spec);
+    assert.ok(world.groundAt(start.e, start.n) < 0, `${id}: own ship starts over water`);
+    const rng = mulberry32(9);
+    const { e0, e1, n0, n1 } = scenario.terrain;
+    let agree = 0, samples = 0;
+    for (let i = 0; i < 400; i++) {
+      const e = e0 + (e1 - e0) * rng(), n = n0 + (n1 - n0) * rng();
+      const land = scenario.isLand(e, n);
+      const h = world.groundAt(e, n);
+      if (Math.abs(h) < 6) continue;          // the mesh is coarser than the chart right at the shore
+      samples++;
+      if (land === h > 0) agree++;
+    }
+    assert.ok(agree / samples > 0.95, `${id}: terrain agrees with the chart at ${agree}/${samples} points`);
+    for (const beacon of world.beacons) assert.ok(beacon.character?.period >= 0, `${id}: beacon character`);
+    world.dispose();
+  }
+});
+
+test('simulation preferences survive corrupt storage', () => {
+  assert.deepEqual(sanitiseVoyagePrefs(null), { ...VOYAGE_DEFAULTS });
+  assert.deepEqual(sanitiseVoyagePrefs({ scenario: 'harbour', ship: 'tug', density: 'x', visibility: 'fog', sea: 9 }),
+    { ...VOYAGE_DEFAULTS, scenario: 'harbour', ship: 'tug', visibility: 'fog' });
+  for (const [key, list] of Object.entries(VOYAGE_CHOICES)) assert.equal(list[0], VOYAGE_DEFAULTS[key], `${key} default`);
+  assert.deepEqual(VOYAGE_CHOICES.scenario, [...SCENARIO_IDS]);
+  assert.deepEqual([...VOYAGE_CHOICES.ship].sort(), Object.keys(OWN_SHIPS).sort());
+  const prefs = loadPreferences({ getItem: () => JSON.stringify({ mode: 'voyage', voyage: { scenario: 'open', ship: 'yacht' } }), setItem() {} });
+  assert.equal(prefs.mode, 'voyage');
+  assert.deepEqual(prefs.voyage, { ...VOYAGE_DEFAULTS, scenario: 'open' });
+  assert.equal(formatClock(3725.9), '01:02:05');
+  assert.equal(formatClock(-4), '00:00:00');
+});

@@ -51,6 +51,25 @@ export const CUT_OFF_DEG = 2;
 
 export const norm360 = (deg) => ((deg % 360) + 360) % 360;
 
+/* ── Scene frame ───────────────────────────────────────────────────────────
+   Three.js is right-handed with +Y up. Facing a vessel's bow (+Z) with +Y up,
+   the right hand points along −X, so STARBOARD IS −X. Mapping starboard to +X
+   would render every vessel as its mirror image: seen from astern, the green
+   sidelight would appear on the left. All scene code goes through these two
+   helpers instead of writing atan2/sin/cos by hand. */
+export const STARBOARD_X = -1;
+
+/** Relative bearing (deg, clockwise from the bow) of a point in a vessel frame. */
+export function bearingOfLocal(x, z) {
+  return norm360((Math.atan2(-x, z) * 180) / Math.PI);
+}
+
+/** Local x/z of the point on a relative bearing at a given range. */
+export function localAtBearing(bearingDeg, range = 1) {
+  const r = (bearingDeg * Math.PI) / 180;
+  return { x: -Math.sin(r) * range, z: Math.cos(r) * range };
+}
+
 /** Smallest signed difference a → b, in (-180, 180]. */
 export function angleDelta(a, b) {
   let d = norm360(b) - norm360(a);

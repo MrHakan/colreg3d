@@ -1,9 +1,9 @@
 {
   "name": "colreg3d",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
-  "description": "Offline COLREG lights, shapes and encounter trainer",
+  "description": "Offline COLREG lights, shapes, encounter trainer and ship-handling simulation",
   "engines": {
     "node": ">=22"
   },

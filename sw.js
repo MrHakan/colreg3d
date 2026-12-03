@@ -1,5 +1,5 @@
 /* Versioned, immutable offline snapshots. An update activates only after Reload. */
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const THREE_VERSION = '0.185.1';
 // Caches are origin-wide; isolate each project path before deleting old versions.
 const CACHE_PREFIX = `colreg3d-${encodeURIComponent(new URL(self.registration.scope).pathname)}-`;
@@ -23,6 +23,10 @@ const APP_SHELL = [
   './js/colreg-data.js',
   './js/quiz.js',
   './js/simulator.js',
+  './js/ship-models.js',
+  './js/sim-core.js',
+  './js/sim-world.js',
+  './js/voyage.js',
   './data/colreg-rules.json',
   './assets/icons/icon.svg',
   './assets/icons/icon-192.png',

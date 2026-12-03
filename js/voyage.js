@@ -1,0 +1,1285 @@
+/* ==========================================================================
+   COLREG 3D — Simulation mode
+   --------------------------------------------------------------------------
+   The ship-handling simulator: take command of a vessel in one of three
+   scenarios (strait transit, harbour departure, open sea), con her with the
+   telegraph, rudder and bow thruster, and keep clear of random traffic that
+   shows the lights and shapes of its status and obeys the rules itself.
+
+     view     bridge (drag to look, wheel to zoom), chase and overhead cameras
+     sensors  radar PPI with land, buoys, targets and true vectors
+     rules    live Rules 13–19 assessment of every target, Rule 16/17/19
+              prompts, scenario warnings (Rules 6, 9, 10) and a debrief
+
+   The simulation itself lives in sim-core.js (pure, tested in Node); this
+   module renders it and owns the bridge's DOM. Navigation coordinates map to
+   the scene as x = −e, z = n, rotation.y = −heading.
+   ========================================================================== */
+
+import {
+  SCENARIOS, OWN_SHIPS, KN, NM, mulberry32, makeShipSpec, createOwnShip, stepOwnShip, createTraffic,
+  assessTarget, closestApproach, shipsCollide, groundingPoints, mountLights, lightRangeNm, telegraphEntry,
+  colregEntryId, RUDDER_MAX, distance
+} from './sim-core.js';
+import { createShipMaterials, buildShip } from './ship-models.js';
+import { buildWorld } from './sim-world.js';
+import { makeGlowTexture, LIGHT_COLOURS } from './lights.js';
+import { visibilityAt, bearingOfLocal, norm360, angleDelta } from './navigation.js';
+
+const RAD = Math.PI / 180;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const smooth = (a, b, x) => {
+  const t = clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const lerp = (a, b, t) => a + (b - a) * t;
+
+const STEP = 0.25;                         // fixed simulation step, seconds
+const WARPS = [1, 2, 4, 8, 16];
+const VIEWS = ['bridge', 'chase', 'overhead'];
+const VIEW_LABEL = { bridge: 'Bridge', chase: 'Chase', overhead: 'Overhead' };
+const RADAR_RANGES = [0.75, 1.5, 3, 6, 12];
+const DEFAULT_FOV = 42;
+
+export const VISIBILITY = Object.freeze({
+  clear: { label: 'Clear', fogNear: 1500, fogFar: 14000, visual: Infinity, restricted: false },
+  haze: { label: 'Haze — about 2 nm', fogNear: 500, fogFar: 4800, visual: 3700, restricted: true },
+  fog: { label: 'Fog — about 0.3 nm', fogNear: 30, fogFar: 750, visual: 560, restricted: true }
+});
+export const SEA_STATES = Object.freeze({
+  calm: { label: 'Calm', chop: 0.35 },
+  moderate: { label: 'Moderate', chop: 1 },
+  rough: { label: 'Rough', chop: 2 }
+});
+export const DENSITIES = Object.freeze(['light', 'moderate', 'heavy']);
+export const VOYAGE_DEFAULTS = Object.freeze({ scenario: 'strait', ship: 'container', density: 'moderate', visibility: 'clear', sea: 'moderate' });
+
+const ROLE_TEXT = { standon: 'Stand-on', giveway: 'Give-way', none: 'No role yet' };
+const TYPE_SHORT = {
+  container: 'Container', tanker: 'Tanker', bulk: 'Bulker', lng: 'LNG', coaster: 'Cargo', cruise: 'Cruise',
+  ferry: 'Ferry', tug: 'Tug', barge: 'Barge', trawler: 'Fishing', sailboat: 'Yacht', motorboat: 'Motor yacht', pilot: 'Pilot'
+};
+
+const fmtDeg = (d) => `${String(Math.round(norm360(d)) % 360).padStart(3, '0')}°`;
+const fmtNm = (m) => (m / NM < 10 ? (m / NM).toFixed(2) : (m / NM).toFixed(1));
+export function formatClock(seconds) {
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+function fmtTcpa(t) {
+  if (!Number.isFinite(t) || t <= 0) return '—';
+  const m = Math.floor(t / 60);
+  return m >= 60 ? '>60m' : `${m}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+}
+
+/** Validates stored voyage settings against the option lists. */
+export function sanitiseVoyagePrefs(value) {
+  const v = value && typeof value === 'object' ? value : {};
+  const ok = (key, list) => (list.includes(v[key]) ? v[key] : VOYAGE_DEFAULTS[key]);
+  return {
+    scenario: ok('scenario', Object.keys(SCENARIOS)),
+    ship: ok('ship', Object.keys(OWN_SHIPS)),
+    density: ok('density', DENSITIES),
+    visibility: ok('visibility', Object.keys(VISIBILITY)),
+    sea: ok('sea', Object.keys(SEA_STATES))
+  };
+}
+
+/* ── Textures ──────────────────────────────────────────────────────────── */
+
+function makeWakeTexture(THREE) {
+  const w = 64, h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const g = canvas.getContext('2d');
+  const img = g.createImageData(w, h);
+  const rng = mulberry32(42);
+  const streaks = Array.from({ length: w }, () => 0.55 + 0.45 * rng());
+  for (let y = 0; y < h; y++) {
+    const along = y / (h - 1);                      // 0 tail … 1 stern
+    for (let x = 0; x < w; x++) {
+      const across = Math.abs(x / (w - 1) - 0.5) * 2;
+      const edge = 1 - smooth(0.55, 1, across);
+      const centre = 0.55 + 0.45 * (1 - smooth(0, 0.35, across));
+      const a = along ** 1.6 * edge * centre * streaks[x] * (0.75 + 0.25 * rng());
+      const i = (y * w + x) * 4;
+      img.data[i] = img.data[i + 1] = img.data[i + 2] = 255;
+      img.data[i + 3] = Math.round(255 * clamp(a, 0, 1));
+    }
+  }
+  g.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function wakeGeometry(THREE) {
+  // Local frame: z = 0 at the stern, z = −1 at the tail; spreads to ±1.6.
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute([-0.5, 0, 0, 0.5, 0, 0, -1.6, 0, -1, 1.6, 0, -1], 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 1, 1, 1, 0, 0, 1, 0], 2));
+  geo.setIndex([0, 1, 2, 1, 3, 2]);
+  return geo;
+}
+
+/* ── Horn (Rules 34 and 35) ────────────────────────────────────────────── */
+
+let audio = null;
+function soundHorn(seconds) {
+  try { audio ??= new AudioContext(); } catch { return; }
+  if (audio.state === 'suspended') audio.resume();
+  const t = audio.currentTime;
+  const out = audio.createGain();
+  out.gain.setValueAtTime(0, t);
+  out.gain.linearRampToValueAtTime(0.16, t + 0.06);
+  out.gain.setValueAtTime(0.16, t + seconds - 0.1);
+  out.gain.linearRampToValueAtTime(0, t + seconds);
+  const filter = audio.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.value = 900;
+  filter.connect(out).connect(audio.destination);
+  // Annex III: a large vessel's whistle sounds between 70 and 200 Hz.
+  for (const [f, type, level] of [[118, 'sawtooth', 0.5], [177, 'square', 0.18], [236, 'sawtooth', 0.22]]) {
+    const osc = audio.createOscillator();
+    osc.type = type; osc.frequency.value = f;
+    const g = audio.createGain();
+    g.gain.value = level;
+    osc.connect(g).connect(filter);
+    osc.start(t); osc.stop(t + seconds + 0.05);
+  }
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   Controller
+   ══════════════════════════════════════════════════════════════════════════ */
+
+export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) {
+  const $ = (id) => document.getElementById(`voy-${id}`);
+  const hud = $('hud');
+  const startButton = $('start');
+  if (!scene || scene.pending || !hud) {
+    const brief = $('brief');
+    if (brief) brief.textContent = 'The simulation needs the 3D view, which is not available in this browser.';
+    if (startButton) startButton.disabled = true;
+    return { pending: true };
+  }
+
+  const { THREE, camera, controls, renderer } = scene;
+  const events = new AbortController();
+  const on = (el, type, fn, opts = {}) => el?.addEventListener(type, fn, { signal: events.signal, ...opts });
+  const settings = sanitiseVoyagePrefs(prefs?.voyage);
+  const entries = new Map((data?.entries ?? []).map((e) => [e.id, e]));
+
+  const glowTexture = makeGlowTexture(THREE);
+  const materials = createShipMaterials(THREE);
+  const wakeTexture = makeWakeTexture(THREE);
+  const wakeGeo = wakeGeometry(THREE);
+  const shapeMat = new THREE.MeshStandardMaterial({ color: 0x0c0e11, roughness: 0.92 });
+  const shapeGeo = {
+    ball: new THREE.SphereGeometry(0.5, 14, 10),
+    cone: new THREE.ConeGeometry(0.5, 1, 14),
+    cylinder: new THREE.CylinderGeometry(0.5, 0.5, 1, 14)
+  };
+
+  const root = new THREE.Group();
+  root.name = 'voyage';
+  root.visible = false;
+  scene.scene.add(root);
+
+  const towLines = new THREE.LineSegments(
+    new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(16 * 6), 3)),
+    new THREE.LineBasicMaterial({ color: 0x24282c })
+  );
+  towLines.frustumCulled = false;
+  root.add(towLines);
+
+  let world = null;
+  let session = null;
+  let active = false;
+  let view = 'bridge';
+  const look = { yaw: 0, pitch: -1.5, fov: 48 };
+  let radarIndex = 2;
+  let selectedId = null;
+  const visuals = new Map();
+  const followPrev = new THREE.Vector3();
+  const tmp = new THREE.Vector3();
+  const tmp2 = new THREE.Vector3();
+  let savedTargetVisible = false;
+
+  /* ── Ship visuals ──────────────────────────────────────────────────── */
+
+  function buildShapes(defs, mounts, spec) {
+    if (!defs?.length) return null;
+    const m = mounts.shapes ?? mounts.stack;
+    // Annex I §6: balls ≥ 0.6 m; drawn larger than scale so they read at range.
+    const d = clamp(spec.L / 60, 0.6, 1.5) * 1.7;
+    const group = new THREE.Group();
+    let y = m.top;
+    const gap = Math.max(m.step ?? 1.5, d * 1.55);
+    const put = (geo, sy, flip, dy = 0) => {
+      const mesh = new THREE.Mesh(geo, shapeMat);
+      mesh.scale.set(d, d * sy, d);
+      mesh.position.set(m.x ?? 0, y + dy, m.z);
+      if (flip) mesh.rotation.x = Math.PI;
+      group.add(mesh);
+    };
+    for (const def of defs) {
+      for (let i = 0; i < (def.count ?? 1); i++) {
+        if (def.shape === 'ball') put(shapeGeo.ball, 1, false);
+        else if (def.shape === 'cylinder') put(shapeGeo.cylinder, 1.6, false);
+        else if (def.shape === 'diamond') { put(shapeGeo.cone, 0.8, false, d * 0.4); put(shapeGeo.cone, 0.8, true, -d * 0.4); }
+        else if (def.shape === 'cone') {
+          const together = def.arrangement === 'apexes-together';
+          put(shapeGeo.cone, 1, def.arrangement === 'apex downwards' || (together && i === 0));
+          if (together && i === 0) { y -= d * 1.05; continue; }
+        } else continue;
+        y -= gap;
+      }
+    }
+    return group;
+  }
+
+  function disposeConfiguration(v) {
+    for (const l of v.lights) { l.sprite.removeFromParent(); l.sprite.material.dispose(); }
+    v.lights = [];
+    v.shapes?.removeFromParent();
+    v.shapes = null;
+  }
+
+  function setConfiguration(v, entryId) {
+    disposeConfiguration(v);
+    v.entryId = entryId;
+    const entry = entryId ? entries.get(entryId) : null;
+    v.entry = entry;
+    if (!entry) return;
+    const L = v.entity.spec.L;
+    for (const def of mountLights(entry, v.built.mounts)) {
+      const mat = new THREE.SpriteMaterial({
+        map: glowTexture, color: LIGHT_COLOURS[def.colour] ?? LIGHT_COLOURS.white, transparent: true,
+        blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, fog: false, opacity: 0
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.position.fromArray(def.pos);
+      sprite.renderOrder = 11;
+      sprite.visible = false;
+      v.holder.add(sprite);
+      v.lights.push({ def, sprite, range: lightRangeNm(def.id, L) * NM, base: L >= 50 ? 1.9 : L >= 20 ? 1.4 : 0.9, sight: 1 });
+    }
+    v.shapes = buildShapes(entry.dayShapes, v.built.mounts, v.entity.spec);
+    if (v.shapes) v.holder.add(v.shapes);
+  }
+
+  function createVisual(entity, isOwn = false) {
+    const built = buildShip(THREE, entity.spec, materials);
+    const holder = new THREE.Group();
+    holder.add(built.group);
+    root.add(holder);
+    const wakeMat = new THREE.MeshBasicMaterial({
+      map: wakeTexture, transparent: true, depthWrite: false, opacity: 0, side: THREE.DoubleSide,
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2
+    });
+    const wake = new THREE.Mesh(wakeGeo, wakeMat);
+    wake.renderOrder = 2;
+    root.add(wake);
+    const v = {
+      id: entity.id, entity, built, holder, wake, isOwn, lights: [], shapes: null, entryId: undefined, entry: null,
+      phase: (entity.spec.seed % 1000) / 159, prevHeading: entity.heading, rot: 0
+    };
+    setConfiguration(v, entity.entryId);
+    return v;
+  }
+
+  function disposeVisual(v) {
+    disposeConfiguration(v);
+    v.built.dispose();
+    v.holder.removeFromParent();
+    v.wake.removeFromParent();
+    v.wake.material.dispose();
+  }
+
+  /** Places a visual: position, heading, sea motion and heel in a turn. */
+  function place(v, s, t, dt) {
+    const L = s.spec.L;
+    const chop = session.sea.chop;
+    const size = clamp(70 / L, 0.12, 1.6);
+    if (dt > 0) {
+      const turn = angleDelta(v.prevHeading, s.heading) / dt;
+      v.rot += (turn - v.rot) * Math.min(1, dt * 1.5);
+      v.prevHeading = s.heading;
+    }
+    const kn = Math.max(0, s.speed / KN);
+    const heel = -clamp(v.rot * kn * 0.0035, -0.08, 0.08);
+    const heave = Math.sin((t * Math.PI * 2) / (5 + L * 0.02) + v.phase) * 0.35 * chop * size;
+    const roll = Math.sin((t * Math.PI * 2) / (6 + L * 0.035) + v.phase * 1.3) * 0.05 * chop * size + heel;
+    const pitch = Math.sin((t * Math.PI * 2) / (4.5 + L * 0.02) + v.phase * 0.7) * 0.014 * chop * size;
+    v.holder.position.set(-s.e, heave, s.n);
+    v.holder.rotation.set(pitch, -s.heading * RAD, roll, 'YXZ');
+    v.roll = roll;
+    // Wake from the stern, length and strength with speed.
+    const h = s.heading * RAD;
+    const sternE = s.e - Math.sin(h) * L * 0.48, sternN = s.n - Math.cos(h) * L * 0.48;
+    v.wake.position.set(-sternE, 0.12 + chop * 0.28, sternN);
+    v.wake.rotation.set(0, -h, 0);
+    const length = Math.max(L * (0.45 + kn * 0.09), 12 + kn * 7);
+    v.wake.scale.set(s.spec.B * 1.05, 1, length);
+    const day = scene.dayMix ?? 0;
+    v.wake.material.opacity = clamp(kn / 12, 0, 1) * lerp(0.22, 0.6, day);
+    v.wake.material.color.setScalar(lerp(0.35, 1, day));
+    v.wake.visible = kn > 0.4;
+  }
+
+  /* ── Sessions ──────────────────────────────────────────────────────── */
+
+  function ensureWorld(scenario) {
+    if (world?.scenarioId === scenario.id) return;
+    world?.dispose();
+    world = buildWorld(THREE, scenario, { lite: scene.lite, glowTexture, materials });
+    world.scenarioId = scenario.id;
+    root.add(world.group);
+  }
+
+  function endSession() {
+    if (!session) return;
+    for (const v of visuals.values()) disposeVisual(v);
+    visuals.clear();
+    if (session.ownVisual) disposeVisual(session.ownVisual);
+    session = null;
+    selectedId = null;
+  }
+
+  function startSession(seed = (Math.random() * 2 ** 31) >>> 0) {
+    endSession();
+    const scenario = SCENARIOS[settings.scenario];
+    ensureWorld(scenario);
+    const shipDef = OWN_SHIPS[settings.ship];
+    const spec = makeShipSpec(shipDef.type, mulberry32(seed ^ 0x51f15e), { L: shipDef.L, name: 'Own ship' });
+    const own = createOwnShip(spec, scenario.start(spec));
+    own.id = -1;
+    own.status = 'underway';
+    own.entryId = colregEntryId(spec, 'underway');
+    const traffic = createTraffic(scenario, { seed, density: settings.density, own });
+    session = {
+      seed, scenario, own, traffic, time: 0, acc: 0, warpIndex: 0, paused: false, result: null, completed: false,
+      vis: VISIBILITY[settings.visibility], sea: SEA_STATES[settings.sea],
+      stats: { distance: 0, closest: Infinity, closestName: '', alerts: new Map() },
+      active: new Map(), log: [], alerts: [], warnClock: 0, panelClock: 0, radarClock: 0, landClock: 0, hudClock: 0,
+      label: `${scenario.label} · ${shipDef.label}`, ownKey: settings.ship, density: settings.density
+    };
+    session.ownVisual = createVisual(own, true);
+    look.yaw = 0; look.pitch = -1.5;
+    applyConditions();
+    applyView();
+    hideDebrief();
+    log(`${scenario.label}: ${scenario.objective}`);
+    if (session.vis.restricted) log('Restricted visibility: Rule 19 applies to vessels not in sight. Sound the signals of Rule 35.');
+    updateSetupUi();
+    updatePanel(true);
+    landCache.valid = false;
+    bus?.dispatchEvent(new CustomEvent('voyage:start', { detail: { scenario: scenario.id, seed } }));
+    return session;
+  }
+
+  function applyConditions() {
+    if (!session) return;
+    session.vis = VISIBILITY[settings.visibility];
+    session.sea = SEA_STATES[settings.sea];
+    if (active) {
+      scene.setFog(session.vis.fogNear, session.vis.fogFar);
+      scene.setSeaState(session.sea.chop);
+    }
+  }
+
+  /* ── Simulation ────────────────────────────────────────────────────── */
+
+  function simulate(frameDt) {
+    if (!session || session.paused || session.result) return;
+    session.acc += frameDt * WARPS[session.warpIndex];
+    let steps = 0;
+    while (session.acc >= STEP && steps < 64) {
+      stepOnce(STEP);
+      session.acc -= STEP;
+      steps++;
+      if (session.result) break;
+    }
+    if (steps >= 64) session.acc = 0;
+  }
+
+  function stepOnce(dt) {
+    const { own, traffic, scenario, stats } = session;
+    const e0 = own.e, n0 = own.n;
+    stepOwnShip(own, dt);
+    traffic.step(dt, own);
+    session.time += dt;
+    stats.distance += Math.hypot(own.e - e0, own.n - n0);
+    for (const s of traffic.ships) {
+      const d = distance(own, s);
+      if (d < stats.closest) { stats.closest = d; stats.closestName = s.spec.name; }
+      if (d < (own.spec.L + s.spec.L) / 2 + 30 && shipsCollide(own, s)) {
+        finish('collision', `Collision with ${s.spec.name} (${STATUS_LABEL(s)}).`, s);
+        return;
+      }
+    }
+    const aground = groundingPoints(own, scenario.isLand);
+    if (aground.length) {
+      finish('grounding', `Aground — ${aground.join(' and ')} on the ${scenario.id === 'harbour' ? 'shore or breakwater' : 'shore'}.`);
+      return;
+    }
+    if (!session.completed && scenario.done(own)) {
+      session.completed = true;
+      finish('success', scenario.id === 'harbour' ? 'Fairway buoy reached: departure complete.'
+        : scenario.id === 'strait' ? 'Northern entrance cleared: strait transit complete.'
+          : 'Eight miles made good: passage complete.');
+    }
+  }
+
+  const STATUS_LABEL = (s) => `${TYPE_SHORT[s.spec.type] ?? s.spec.label}, ${(STATUS_TEXT[s.status] ?? s.status)}`;
+  const STATUS_TEXT = {
+    underway: 'underway', anchored: 'at anchor', moored: 'alongside', towing: 'towing', towed: 'towed',
+    trawling: 'trawling', fishing: 'fishing', sailing: 'sailing', pilot: 'on pilotage duty', cbd: 'constrained by draught',
+    nuc: 'not under command', ram: 'restricted in ability to manoeuvre'
+  };
+
+  function finish(kind, text, other = null) {
+    session.result = { kind, text, other: other?.spec.name ?? null, time: session.time };
+    if (kind !== 'success') {
+      session.own.speed = 0; session.own.rot = 0;
+    }
+    log(text, kind === 'success' ? 'good' : 'bad');
+    if (kind !== 'success') soundHorn(1.2);
+    showDebrief();
+  }
+
+  /* ── Assessment, alerts and warnings ───────────────────────────────── */
+
+  function assessAll() {
+    const { own, traffic, scenario, vis } = session;
+    const narrow = scenario.narrowAt(own.e, own.n);
+    const ctx = { narrow, visualRange: vis.restricted ? vis.visual : 0, riskCpa: narrow ? 250 : 926 };
+    const out = [];
+    for (const s of traffic.ships) {
+      const range = distance(own, s);
+      if (range > 12 * NM) continue;
+      const a = assessTarget(own, s, ctx);
+      const { cpa, tcpa } = closestApproach(own, s);
+      out.push({ ship: s, a, range, cpa, tcpa });
+    }
+    out.sort((p, q) => p.range - q.range);
+    return { list: out, narrow, ctx };
+  }
+
+  function computeAlerts(list, narrow) {
+    const { own, vis } = session;
+    const alerts = [];
+    const closeCpa = narrow ? 250 : 926;
+    for (const t of list) {
+      const { ship: s, a, cpa, tcpa, range } = t;
+      if (s.towedBy) continue;
+      const name = s.spec.name;
+      const soon = tcpa > 0 && tcpa < 12 * 60 && cpa < closeCpa;
+      if (range < (own.spec.L + s.spec.L) / 2 + Math.max(60, own.spec.L * 0.6) && tcpa > 0 && cpa < (own.spec.L + s.spec.L) / 2 + 40) {
+        alerts.push({ id: `danger:${s.id}`, level: 3, rule: 'Rule 8', text: `Close quarters with ${name} — take immediate action.` });
+      } else if (a.rule === 'Rule 19' && soon) {
+        alerts.push({ id: `r19:${s.id}`, level: 2, rule: 'Rule 19(d)', text: `${name} by radar only, CPA ${fmtNm(cpa)} nm — ${a.relBearing < 90 || a.relBearing > 270 ? 'avoid altering to port' : 'do not alter towards her'}.` });
+      } else if (a.ownRole === 'giveway' && soon && s.status !== 'anchored' && s.status !== 'moored') {
+        alerts.push({ id: `r16:${s.id}`, level: 2, rule: a.rule.startsWith('Rule 18') ? 'Rule 18 / 16' : 'Rule 16', text: `Give way to ${name} (${a.situation.toLowerCase()}): take early and substantial action.` });
+      } else if ((s.status === 'anchored' || s.status === 'moored') && tcpa > 0 && tcpa < 6 * 60 && cpa < Math.max(150, own.spec.L)) {
+        alerts.push({ id: `r8:${s.id}`, level: 2, rule: 'Rule 8', text: `${name} ${s.status === 'anchored' ? 'at anchor' : 'alongside'} — pass at a safe distance.` });
+      } else if (a.ownRole === 'standon' && tcpa > 0 && cpa < closeCpa * 0.4) {
+        if (tcpa < 3 * 60) alerts.push({ id: `r17b:${s.id}`, level: 3, rule: 'Rule 17(b)', text: `${name} is not keeping clear — take the action that best aids to avoid collision.` });
+        else if (tcpa < 8 * 60) alerts.push({ id: `r17a:${s.id}`, level: 1, rule: 'Rule 17(a)(ii) / 34(d)', text: `${name} should be giving way. Sound at least five short blasts (H×5) if in doubt; you may act if she does not.` });
+      }
+    }
+    if (vis.restricted && Math.abs(own.speed) / KN > (narrowSpeed(narrow))) {
+      alerts.push({ id: 'r6', level: 1, rule: 'Rule 6 / 19(b)', text: 'Restricted visibility: proceed at a safe speed adapted to the conditions.' });
+    }
+    return alerts.sort((p, q) => q.level - p.level);
+  }
+  const narrowSpeed = (narrow) => (session.vis === VISIBILITY.fog ? (narrow ? 8 : 10) : 14);
+
+  function trackAlerts(alerts) {
+    const { stats } = session;
+    const now = new Set();
+    for (const al of alerts) {
+      now.add(al.id);
+      if (!session.active.has(al.id)) {
+        session.active.set(al.id, session.time);
+        const key = al.rule;
+        stats.alerts.set(key, (stats.alerts.get(key) ?? 0) + 1);
+        if (al.level >= 2) log(`${al.rule}: ${al.text}`, al.level >= 3 ? 'bad' : 'warn');
+      }
+    }
+    for (const id of [...session.active.keys()]) if (!now.has(id)) session.active.delete(id);
+  }
+
+  /* ── Camera ────────────────────────────────────────────────────────── */
+
+  function ownWorldPosition(out) {
+    const own = session.own;
+    return out.set(-own.e, 0, own.n);
+  }
+
+  function applyView() {
+    if (!session) return;
+    const own = session.own;
+    const L = own.spec.L;
+    scene.setControlsDriven(view !== 'bridge');
+    ownWorldPosition(followPrev);
+    if (view === 'bridge') {
+      camera.fov = look.fov;
+    } else {
+      camera.fov = DEFAULT_FOV;
+      const height = own.spec.D;
+      controls.target.set(followPrev.x, height, followPrev.z);
+      if (view === 'chase') {
+        const dist = Math.max(70, L * 2.3);
+        const b = (own.heading + 200) * RAD;
+        const flat = dist * Math.cos(17 * RAD);
+        camera.position.set(followPrev.x - Math.sin(b) * flat, height + dist * Math.sin(17 * RAD), followPrev.z + Math.cos(b) * flat);
+      } else {
+        const dist = Math.max(450, L * 6);
+        camera.position.set(followPrev.x, height + dist, followPrev.z - dist * 0.2);
+      }
+      camera.up.set(0, 1, 0);
+      controls.update();
+    }
+    camera.updateProjectionMatrix();
+    const label = $('view');
+    if (label) label.textContent = VIEW_LABEL[view];
+    hud.dataset.view = view;
+  }
+
+  function updateCamera() {
+    const own = session.own;
+    const v = session.ownVisual;
+    if (view === 'bridge') {
+      tmp.fromArray(v.built.mounts.eye ?? [0, own.spec.D + 10, 0]);
+      v.holder.localToWorld(tmp);
+      camera.position.copy(tmp);
+      camera.rotation.order = 'YXZ';
+      const roll = v.roll ?? 0;
+      camera.rotation.set(look.pitch * RAD + roll * Math.sin(look.yaw * RAD) * 0.8 + v.holder.rotation.x,
+        Math.PI - (own.heading + look.yaw) * RAD, roll * Math.cos(look.yaw * RAD) * 0.8);
+      if (Math.abs(camera.fov - look.fov) > 0.01) { camera.fov = look.fov; camera.updateProjectionMatrix(); }
+    } else {
+      ownWorldPosition(tmp);
+      tmp2.subVectors(tmp, followPrev);
+      camera.position.add(tmp2);
+      controls.target.add(tmp2);
+      followPrev.copy(tmp);
+    }
+  }
+
+  /* ── Light visibility ──────────────────────────────────────────────── */
+
+  const tanRef = Math.tan((DEFAULT_FOV / 2) * RAD);
+  /** World size of a glow that keeps a constant apparent size at distance d. */
+  const glowScale = (d) => d * 0.0095 * (Math.tan((camera.fov / 2) * RAD) / tanRef);
+
+  /** Terrain and hulls between the eye and a point. */
+  function lineOfSight(to, exclude = null) {
+    const a = camera.position;
+    const dx = to[0] - a.x, dy = to[1] - a.y, dz = to[2] - a.z;
+    if (world) {
+      for (let k = 1; k < 16; k++) {
+        const t = k / 16;
+        const y = a.y + dy * t;
+        if (y < 300 && world.groundAt(-(a.x + dx * t), a.z + dz * t) > y + 0.5) return false;
+      }
+    }
+    const len2 = dx * dx + dz * dz;
+    if (len2 < 1) return true;
+    const check = (s) => {
+      if (s === exclude || (view === 'bridge' && s === session.own)) return false;
+      const cx = -s.e, cz = s.n;
+      const t = ((cx - a.x) * dx + (cz - a.z) * dz) / len2;
+      if (t <= 0.02 || t >= 0.98) return false;
+      const px = a.x + dx * t, pz = a.z + dz * t;
+      const off = Math.hypot(cx - px, cz - pz);
+      const along = Math.abs(Math.sin(Math.atan2(dx, dz) + s.heading * RAD));
+      const half = Math.max(s.spec.B / 2, (s.spec.L / 2) * along);
+      if (off > half) return false;
+      const top = s.spec.D - s.spec.T + Math.min(32, s.spec.L * 0.09);
+      return a.y + dy * t < top;
+    };
+    for (const s of session.traffic.ships) if (check(s)) return false;
+    if (check(session.own)) return false;
+    return true;
+  }
+
+  let sightCursor = 0;
+  function updateShipLights(frameDt) {
+    const { vis } = session;
+    const day = scene.dayMix ?? 0;
+    const lit = vis.restricted ? 1 : 1 - smooth(0.3, 0.9, day);
+    const fogFar = vis.fogFar;
+    const all = [session.ownVisual, ...visuals.values()];
+    // Line-of-sight tests, a few dozen per frame round-robin.
+    let budget = 28;
+    const flat = [];
+    for (const v of all) for (const l of v.lights) flat.push([v, l]);
+    for (let k = 0; k < Math.min(budget, flat.length); k++) {
+      const [v, l] = flat[sightCursor++ % flat.length];
+      l.sprite.getWorldPosition(tmp);
+      l.sight = lineOfSight([tmp.x, tmp.y, tmp.z], v.entity) ? 1 : 0;
+    }
+    const showShapes = day > 0.35;
+    for (const v of all) {
+      const hidden = v.isOwn && view === 'bridge';
+      tmp.copy(camera.position);
+      v.holder.worldToLocal(tmp);
+      const bearing = bearingOfLocal(tmp.x, tmp.z);
+      const d = camera.position.distanceTo(v.holder.position);
+      const fog = 1 - smooth(fogFar * 0.6, fogFar * 1.25, d);
+      for (const l of v.lights) {
+        let o = 0;
+        if (!hidden) {
+          o = visibilityAt(l.def, bearing) * (1 - smooth(l.range * 1.05, l.range * 1.6, d)) * fog * lit * l.sight;
+          if (l.def.flashing) o *= (session.time * 2) % 1 < 0.5 ? 1 : 0.05;
+        }
+        l.sprite.material.opacity = o;
+        l.sprite.visible = o > 0.01;
+        if (l.sprite.visible) l.sprite.scale.setScalar(Math.max(l.base, glowScale(d)));
+      }
+      if (v.shapes) v.shapes.visible = showShapes && !hidden;
+    }
+  }
+
+  function updateTowLines() {
+    const pos = towLines.geometry.attributes.position;
+    let k = 0;
+    for (const s of session.traffic.ships) {
+      if (!s.tow || k >= 16) continue;
+      const barge = session.traffic.byId(s.tow.barge);
+      if (!barge) continue;
+      const h = s.heading * RAD, hb = barge.heading * RAD;
+      const a = [-(s.e - Math.sin(h) * s.spec.L * 0.47), 1.8, s.n - Math.cos(h) * s.spec.L * 0.47];
+      const b = [-(barge.e + Math.sin(hb) * barge.spec.L * 0.48), 1.2, barge.n + Math.cos(hb) * barge.spec.L * 0.48];
+      const mid = [(a[0] + b[0]) / 2, -0.4, (a[2] + b[2]) / 2];
+      pos.array.set([...a, ...mid], k * 6);
+      pos.array.set([...mid, ...b], (k + 1) * 6);
+      k += 2;
+    }
+    towLines.geometry.setDrawRange(0, k * 2);
+    pos.needsUpdate = true;
+  }
+
+  /* ── Frame ─────────────────────────────────────────────────────────── */
+
+  function syncVisuals(t, dt) {
+    const seen = new Set();
+    for (const s of session.traffic.ships) {
+      let v = visuals.get(s.id);
+      if (!v) { v = createVisual(s); visuals.set(s.id, v); }
+      if (v.entryId !== s.entryId) setConfiguration(v, s.entryId);
+      seen.add(s.id);
+      place(v, s, t, dt);
+    }
+    for (const [id, v] of visuals) if (!seen.has(id)) { disposeVisual(v); visuals.delete(id); }
+    place(session.ownVisual, session.own, t, dt);
+  }
+
+  const unFrame = scene.onFrame((f) => {
+    if (!active || !session) return;
+    const simBefore = session.time;
+    simulate(f.dt);
+    const simDt = session.time - simBefore;
+    materials.setDaylight(scene.dayMix ?? 0);
+    syncVisuals(f.elapsed, simDt > 0 ? simDt : 0);
+    updateCamera();
+    updateShipLights(f.dt);
+    updateTowLines();
+    world?.update(session.time, {
+      camera, dayMix: scene.dayMix ?? 0, fogFar: session.vis.fogFar, restricted: session.vis.restricted,
+      chop: session.sea.chop, lineOfSight, glowScale, frameDt: f.dt
+    });
+    updateMarker();
+    session.hudClock += f.dt;
+    if (session.hudClock > 0.1) { session.hudClock = 0; updateHud(); }
+    session.radarClock += f.dt;
+    if (session.radarClock > 1 / 15) { session.radarClock = 0; drawRadar(); }
+    session.panelClock += f.dt;
+    if (session.panelClock > 0.25) { session.panelClock = 0; updatePanel(); }
+    session.warnClock += simDt;
+    if (session.warnClock > 1) { session.warnClock = 0; scenarioWarnings(); }
+  });
+
+  function scenarioWarnings() {
+    const list = session.scenario.warnings(session.own) ?? [];
+    session.scenarioAlerts = list.map((w) => ({ id: `sc:${w.id}`, level: 1, rule: w.rule, text: w.text }));
+  }
+
+  /* ── HUD ───────────────────────────────────────────────────────────── */
+
+  const hudText = (id, value) => {
+    const el = $(id);
+    if (el && el.textContent !== value) el.textContent = value;
+  };
+
+  function updateHud() {
+    const { own } = session;
+    hudText('hdg', `${(norm360(own.heading)).toFixed(1).padStart(5, '0')}°`);
+    const kn = own.speed / KN;
+    hudText('spd', `${kn < 0 ? '−' : ''}${Math.abs(kn).toFixed(1)}`);
+    const rot = own.rot * 60;
+    hudText('rot', `${rot >= 0.5 ? 'S' : rot <= -0.5 ? 'P' : ''}${Math.abs(rot).toFixed(0)}°/min`);
+    const r = Math.round(own.rudder);
+    hudText('rudder', r === 0 ? 'Midships' : `${r > 0 ? 'Stbd' : 'Port'} ${Math.abs(r)}°`);
+    const bar = $('rudder-bar');
+    if (bar) bar.style.setProperty('--rudder', String(own.rudder / RUDDER_MAX));
+    const tel = telegraphEntry(own.telegraph);
+    hudText('telegraph', tel.label);
+    const telEl = $('telegraph');
+    if (telEl) telEl.dataset.order = String(own.telegraph);
+    hudText('thruster', own.thruster ? `Bow thruster ${own.thruster > 0 ? 'stbd' : 'port'}` : '');
+    hudText('clock', formatClock(session.time));
+    hudText('warp', session.paused ? 'Paused' : `×${WARPS[session.warpIndex]}`);
+    hud.dataset.paused = String(session.paused);
+    const progress = $('progress');
+    const p = clamp(session.scenario.progress(own), 0, 1);
+    if (progress) progress.style.width = `${(p * 100).toFixed(1)}%`;
+    hudText('progress-text', `${Math.round(p * 100)}%`);
+  }
+
+  function renderAlerts(alerts) {
+    const box = $('alerts');
+    if (!box) return;
+    const top = alerts.slice(0, 3);
+    const key = top.map((a) => a.id + a.text).join('|');
+    if (box.dataset.key === key) return;
+    box.dataset.key = key;
+    box.replaceChildren(...top.map((a) => {
+      const row = document.createElement('p');
+      row.className = 'voy-alert';
+      row.dataset.level = String(a.level);
+      const tag = document.createElement('b');
+      tag.textContent = a.rule;
+      row.append(tag, ` ${a.text}`);
+      return row;
+    }));
+  }
+
+  /* ── Target marker (screen-space brackets on the selected vessel) ──── */
+
+  function updateMarker() {
+    const marker = $('marker');
+    if (!marker) return;
+    const s = selectedId != null ? session.traffic.byId(selectedId) : null;
+    if (!s) { marker.hidden = true; return; }
+    tmp.set(-s.e, s.spec.D + 4, s.n).project(camera);
+    if (tmp.z > 1 || Math.abs(tmp.x) > 1.1 || Math.abs(tmp.y) > 1.1) { marker.hidden = true; return; }
+    marker.hidden = false;
+    const w = hud.clientWidth, h = hud.clientHeight;
+    marker.style.transform = `translate(${((tmp.x + 1) / 2) * w}px, ${((1 - tmp.y) / 2) * h}px)`;
+    const label = `${s.spec.name} · ${fmtNm(distance(session.own, s))} nm`;
+    const text = $('marker-text');
+    if (text && text.textContent !== label) text.textContent = label;
+  }
+
+  /* ── Radar ─────────────────────────────────────────────────────────── */
+
+  const radar = $('radar');
+  const radarCtx = radar?.getContext('2d');
+  const landCache = { canvas: null, valid: false, e: 0, n: 0, range: 0, at: -10 };
+
+  function buildLand(rangeM, size) {
+    if (!landCache.canvas) {
+      landCache.canvas = document.createElement('canvas');
+    }
+    const c = landCache.canvas;
+    c.width = c.height = size;
+    const g = c.getContext('2d');
+    g.clearRect(0, 0, size, size);
+    g.fillStyle = 'rgba(214, 190, 72, 0.78)';
+    const R = size / 2;
+    const cell = 3;
+    const { own, scenario } = session;
+    for (let py = 0; py < size; py += cell) {
+      for (let px = 0; px < size; px += cell) {
+        const dx = (px + cell / 2 - R) / R, dy = (py + cell / 2 - R) / R;
+        if (dx * dx + dy * dy > 1) continue;
+        if (scenario.isLand(own.e + dx * rangeM, own.n - dy * rangeM)) g.fillRect(px, py, cell, cell);
+      }
+    }
+    Object.assign(landCache, { valid: true, e: own.e, n: own.n, range: rangeM, at: performance.now() });
+  }
+
+  function drawRadar() {
+    if (!radarCtx) return;
+    const size = radar.width;
+    const pad = 8;
+    const R = size / 2 - pad;
+    const c = size / 2;
+    const g = radarCtx;
+    const { own, traffic } = session;
+    const rangeM = RADAR_RANGES[radarIndex] * NM;
+    const moved = Math.hypot(own.e - landCache.e, own.n - landCache.n);
+    if (!landCache.valid || landCache.range !== rangeM || (moved > rangeM / 60 && performance.now() - landCache.at > 700)) buildLand(rangeM, Math.round(R * 2));
+    const toScreen = (e, n) => [c + ((e - own.e) / rangeM) * R, c - ((n - own.n) / rangeM) * R];
+
+    g.clearRect(0, 0, size, size);
+    g.save();
+    g.beginPath(); g.arc(c, c, R, 0, Math.PI * 2);
+    g.fillStyle = '#04110c'; g.fill();
+    g.clip();
+    // Land returns, shifted by own movement since they were sampled.
+    const [lx, ly] = toScreen(landCache.e, landCache.n);
+    g.drawImage(landCache.canvas, lx - R, ly - R);
+    // Range rings.
+    g.strokeStyle = 'rgba(80, 220, 150, 0.22)';
+    g.lineWidth = 1;
+    for (let k = 1; k <= 3; k++) { g.beginPath(); g.arc(c, c, (R * k) / 3, 0, Math.PI * 2); g.stroke(); }
+    // Sweep.
+    const sweep = ((performance.now() / 1000) * (Math.PI * 2)) / 2.5;
+    const grad = g.createConicGradient?.(sweep - Math.PI / 2 - 0.9, c, c);
+    if (grad) {
+      grad.addColorStop(0, 'rgba(80, 255, 170, 0)');
+      grad.addColorStop(0.14, 'rgba(80, 255, 170, 0.16)');
+      grad.addColorStop(0.15, 'rgba(80, 255, 170, 0)');
+      g.fillStyle = grad;
+      g.fillRect(0, 0, size, size);
+    }
+    // Aids to navigation.
+    g.fillStyle = 'rgba(160, 230, 255, 0.85)';
+    for (const aid of world?.aids ?? []) {
+      if (aid.kind === 'lighthouse') continue;
+      const [x, y] = toScreen(aid.e, aid.n);
+      g.fillRect(x - 1.2, y - 1.2, 2.4, 2.4);
+    }
+    // Heading line and own vector.
+    const h = own.heading * RAD;
+    g.strokeStyle = 'rgba(235, 245, 240, 0.75)';
+    g.beginPath(); g.moveTo(c, c); g.lineTo(c + Math.sin(h) * R, c - Math.cos(h) * R); g.stroke();
+    const vecT = 360;     // six-minute true vectors
+    // Targets.
+    const danger = new Set((session.alerts ?? []).filter((a) => a.level >= 2).map((a) => a.id.split(':')[1]));
+    for (const s of traffic.ships) {
+      const [x, y] = toScreen(s.e, s.n);
+      if ((x - c) ** 2 + (y - c) ** 2 > R * R) continue;
+      const hot = danger.has(String(s.id));
+      g.fillStyle = hot ? '#ff5d4d' : '#ffcf5a';
+      const r = clamp(s.spec.L / 90, 1.4, 3.6);
+      g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+      if (s.speed > 0.3) {
+        const hs = s.heading * RAD;
+        const len = (s.speed * vecT / rangeM) * R;
+        g.strokeStyle = hot ? 'rgba(255, 93, 77, 0.9)' : 'rgba(255, 207, 90, 0.75)';
+        g.beginPath(); g.moveTo(x, y); g.lineTo(x + Math.sin(hs) * len, y - Math.cos(hs) * len); g.stroke();
+      }
+      if (s.id === selectedId) {
+        g.strokeStyle = '#7fe7ff';
+        g.strokeRect(x - 7, y - 7, 14, 14);
+      }
+    }
+    // Own ship.
+    g.fillStyle = '#e9fff4';
+    g.beginPath(); g.arc(c, c, 2.4, 0, Math.PI * 2); g.fill();
+    if (own.speed > 0.3) {
+      const len = (own.speed * vecT / rangeM) * R;
+      g.strokeStyle = '#e9fff4';
+      g.beginPath(); g.moveTo(c, c); g.lineTo(c + Math.sin(h) * len, c - Math.cos(h) * len); g.stroke();
+    }
+    g.restore();
+    // Bearing ring.
+    g.strokeStyle = 'rgba(80, 220, 150, 0.55)';
+    g.beginPath(); g.arc(c, c, R, 0, Math.PI * 2); g.stroke();
+    g.fillStyle = 'rgba(150, 230, 190, 0.85)';
+    g.font = '600 9px system-ui, sans-serif';
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    for (let b = 0; b < 360; b += 10) {
+      const a = b * RAD;
+      const r0 = R + (b % 30 ? 2 : 0), r1 = R + 5;
+      g.beginPath();
+      g.moveTo(c + Math.sin(a) * r0, c - Math.cos(a) * r0);
+      g.lineTo(c + Math.sin(a) * r1, c - Math.cos(a) * r1);
+      g.stroke();
+      if (b % 90 === 0) g.fillText(String(b).padStart(3, '0'), c + Math.sin(a) * (R - 10), c - Math.cos(a) * (R - 10));
+    }
+    hudText('radar-range', `${RADAR_RANGES[radarIndex]} NM · rings ${(RADAR_RANGES[radarIndex] / 3).toFixed(2).replace(/\.?0+$/, '')}`);
+  }
+
+  /* ── Side panel ────────────────────────────────────────────────────── */
+
+  const rowsBox = $('targets');
+  const rowEls = [];
+  function rowEl(i) {
+    if (rowEls[i]) return rowEls[i];
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'voy-target';
+    for (const cls of ['role', 'name', 'brg', 'rng', 'cpa', 'tcpa']) {
+      const span = document.createElement('span');
+      span.className = `voy-target__${cls}`;
+      btn.append(span);
+    }
+    btn.addEventListener('click', () => { selectedId = Number(btn.dataset.id); updatePanel(true); }, { signal: events.signal });
+    rowsBox?.append(btn);
+    rowEls[i] = btn;
+    return btn;
+  }
+
+  let lastList = [];
+  function updatePanel(force = false) {
+    if (!session) return;
+    const { list, narrow } = assessAll();
+    lastList = list;
+    const alerts = [...computeAlerts(list, narrow), ...(session.scenarioAlerts ?? [])].sort((p, q) => q.level - p.level);
+    session.alerts = alerts;
+    trackAlerts(alerts);
+    renderAlerts(alerts);
+    const shown = list.filter((t) => !t.ship.towedBy || t.range < 3 * NM).slice(0, 8);
+    if (selectedId == null || !session.traffic.byId(selectedId)) selectedId = shown.find((t) => t.ship.status !== 'moored')?.ship.id ?? null;
+    if (rowsBox) {
+      shown.forEach((t, i) => {
+        const btn = rowEl(i);
+        btn.hidden = false;
+        btn.dataset.id = String(t.ship.id);
+        btn.dataset.role = t.a.ownRole;
+        btn.setAttribute('aria-pressed', String(t.ship.id === selectedId));
+        const set = (cls, value) => { const el = btn.querySelector(`.voy-target__${cls}`); if (el.textContent !== value) el.textContent = value; };
+        set('role', t.a.ownRole === 'giveway' ? 'GW' : t.a.ownRole === 'standon' ? 'SO' : '·');
+        set('name', `${t.ship.spec.name} · ${TYPE_SHORT[t.ship.spec.type] ?? ''}`);
+        set('brg', fmtDeg(t.a.trueBearing));
+        set('rng', fmtNm(t.range));
+        set('cpa', t.tcpa > 0 ? fmtNm(t.cpa) : '—');
+        set('tcpa', fmtTcpa(t.tcpa));
+      });
+      for (let i = shown.length; i < rowEls.length; i++) rowEls[i].hidden = true;
+      const empty = $('targets-empty');
+      if (empty) empty.hidden = shown.length > 0;
+    }
+    updateDetail(list.find((t) => t.ship.id === selectedId), force);
+    const sub = $('traffic-sub');
+    if (sub) sub.textContent = `${list.length} vessels within 12 nm${session.vis.restricted ? ' · restricted visibility' : ''}`;
+    renderLog();
+  }
+
+  function lampTags(items) {
+    const box = document.createElement('span');
+    box.className = 'lamp-list';
+    for (const light of items) {
+      const tag = document.createElement('span');
+      tag.className = 'lamp-tag';
+      const dot = document.createElement('i');
+      dot.className = 'lamp';
+      dot.dataset.colour = light.colour;
+      dot.setAttribute('aria-hidden', 'true');
+      tag.append(dot, light.label);
+      box.append(tag);
+    }
+    return box;
+  }
+
+  let detailKey = '';
+  function updateDetail(t, force) {
+    const verdict = $('verdict');
+    if (!t) {
+      if (verdict) verdict.dataset.state = 'idle';
+      hudText('rule', 'Rule —');
+      hudText('situation', 'No vessel selected');
+      return;
+    }
+    const { ship: s, a } = t;
+    const v = visuals.get(s.id);
+    // Lights the bridge would see: arcs from her bow, Rule 22 ranges and the visibility.
+    const rel = norm360(Math.atan2(session.own.e - s.e, session.own.n - s.n) / RAD - s.heading);
+    const seeLimit = session.vis.restricted ? session.vis.visual * 1.3 : Infinity;
+    const seen = (v?.lights ?? []).filter((l) => visibilityAt(l.def, rel) > 0.5 && t.range < Math.min(l.range * 1.3, seeLimit))
+      .map((l) => ({ colour: l.def.colour, label: l.def.label }));
+    const shapes = (v?.entry?.dayShapes ?? []).map((d) => `${d.count > 1 ? `${d.count} ` : ''}${d.shape}${d.count > 1 ? 's' : ''}${d.arrangement && !/best seen/.test(d.arrangement) ? ` (${d.arrangement})` : ''}`);
+    const key = [s.id, a.rule, a.situation, a.ownRole, a.targetRole, seen.map((l) => l.label).join(','), shapes.join(','), a.action].join('|');
+    hudText('t-name', `${s.spec.name} — ${s.spec.label}, ${Math.round(s.spec.L)} m`);
+    hudText('t-motion', `${fmtDeg(s.heading)} · ${(Math.max(0, s.speed) / KN).toFixed(1)} kn · bearing ${fmtDeg(a.trueBearing)} (${fmtDeg(a.relBearing)} rel)`);
+    if (key === detailKey && !force) return;
+    detailKey = key;
+    if (verdict) verdict.dataset.state = a.ownRole;
+    hudText('rule', a.rule);
+    hudText('situation', a.situation);
+    hudText('t-status', STATUS_TEXT[s.status] ? STATUS_TEXT[s.status][0].toUpperCase() + STATUS_TEXT[s.status].slice(1) : s.status);
+    hudText('t-roles', `You: ${ROLE_TEXT[a.ownRole] ?? '—'} · She: ${ROLE_TEXT[a.targetRole] ?? '—'}`);
+    const lights = $('t-lights');
+    if (lights) {
+      lights.replaceChildren();
+      if (seen.length) lights.append(lampTags(seen));
+      else lights.textContent = v?.entry ? (t.range > 6 * NM ? 'below the horizon of her lights' : 'none from this bearing') : 'none (alongside)';
+    }
+    hudText('t-shapes', shapes.length ? shapes.join('; ') : 'none');
+    const advice = $('advice');
+    if (advice) {
+      advice.replaceChildren();
+      const p = document.createElement('p');
+      p.textContent = a.action;
+      advice.append(p);
+    }
+  }
+
+  function log(text, kind = 'info') {
+    if (!session) return;
+    session.log.unshift({ t: session.time, text, kind });
+    session.log.length = Math.min(session.log.length, 30);
+    session.logDirty = true;
+  }
+
+  function renderLog() {
+    const box = $('log');
+    if (!box || !session?.logDirty) return;
+    session.logDirty = false;
+    box.replaceChildren(...session.log.slice(0, 12).map((entry) => {
+      const li = document.createElement('li');
+      li.dataset.kind = entry.kind;
+      const time = document.createElement('time');
+      time.textContent = formatClock(entry.t);
+      li.append(time, ` ${entry.text}`);
+      return li;
+    }));
+  }
+
+  /* ── Debrief ───────────────────────────────────────────────────────── */
+
+  function showDebrief() {
+    const box = $('debrief');
+    if (!box || !session?.result) return;
+    const { result, stats } = session;
+    box.hidden = false;
+    box.dataset.kind = result.kind;
+    hudText('debrief-title', result.kind === 'success' ? 'Voyage complete' : result.kind === 'collision' ? 'Collision' : 'Grounding');
+    hudText('debrief-text', result.text);
+    const dl = $('debrief-stats');
+    if (dl) {
+      const rows = [
+        ['Scenario', session.label],
+        ['Conditions', `${session.vis.label} · ${session.sea.label} sea · ${(scene.dayMix ?? 0) > 0.5 ? 'day' : 'night'}`],
+        ['Time on passage', formatClock(session.time)],
+        ['Distance run', `${fmtNm(stats.distance)} nm`],
+        ['Closest approach', Number.isFinite(stats.closest) ? `${Math.round(stats.closest)} m (centres) — ${stats.closestName}` : '—'],
+        ['Rule prompts', stats.alerts.size ? [...stats.alerts].map(([rule, n]) => `${rule} ×${n}`).join(', ') : 'none']
+      ];
+      dl.replaceChildren(...rows.map(([k, val]) => {
+        const row = document.createElement('div');
+        row.className = 'kv__row';
+        const dt = document.createElement('dt'); dt.textContent = k;
+        const dd = document.createElement('dd'); dd.textContent = val;
+        row.append(dt, dd);
+        return row;
+      }));
+    }
+    const resume = $('resume');
+    if (resume) resume.hidden = result.kind !== 'success';
+    (result.kind === 'success' ? resume : $('again'))?.focus({ preventScroll: true });
+  }
+
+  function hideDebrief() {
+    const box = $('debrief');
+    if (box) box.hidden = true;
+  }
+
+  /* ── Controls ──────────────────────────────────────────────────────── */
+
+  const commands = {
+    port: (big) => { session.own.rudder = big ? -RUDDER_MAX : clamp(Math.round(session.own.rudder) - 5, -RUDDER_MAX, RUDDER_MAX); },
+    stbd: (big) => { session.own.rudder = big ? RUDDER_MAX : clamp(Math.round(session.own.rudder) + 5, -RUDDER_MAX, RUDDER_MAX); },
+    mid: () => { session.own.rudder = 0; },
+    ahead: () => { session.own.telegraph = clamp(session.own.telegraph + 1, -3, 4); },
+    astern: () => { session.own.telegraph = clamp(session.own.telegraph - 1, -3, 4); },
+    stop: () => { session.own.telegraph = 0; },
+    'thr-port': () => { session.own.thruster = clamp(session.own.thruster - 1, -1, 1); },
+    'thr-stbd': () => { session.own.thruster = clamp(session.own.thruster + 1, -1, 1); },
+    pause: () => { if (!session.result) session.paused = !session.paused; },
+    slower: () => { session.warpIndex = Math.max(0, session.warpIndex - 1); },
+    faster: () => { session.warpIndex = Math.min(WARPS.length - 1, session.warpIndex + 1); },
+    view: () => { view = VIEWS[(VIEWS.indexOf(view) + 1) % VIEWS.length]; applyView(); },
+    target: () => {
+      const ids = lastList.filter((t) => t.ship.status !== 'moored' && !t.ship.towedBy).slice(0, 8).map((t) => t.ship.id);
+      if (!ids.length) return;
+      const i = ids.indexOf(selectedId);
+      selectedId = ids[(i + 1) % ids.length];
+      updatePanel(true);
+    },
+    'range-in': () => { radarIndex = Math.max(0, radarIndex - 1); },
+    'range-out': () => { radarIndex = Math.min(RADAR_RANGES.length - 1, radarIndex + 1); },
+    short: () => soundHorn(1),
+    long: () => soundHorn(4.5)
+  };
+
+  function run(name, big = false) {
+    if (!session || !commands[name]) return false;
+    commands[name](big);
+    updateHud();
+    return true;
+  }
+
+  const TYPING = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
+  on(document, 'keydown', (ev) => {
+    if (!active || !session) return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (TYPING.has(ev.target?.tagName) || ev.target?.isContentEditable) return;
+    if (ev.target?.closest?.('.modes__list, dialog')) return;
+    const map = {
+      ArrowLeft: 'port', ArrowRight: 'stbd', ArrowUp: 'ahead', ArrowDown: 'astern', x: 'mid', X: 'mid',
+      q: 'thr-port', Q: 'thr-port', e: 'thr-stbd', E: 'thr-stbd', ' ': 'pause', '[': 'slower', ']': 'faster',
+      c: 'view', C: 'view', t: 'target', T: 'target', '+': 'range-out', '=': 'range-out', '-': 'range-in', _: 'range-in',
+      h: 'short', H: 'short', j: 'long', J: 'long'
+    };
+    const name = map[ev.key];
+    if (!name) return;
+    if (ev.target?.tagName === 'BUTTON' && (ev.key === ' ' || ev.key === 'Enter')) return;
+    if (session.result && !['view', 'range-in', 'range-out', 'target'].includes(name)) return;
+    if (ev.repeat && ['view', 'pause', 'target', 'short', 'long'].includes(name)) return;
+    run(name, ev.shiftKey && (name === 'port' || name === 'stbd'));
+    ev.preventDefault();
+  });
+
+  for (const btn of document.querySelectorAll('[data-voy-cmd]')) {
+    on(btn, 'click', (ev) => run(btn.dataset.voyCmd, ev.shiftKey));
+  }
+
+  // Bridge view: drag to look around, wheel or pinch to zoom (binoculars).
+  const canvas = renderer.domElement;
+  let drag = null;
+  on(canvas, 'pointerdown', (ev) => {
+    if (!active || view !== 'bridge') return;
+    drag = { x: ev.clientX, y: ev.clientY, id: ev.pointerId };
+    canvas.setPointerCapture?.(ev.pointerId);
+  });
+  on(canvas, 'pointermove', (ev) => {
+    if (!drag || ev.pointerId !== drag.id) return;
+    const k = look.fov / 60;
+    look.yaw = clamp(look.yaw - (ev.clientX - drag.x) * 0.22 * k, -175, 175);
+    look.pitch = clamp(look.pitch + (ev.clientY - drag.y) * 0.16 * k, -40, 30);
+    drag.x = ev.clientX; drag.y = ev.clientY;
+  });
+  const endDrag = (ev) => { if (drag && ev.pointerId === drag.id) drag = null; };
+  on(canvas, 'pointerup', endDrag);
+  on(canvas, 'pointercancel', endDrag);
+  on(canvas, 'wheel', (ev) => {
+    if (!active || view !== 'bridge') return;
+    look.fov = clamp(look.fov * Math.exp(ev.deltaY * 0.0012), 10, 70);
+    ev.preventDefault();
+  }, { passive: false });
+  on(canvas, 'dblclick', () => {
+    if (!active || view !== 'bridge') return;
+    look.yaw = 0; look.pitch = -1.5; look.fov = 48;
+  });
+
+  /* ── Setup panel ───────────────────────────────────────────────────── */
+
+  const selects = { ship: $('ship'), density: $('density'), visibility: $('visibility'), sea: $('sea') };
+  const scenarioButtons = [...document.querySelectorAll('[data-voy-scenario]')];
+
+  function persist() {
+    if (prefs) prefs.voyage = { ...settings };
+    savePrefs?.();
+  }
+
+  function updateSetupUi() {
+    for (const btn of scenarioButtons) btn.setAttribute('aria-checked', String(btn.dataset.voyScenario === settings.scenario));
+    for (const [key, el] of Object.entries(selects)) if (el && el.value !== settings[key]) el.value = settings[key];
+    const sc = SCENARIOS[settings.scenario];
+    hudText('brief', sc.brief);
+    const pending = session && (session.scenario.id !== settings.scenario || session.ownKey !== settings.ship || session.density !== settings.density);
+    if (startButton) startButton.textContent = !session ? 'Start voyage' : pending ? 'Start with these settings' : 'Restart voyage';
+    hudText('objective', session ? session.scenario.objective : sc.objective);
+  }
+
+  for (const btn of scenarioButtons) {
+    on(btn, 'click', () => {
+      settings.scenario = btn.dataset.voyScenario;
+      persist();
+      updateSetupUi();
+    });
+  }
+  for (const [key, el] of Object.entries(selects)) {
+    on(el, 'change', () => {
+      settings[key] = el.value;
+      persist();
+      if (key === 'visibility' || key === 'sea') {
+        applyConditions();
+        if (key === 'visibility' && session) log(`Visibility now ${VISIBILITY[settings.visibility].label.toLowerCase()}.`);
+      }
+      updateSetupUi();
+    });
+  }
+  const restart = (seed) => {
+    startSession(seed);
+    document.activeElement?.blur?.();
+  };
+  on(startButton, 'click', () => restart());
+  on($('again'), 'click', () => restart(session?.seed));
+  on($('fresh'), 'click', () => restart());
+  on($('resume'), 'click', () => {
+    if (!session) return;
+    session.result = null;
+    hideDebrief();
+    document.activeElement?.blur?.();
+  });
+
+  /* ── Mode switching ────────────────────────────────────────────────── */
+
+  function setActive(next) {
+    if (next === active) return;
+    active = next;
+    root.visible = next;
+    hud.hidden = !next;
+    if (next) {
+      savedTargetVisible = scene.targetAnchor.visible;
+      scene.vesselAnchor.visible = false;
+      scene.targetAnchor.visible = false;
+      scene.setRangeProfile('voyage');
+      if (!session) restart();
+      else { applyConditions(); applyView(); }
+    } else {
+      drag = null;
+      scene.vesselAnchor.visible = true;
+      scene.targetAnchor.visible = savedTargetVisible;
+      scene.setControlsDriven(true);
+      scene.setRangeProfile('default');
+      scene.setSeaState(1);
+      camera.fov = DEFAULT_FOV;
+      camera.updateProjectionMatrix();
+      scene.resetCamera();
+    }
+  }
+
+  on(bus, 'mode:change', (event) => setActive(event.detail.mode === 'voyage'));
+  on(bus, 'camera:reset', () => {
+    if (!active) return;
+    look.yaw = 0; look.pitch = -1.5; look.fov = 48;
+    applyView();
+  });
+
+  updateSetupUi();
+  setActive(document.documentElement.dataset.mode === 'voyage');
+
+  return {
+    pending: false,
+    get session() { return session; },
+    get view() { return view; },
+    get settings() { return { ...settings }; },
+    start: (opts = {}) => {
+      Object.assign(settings, sanitiseVoyagePrefs({ ...settings, ...opts }));
+      restart(opts.seed);
+      return session;
+    },
+    command: run,
+    setView(name) { if (VIEWS.includes(name)) { view = name; applyView(); } },
+    select(id) { selectedId = id; updatePanel(true); },
+    assess: () => (session ? assessAll().list : []),
+    /** Advances the simulation by `seconds` at once (tests). */
+    advance(seconds) {
+      if (!session) return;
+      for (let t = 0; t < seconds && !session.result; t += STEP) stepOnce(STEP);
+    },
+    dispose() {
+      setActive(false);
+      unFrame();
+      events.abort();
+      endSession();
+      world?.dispose();
+      root.removeFromParent();
+      towLines.geometry.dispose(); towLines.material.dispose();
+      glowTexture.dispose(); wakeTexture.dispose(); wakeGeo.dispose();
+      shapeMat.dispose(); Object.values(shapeGeo).forEach((g) => g.dispose());
+      materials.dispose();
+    }
+  };
+}

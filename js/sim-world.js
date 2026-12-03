@@ -1,0 +1,581 @@
+/* ==========================================================================
+   COLREG 3D — Simulation worlds
+   --------------------------------------------------------------------------
+   Turns a scenario from sim-core.js into scenery: a terrain mesh sampled
+   from the scenario's height function, towns of instanced houses with lit
+   windows at night, lighthouses, breakwater lights and IALA Region A buoys
+   that flash to their charted characters, the suspension bridge of the
+   strait and the quays, cranes and container yard of the harbour.
+
+   Navigation coordinates (e east, n north) map to the scene as x = −e,
+   z = n (starboard is −X, see navigation.js). Light glows are drawn without
+   depth testing, like a lens flare, after a line-of-sight test against the
+   terrain, so the glow of a distant light is never cut in half by the sea in
+   front of it.
+   ========================================================================== */
+
+import { createPartBuilder } from './ship-models.js';
+import { parseCharacter, characterOn, mulberry32, valueNoise, NM } from './sim-core.js';
+import { LIGHT_COLOURS } from './lights.js';
+
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const smooth = (a, b, x) => {
+  const t = clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const X = (e) => -e;
+const pick = (rng, list) => list[Math.floor(rng() * list.length) % list.length];
+
+/** Nominal ranges (nautical miles) of the aids, for the glow fade. */
+const AID_RANGE = { lighthouse: 18, 'head-port': 5, 'head-stbd': 5, 'safe-water': 6, special: 4, 'lateral-port': 3, 'lateral-stbd': 3, obstruction: 4 };
+
+/* ── Terrain ───────────────────────────────────────────────────────────── */
+
+/** Index i of the axis cell holding v (axis[i] <= v <= axis[i + 1]). */
+function cell(list, v) {
+  let lo = 0, hi = list.length - 2;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (list[mid] <= v) lo = mid; else hi = mid - 1;
+  }
+  return lo;
+}
+
+function axis(a, b, step) {
+  const out = [];
+  const n = Math.max(1, Math.round((b - a) / step));
+  for (let i = 0; i <= n; i++) out.push(a + ((b - a) * i) / n);
+  return out;
+}
+
+const SAND = [0.74, 0.68, 0.52];
+const WET = [0.42, 0.4, 0.33];
+const GRASS = [0.33, 0.42, 0.22];
+const SCRUB = [0.42, 0.44, 0.27];
+const FOREST = [0.17, 0.27, 0.15];
+const ROCK = [0.47, 0.45, 0.41];
+const URBAN = [0.5, 0.48, 0.44];
+
+function terrainColour(e, n, h, slope, urban) {
+  if (h < 0) return WET;
+  if (h < 2.2) return SAND;
+  const k = valueNoise(e / 420, n / 420) * 0.5 + 0.5;
+  const fine = valueNoise(e / 90, n / 90) * 0.5 + 0.5;
+  let c = GRASS.map((g, i) => g + (FOREST[i] - g) * smooth(0.35, 0.75, k) + (SCRUB[i] - g) * 0.4 * fine);
+  if (h < 6) c = c.map((g, i) => g + (SAND[i] - g) * (1 - smooth(2.2, 6, h)));
+  const rock = Math.max(smooth(0.55, 0.95, slope), smooth(150, 210, h));
+  c = c.map((g, i) => g + (ROCK[i] - g) * rock);
+  if (urban > 0) c = c.map((g, i) => g + (URBAN[i] - g) * urban * 0.55);
+  return c;
+}
+
+/**
+ * Height-field mesh over the scenario's terrain box. Large boxes get an
+ * apron of coarse cells out to the horizon so the land never ends in a
+ * visible edge. Cells entirely below −5 m are skipped: the sea hides them.
+ */
+function buildTerrain(THREE, scenario, { lite, urbanAt }) {
+  const T = scenario.terrain;
+  if (!T) return null;
+  const step = T.step * (lite ? 1.5 : 1);
+  const es = axis(T.e0, T.e1, step);
+  const ns = axis(T.n0, T.n1, step);
+  if (T.e1 - T.e0 > 6000) {
+    es.unshift(T.e0 - 18000, T.e0 - 6000);
+    es.push(T.e1 + 6000, T.e1 + 18000);
+    ns.unshift(T.n0 - 18000, T.n0 - 6000);
+    ns.push(T.n1 + 6000, T.n1 + 18000);
+  }
+  const nx = es.length, nz = ns.length;
+  const heights = new Float32Array(nx * nz);
+  for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) heights[j * nx + i] = scenario.heightAt(es[i], ns[j]);
+
+  const pos = new Float32Array(nx * nz * 3);
+  const col = new Float32Array(nx * nz * 3);
+  for (let j = 0; j < nz; j++) {
+    for (let i = 0; i < nx; i++) {
+      const k = j * nx + i;
+      const h = heights[k];
+      const hx = heights[j * nx + Math.min(nx - 1, i + 1)] - heights[j * nx + Math.max(0, i - 1)];
+      const hz = heights[Math.min(nz - 1, j + 1) * nx + i] - heights[Math.max(0, j - 1) * nx + i];
+      const run = Math.max(1, (es[Math.min(nx - 1, i + 1)] - es[Math.max(0, i - 1)] + ns[Math.min(nz - 1, j + 1)] - ns[Math.max(0, j - 1)]) / 2);
+      const slope = Math.hypot(hx, hz) / run;
+      pos[k * 3] = X(es[i]); pos[k * 3 + 1] = h; pos[k * 3 + 2] = ns[j];
+      // Palette is sRGB; vertex colours are linear.
+      const c = terrainColour(es[i], ns[j], h, slope, urbanAt(es[i], ns[j]));
+      col[k * 3] = c[0] ** 2.2; col[k * 3 + 1] = c[1] ** 2.2; col[k * 3 + 2] = c[2] ** 2.2;
+    }
+  }
+  const index = [];
+  for (let j = 0; j < nz - 1; j++) {
+    for (let i = 0; i < nx - 1; i++) {
+      const a = j * nx + i, b = a + 1, c = a + nx, d = c + 1;
+      if (Math.max(heights[a], heights[b], heights[c], heights[d]) < -5) continue;
+      // x = −e mirrors the grid, so (a, b, c) is counter-clockwise from above.
+      index.push(a, b, c, b, d, c);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  geo.setIndex(index);
+  geo.computeVertexNormals();
+  geo.computeBoundingSphere();
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96, metalness: 0 });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = 'terrain';
+
+  /** Bilinear sample of the cached grid; deep water outside it. */
+  function groundAt(e, n) {
+    if (e < es[0] || e > es[nx - 1] || n < ns[0] || n > ns[nz - 1]) return -40;
+    const i = cell(es, e), j = cell(ns, n);
+    const fx = (e - es[i]) / (es[i + 1] - es[i]);
+    const fz = (n - ns[j]) / (ns[j + 1] - ns[j]);
+    const h00 = heights[j * nx + i], h10 = heights[j * nx + i + 1];
+    const h01 = heights[(j + 1) * nx + i], h11 = heights[(j + 1) * nx + i + 1];
+    return (h00 * (1 - fx) + h10 * fx) * (1 - fz) + (h01 * (1 - fx) + h11 * fx) * fz;
+  }
+
+  return { mesh, groundAt, dispose() { geo.dispose(); mat.dispose(); } };
+}
+
+/* ── Towns ─────────────────────────────────────────────────────────────── */
+
+function prismGeometry(THREE) {
+  // Unit gable roof: ridge along x, eaves at z = ±0.5, height 1.
+  const p = [
+    -0.5, 0, -0.5, 0.5, 0, -0.5, 0.5, 1, 0, -0.5, 1, 0,   // south slope
+    0.5, 0, 0.5, -0.5, 0, 0.5, -0.5, 1, 0, 0.5, 1, 0,     // north slope
+    -0.5, 0, 0.5, -0.5, 0, -0.5, -0.5, 1, 0,              // west gable
+    0.5, 0, -0.5, 0.5, 0, 0.5, 0.5, 1, 0                  // east gable
+  ];
+  const idx = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 11, 12, 13];
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(p, 3));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const WALLS = [0xe9e2d2, 0xf2ede4, 0xdcc9a6, 0xe7d3b8, 0xcfc8bc, 0xf0e1c8, 0xd8b99a, 0xc9d0cf, 0xe0d8c8];
+const ROOFS = [0xa4472d, 0xb35a36, 0x8f3b26, 0x9c5a3c, 0x6f6a66];
+
+function buildTown(THREE, houses, rng, windows, lite) {
+  const list = lite ? houses.filter((_, i) => i % 2 === 0) : houses;
+  if (!list.length) return null;
+  const box = new THREE.BoxGeometry(1, 1, 1);
+  box.translate(0, 0.5, 0);
+  const roof = prismGeometry(THREE);
+  const wallMat = new THREE.MeshStandardMaterial({ roughness: 0.92 });
+  const roofMat = new THREE.MeshStandardMaterial({ roughness: 0.85 });
+  const pitched = list.filter((h) => h.storeys <= 3);
+  const walls = new THREE.InstancedMesh(box, wallMat, list.length);
+  const roofs = new THREE.InstancedMesh(roof, roofMat, Math.max(1, pitched.length));
+  const m = new THREE.Matrix4();
+  const q = new THREE.Quaternion();
+  const s = new THREE.Vector3();
+  const p = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0);
+  const c = new THREE.Color();
+  let r = 0;
+  list.forEach((h, i) => {
+    const H = h.storeys * 3 + 0.6;
+    const base = h.h - 1.2;
+    q.setFromAxisAngle(up, h.rot);
+    m.compose(p.set(X(h.e), base, h.n), q, s.set(h.w, H + 1.2, h.d));
+    walls.setMatrixAt(i, m);
+    walls.setColorAt(i, c.setHex(h.storeys > 3 ? pick(rng, [0xd6d2c8, 0xc4c0b8, 0xe2ddd2]) : pick(rng, WALLS)));
+    if (h.storeys <= 3) {
+      m.compose(p.set(X(h.e), base + H + 1.2, h.n), q, s.set(h.w * 1.06, Math.min(h.w, h.d) * 0.36, h.d * 1.08));
+      roofs.setMatrixAt(r, m);
+      roofs.setColorAt(r++, c.setHex(pick(rng, ROOFS)));
+    }
+    // Lit windows on the long faces: a few per storey on most houses.
+    if (rng() < 0.72) {
+      const lights = 1 + Math.floor(rng() * (h.storeys + 1.5));
+      for (let k = 0; k < lights; k++) {
+        const face = rng() < 0.5 ? 1 : -1;
+        const along = (rng() - 0.5) * h.w * 0.8;
+        const out = (h.d / 2 + 0.25) * face;
+        const y = base + 1.2 + 1.6 + 3 * Math.floor(rng() * h.storeys);
+        const cs = Math.cos(h.rot), sn = Math.sin(h.rot);
+        windows.push([X(h.e) + along * cs + out * sn, y, h.n - along * sn + out * cs, rng() < 0.82 ? 'warm' : 'cool']);
+      }
+    }
+  });
+  roofs.count = r;
+  walls.instanceMatrix.needsUpdate = true;
+  roofs.instanceMatrix.needsUpdate = true;
+  walls.computeBoundingSphere();
+  roofs.computeBoundingSphere();
+  const group = new THREE.Group();
+  group.name = 'town';
+  group.add(walls);
+  if (r) group.add(roofs);
+  return { group, dispose() { box.dispose(); roof.dispose(); wallMat.dispose(); roofMat.dispose(); walls.dispose(); roofs.dispose(); } };
+}
+
+
+/* ── Night lamps (windows, street lights, quays) ───────────────────────── */
+
+const LAMP_TINT = { warm: [1, 0.78, 0.48], cool: [0.82, 0.9, 1], sodium: [1, 0.62, 0.25], white: [1, 0.96, 0.88], red: [1, 0.15, 0.12] };
+
+function buildLamps(THREE, points, size) {
+  if (!points.length) return null;
+  const pos = new Float32Array(points.length * 3);
+  const col = new Float32Array(points.length * 3);
+  points.forEach((pt, i) => {
+    pos.set([pt[0], pt[1], pt[2]], i * 3);
+    col.set(LAMP_TINT[pt[3]] ?? LAMP_TINT.warm, i * 3);
+  });
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  geo.computeBoundingSphere();
+  const mat = new THREE.PointsMaterial({
+    size, sizeAttenuation: false, vertexColors: true, transparent: true,
+    depthWrite: false, blending: THREE.AdditiveBlending, opacity: 1
+  });
+  const pts = new THREE.Points(geo, mat);
+  pts.frustumCulled = false;
+  return { points: pts, material: mat, dispose() { geo.dispose(); mat.dispose(); } };
+}
+
+/* ── Aids to navigation ────────────────────────────────────────────────── */
+
+function lighthouse(b, x, y, z, height, o = {}) {
+  const r = clamp(height * 0.14, 2.2, 4.2);
+  const bands = o.bands ?? 0xb8322a;
+  // Keeper's house and tower on a plinth.
+  b.box(9, 4, 7, [x + 9, y + 2, z + 4], 0xe8e2d4);
+  b.box(9.6, 0.5, 7.6, [x + 9, y + 4.2, z + 4], 0x8c3a2a);
+  b.cyl(r * 2.6, 2, r * 2.6, [x, y + 1, z], 0xcfc9bc);
+  const H = height - 4;
+  b.taper(r * 0.72, r, H, [x, y + 2 + H / 2, z], 0xf4f2ec, { seg: 16 });
+  if (o.banded !== false) {
+    for (const f of [0.28, 0.62]) b.taper(r * (1 - 0.28 * (f + 0.05)) + 0.05, r * (1 - 0.28 * (f - 0.05)) + 0.05, H * 0.12, [x, y + 2 + H * f, z], bands, { seg: 16 });
+  }
+  const top = y + 2 + H;
+  b.cyl(r * 2.1, 0.4, r * 2.1, [x, top + 0.2, z], 0x2b2f33);         // gallery
+  b.cyl(r * 1.25, 2.6, r * 1.25, [x, top + 1.7, z], 0xfff2c4, { bucket: 'glow' });  // lantern glass
+  b.cone(r * 0.75, 1.8, [x, top + 3.9, z], 0x9b2b22);                 // dome
+  return top + 1.7;
+}
+
+function lightTower(b, x, y, z, height, colour) {
+  b.cyl(2.4, 1.2, 2.4, [x, y + 0.6, z], 0xbfbab0);
+  b.taper(0.8, 1.05, height - 3, [x, y + 1.2 + (height - 3) / 2, z], colour, { seg: 10 });
+  b.cyl(1.2, 1.2, 1.2, [x, y + height - 1.2, z], 0xfff2c4, { bucket: 'glow' });
+  b.cone(0.75, 0.8, [x, y + height - 0.2, z], 0x222222);
+  return y + height - 1.2;
+}
+
+/** A floating mark as its own group so it can ride the swell. */
+function buoy(THREE, kind, materials) {
+  const b = createPartBuilder(THREE);
+  const red = 0xc4231b, green = 0x138a3c, yellow = 0xf2c20f, white = 0xf3f1ea;
+  let lightY;
+  if (kind === 'lateral-port' || kind === 'lateral-stbd') {
+    const c = kind === 'lateral-port' ? red : green;
+    b.cyl(2.6, 1.4, 2.6, [0, 0.2, 0], c);
+    b.taper(0.9, 1.2, 3.2, [0, 2.5, 0], c, { seg: 10 });
+    if (kind === 'lateral-port') b.box(0.9, 0.9, 0.9, [0, 4.7, 0], c);               // can topmark
+    else b.cone(0.55, 1, [0, 4.75, 0], c);                                           // cone topmark
+    lightY = 4.05;
+  } else if (kind === 'safe-water') {
+    b.sphere(3, 3, 3, [0, 1, 0], white);
+    for (const a of [0, Math.PI / 2]) b.box(0.35, 3.05, 3.05, [0, 1, 0], red, { rot: [0, a, 0] });
+    b.rod(0.15, 3.2, [0, 3.8, 0], 0x333333);
+    b.sphere(0.8, 0.8, 0.8, [0, 5.7, 0], red);                                        // red ball topmark
+    lightY = 5.05;
+  } else {
+    b.cyl(2.4, 1.3, 2.4, [0, 0.2, 0], yellow);
+    b.taper(0.8, 1.1, 2.8, [0, 2.2, 0], yellow, { seg: 10 });
+    for (const a of [Math.PI / 4, -Math.PI / 4]) b.box(0.18, 1, 0.18, [0, 4.4, 0], yellow, { rot: [0, 0, a] });   // X topmark
+    lightY = 3.75;
+  }
+  const geos = b.finish();
+  const group = new THREE.Group();
+  for (const [bucket, g] of Object.entries(geos)) group.add(new THREE.Mesh(g, materials[bucket] ?? materials.paint));
+  return { group, lightY, dispose() { Object.values(geos).forEach((g) => g.dispose()); } };
+}
+
+/* ── Strait: suspension bridge ─────────────────────────────────────────── */
+
+/** Thin member between two points in a vertical x–y plane (constant z). */
+function member(b, p, q, r, color) {
+  const dx = q[0] - p[0], dy = q[1] - p[1];
+  const len = Math.hypot(dx, dy);
+  b.rod(r, len, [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2, p[2]], color, { rot: [0, 0, Math.atan2(-dx, dy)] });
+}
+
+function buildBridge(b, br, scenario, lamps, beacons) {
+  const { n, deck, tower } = br;
+  const half = 17;
+  const steel = 0xb9bec2, cableC = 0x8d9499, deckC = 0x6f767c;
+  const towerE = [br.e0, br.e1];
+  const ground = towerE.map((e) => Math.max(0, scenario.heightAt(e, n)));
+  // Towers: two legs, three portal beams.
+  towerE.forEach((e, k) => {
+    const x = X(e), g = ground[k];
+    for (const s of [-1, 1]) b.taper(2.6, 4.2, tower - g, [x, g + (tower - g) / 2, n + s * half], steel, { seg: 4, rot: [0, Math.PI / 4, 0] });
+    for (const y of [deck - 6, (deck + tower) / 2 + 10, tower - 4]) b.box(5, 5, half * 2, [x, y, n], steel);
+    beacons.push({ kind: 'obstruction', character: parseCharacter('Fl R 2s'), phase: k, pos: [x, tower + 2.5, n], colour: 'red', size: 2.4 });
+  });
+  // Deck, carried on to the approach viaducts.
+  const x0 = X(br.e0), x1 = X(br.e1);
+  const approach = 520;
+  const xa = Math.max(x0, x1) + approach, xb = Math.min(x0, x1) - approach;
+  b.box(xa - xb, 4.5, half * 2 + 2, [(xa + xb) / 2, deck, n], deckC);
+  b.box(xa - xb, 1.2, 1, [(xa + xb) / 2, deck + 2.8, n + half + 0.6], steel);
+  b.box(xa - xb, 1.2, 1, [(xa + xb) / 2, deck + 2.8, n - half - 0.6], steel);
+  // Viaduct piers on the approaches.
+  for (let x = Math.max(x0, x1) + 60; x < xa; x += 70) pier(x);
+  for (let x = Math.min(x0, x1) - 60; x > xb; x -= 70) pier(x);
+  function pier(x) {
+    const g = Math.max(-2, scenario.heightAt(-x, n));
+    if (g > deck - 4) return;
+    b.box(4, deck - g, 10, [x, g + (deck - g) / 2, n], 0x9aa0a4);
+  }
+  // Main cables: a parabola between tower tops, back-stays to inland anchorages.
+  const xl = Math.max(x0, x1), xr = Math.min(x0, x1);
+  const cableAt = (x) => {
+    const s = (x - xr) / (xl - xr);
+    return deck + 5 + (tower - deck - 5) * (2 * s - 1) ** 2;
+  };
+  const SEG = 36;
+  for (const zs of [-half, half]) {
+    const z = n + zs;
+    let prev = [xr, cableAt(xr), z];
+    for (let i = 1; i <= SEG; i++) {
+      const x = xr + ((xl - xr) * i) / SEG;
+      const p = [x, cableAt(x), z];
+      member(b, prev, p, 0.55, cableC);
+      prev = p;
+    }
+    for (let x = xr + 24; x < xl - 12; x += 24) {
+      const top = cableAt(x);
+      member(b, [x, deck + 2, z], [x, top, z], 0.12, cableC);
+    }
+    for (const [xt, dir] of [[xl, 1], [xr, -1]]) {
+      const xa2 = xt + dir * 360;
+      const ga = Math.max(0, scenario.heightAt(-xa2, n));
+      member(b, [xt, tower, z], [xa2, ga + 6, z], 0.55, cableC);
+      b.box(26, 12, 14, [xa2, ga + 3, z], 0x9aa0a4);
+    }
+  }
+  // Deck lamps both sides; cable lights trace the span at night.
+  for (let x = xb + 20; x < xa; x += 38) for (const zs of [-half, half]) lamps.push([x, deck + 4.5, n + zs, 'sodium']);
+  for (let i = 1; i < SEG; i += 2) {
+    const x = xr + ((xl - xr) * i) / SEG;
+    for (const zs of [-half, half]) lamps.push([x, cableAt(x) + 0.6, n + zs, 'white']);
+  }
+}
+
+/* ── Harbour: breakwaters, quay, cranes, yard ──────────────────────────── */
+
+function buildHarbour(b, H, scenario, rng, lamps, beacons) {
+  for (const r of H.breakwaters) {
+    const w = r.e1 - r.e0, d = r.n1 - r.n0;
+    const x = X((r.e0 + r.e1) / 2), z = (r.n0 + r.n1) / 2;
+    b.box(w + 14, 8, d + 14, [x, -3, z], 0x6b6862);       // rubble mound
+    b.box(w + 4, 2, d + 4, [x, 1.5, z], 0x7d7a73);
+    b.box(w, 2.6, d, [x, 3.5, z], 0xb9b4a8);              // concrete crown
+    // Wave wall on the seaward edge.
+    if (w > d) b.box(w, 1.6, 2.2, [x, 5.6, r.n0 + 1.1], 0xa9a397);
+    else b.box(2.2, 1.6, d, [X(r.e0 < 0 ? r.e0 + 1.1 : r.e1 - 1.1), 5.6, z], 0xa9a397);
+  }
+  // Quay apron and wall (the berth face runs along n = quayN).
+  const q = H.quayN;
+  const e0 = -1290, e1 = 1290;
+  b.box(e1 - e0, 12, 520, [0, -2.8, q + 260], 0x8f8b83);
+  b.box(e1 - e0, 0.3, 520, [0, 3.35, q + 260], 0x9c978d);
+  b.box(e1 - e0, 2.4, 0.8, [0, 1.3, q - 0.3], 0x1d1f21);            // fender line
+  b.box(e1 - e0, 0.12, 0.5, [0, 3.56, q + 1.2], 0xe5c22e);          // edge line
+  for (let e = e0 + 15; e < e1; e += 22) b.cyl(0.7, 0.9, 0.7, [X(e), 3.9, q + 1.4], 0x1a1c1e);
+  // Ship-to-shore gantry cranes on the eastern container berths.
+  for (const e of [300, 470, 760, 930, 1100]) crane(X(e));
+  function crane(x) {
+    const red = 0xc0392b, white = 0xe8e6e1;
+    for (const z of [q + 4, q + 34]) for (const dx of [-9, 9]) b.box(1.6, 44, 1.6, [x + dx, 25.5, z], red);
+    for (const z of [q + 4, q + 34]) b.box(20, 2, 2, [x, 46.5, z], red);
+    for (const dx of [-9, 9]) b.box(1.6, 2.2, 32, [x + dx, 10, q + 19], red);
+    b.box(4, 3, 120, [x, 48, q - 18], white);                      // boom, out over the berth
+    b.box(9, 6, 12, [x, 52, q + 28], white);                        // machinery house
+    b.box(4, 5, 4, [x, 44, q - 2], 0x2b3036);                       // trolley cab
+    for (const dz of [-60, 40]) b.box(0.4, 0.4, 70, [x, 56 + (dz < 0 ? -2 : 2), q - 5 + dz * 0.25], white, { rot: [dz < 0 ? 0.12 : -0.15, 0, 0] });
+    beacons.push({ kind: 'obstruction', character: parseCharacter('F R'), phase: 0, pos: [x, 56, q + 28], colour: 'red', size: 1.6 });
+    lamps.push([x, 47, q - 70, 'white'], [x, 47, q - 20, 'white']);
+  }
+  // Container yard: stacks of 40 ft boxes behind the eastern berths.
+  const boxColours = [0xb5432f, 0x2d5f9a, 0x3f8a4a, 0xd98c2b, 0x8c8c8c, 0x6b3a7a, 0xc9b23a, 0x245a5a, 0xe2e0d8];
+  for (let row = 0; row < 7; row++) {
+    for (let e = 160; e < 1240; e += 14.5) {
+      if (rng() < 0.18) continue;
+      const tiers = 1 + Math.floor(rng() * 4);
+      for (let t = 0; t < tiers; t++) b.box(12.2, 2.55, 2.44, [X(e), 3.5 + 1.3 + t * 2.6, q + 90 + row * 9], pick(rng, boxColours));
+    }
+  }
+  // Warehouses and the ferry terminal on the western quay.
+  for (const [e, w, d, h] of [[-1000, 140, 60, 14], [-760, 110, 60, 12], [-420, 150, 70, 16]]) {
+    b.box(w, h, d, [X(e), 3.5 + h / 2, q + 150], 0xc8c3b6);
+    b.box(w + 2, 1.2, d + 2, [X(e), 3.5 + h + 0.6, q + 150], 0x6f7a80);
+  }
+  b.box(48, 10, 26, [X(-1165), 8.5, q + 40], 0xe9e6dc);
+  b.box(50, 1, 28, [X(-1165), 14, q + 40], 0x3b6e8f);
+  b.box(14, 8, 26, [X(-1120), 7.5, q + 13], 0xd0ccc0);                  // linkspan
+  b.box(30, 46, 30, [X(-120), 3.5 + 23, q + 260], 0xd9d6cc);              // port office
+  for (let k = 0; k < 7; k++) lamps.push([X(-120) + 15.4, 8 + k * 6, q + 255 - (k % 2) * 8, 'cool']);
+  // High-mast floodlights over the quay and yard.
+  for (let e = e0 + 80; e < e1; e += 160) {
+    b.rod(0.4, 30, [X(e), 18.5, q + 60], 0x9aa0a4);
+    lamps.push([X(e), 34, q + 60, 'sodium'], [X(e) + 1.5, 34, q + 60, 'sodium']);
+  }
+  for (let e = e0 + 30; e < e1; e += 45) lamps.push([X(e), 9, q + 6, 'sodium']);
+  for (const r of H.breakwaters) {
+    if (r.e1 - r.e0 < r.n1 - r.n0) continue;
+    for (let e = r.e0 + 40; e < r.e1 - 40; e += 90) lamps.push([X(e), 7.5, (r.n0 + r.n1) / 2, 'sodium']);
+  }
+}
+
+/* ── World ─────────────────────────────────────────────────────────────── */
+
+/**
+ * @param {*} THREE
+ * @param {*} scenario a SCENARIOS entry
+ * @param {{lite?: boolean, glowTexture: *, materials: {paint, glow, sail}}} opts
+ * @returns {{group, groundAt(e,n), aids, update(t, view), dispose()}}
+ */
+export function buildWorld(THREE, scenario, { lite = false, glowTexture, materials }) {
+  const group = new THREE.Group();
+  group.name = `world-${scenario.id}`;
+  const rng = mulberry32(0x5eed + scenario.id.length * 101);
+  const disposers = [];
+
+  const houses = scenario.houses?.(rng, lite ? 600 : undefined) ?? [];
+  // Built-up ground: tint the terrain under the towns.
+  const cells = new Map();
+  for (const h of houses) {
+    const key = `${Math.round(h.e / 300)},${Math.round(h.n / 300)}`;
+    cells.set(key, (cells.get(key) ?? 0) + 1);
+  }
+  const urbanAt = (e, n) => clamp((cells.get(`${Math.round(e / 300)},${Math.round(n / 300)}`) ?? 0) / 10, 0, 1);
+
+  const terrain = buildTerrain(THREE, scenario, { lite, urbanAt });
+  if (terrain) { group.add(terrain.mesh); disposers.push(terrain); }
+  const groundAt = terrain?.groundAt ?? (() => -40);
+
+  const windows = [];
+  const town = buildTown(THREE, houses, rng, windows, lite);
+  if (town) { group.add(town.group); disposers.push(town); }
+
+  // Static structures merged per material, plus their lamps and beacons.
+  const b = createPartBuilder(THREE);
+  const lamps = [];
+  const beacons = [];
+  if (scenario.bridge) buildBridge(b, scenario.bridge(), scenario, lamps, beacons);
+  if (scenario.harbour) buildHarbour(b, scenario.harbour, scenario, rng, lamps, beacons);
+
+  // Street lights along the shore in front of the towns.
+  if (scenario.id === 'strait') {
+    for (const h of houses) {
+      if (rng() < 0.08) lamps.push([X(h.e) + (rng() - 0.5) * 30, h.h + 6, h.n + (rng() - 0.5) * 30, 'sodium']);
+    }
+  }
+
+  const floating = [];
+  const aids = scenario.aids();
+  for (const aid of aids) {
+    const character = parseCharacter(aid.character);
+    const ground = Math.max(0, groundAt(aid.e, aid.n), scenario.heightAt(aid.e, aid.n));
+    if (aid.kind === 'lighthouse') {
+      const y = lighthouse(b, X(aid.e), Math.max(ground, aid.base ?? 0) - 1, aid.n, aid.height ?? 24);
+      beacons.push({ kind: aid.kind, aid, character, phase: aid.phase ?? 0, pos: [X(aid.e), y, aid.n], colour: character.colour, size: 4.5 });
+    } else if (aid.kind === 'head-port' || aid.kind === 'head-stbd') {
+      const y = lightTower(b, X(aid.e), 4.8, aid.n, aid.height ?? 10, aid.kind === 'head-port' ? 0xc4231b : 0x138a3c);
+      beacons.push({ kind: aid.kind, aid, character, phase: aid.phase ?? 0, pos: [X(aid.e), y, aid.n], colour: character.colour, size: 2.6 });
+    } else {
+      const mark = buoy(THREE, aid.kind, materials);
+      mark.group.position.set(X(aid.e), 0, aid.n);
+      group.add(mark.group);
+      disposers.push(mark);
+      const beacon = { kind: aid.kind, aid, character, phase: aid.phase ?? 0, pos: [X(aid.e), mark.lightY, aid.n], colour: character.colour, size: 2.2, float: mark };
+      floating.push(beacon);
+      beacons.push(beacon);
+    }
+  }
+
+  const geos = b.finish();
+  for (const [bucket, g] of Object.entries(geos)) group.add(new THREE.Mesh(g, materials[bucket] ?? materials.paint));
+  disposers.push({ dispose() { Object.values(geos).forEach((g) => g.dispose()); } });
+
+  const windowLamps = buildLamps(THREE, windows, lite ? 2 : 2.4);
+  const streetLamps = buildLamps(THREE, lamps, lite ? 2.6 : 3.2);
+  for (const l of [windowLamps, streetLamps]) if (l) { group.add(l.points); disposers.push(l); }
+
+  // Glow sprites for every beacon; drawn on top after a line-of-sight test.
+  for (const beacon of beacons) {
+    const mat = new THREE.SpriteMaterial({
+      map: glowTexture, color: LIGHT_COLOURS[beacon.colour] ?? LIGHT_COLOURS.white, transparent: true,
+      blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, fog: false, opacity: 0
+    });
+    beacon.sprite = new THREE.Sprite(mat);
+    beacon.sprite.position.fromArray(beacon.pos);
+    beacon.sprite.renderOrder = 10;
+    beacon.level = 0;
+    beacon.sight = 1;
+    beacon.range = (AID_RANGE[beacon.kind] ?? 3) * NM;
+    (beacon.float ? beacon.float.group : group).add(beacon.sprite);
+    if (beacon.float) beacon.sprite.position.set(0, beacon.pos[1], 0);
+    disposers.push({ dispose() { mat.dispose(); } });
+  }
+
+  let sightCursor = 0;
+  const v = new THREE.Vector3();
+
+  /**
+   * @param {number} t simulation clock (s), drives the light characters
+   * @param {{camera, dayMix:number, fogFar:number, restricted:boolean, chop:number,
+   *   lineOfSight(from:number[], to:number[]):boolean, glowScale(d:number):number}} view
+   */
+  function update(t, view) {
+    const night = 1 - smooth(0.25, 0.85, view.dayMix);
+    if (windowLamps) windowLamps.material.opacity = night;
+    if (streetLamps) streetLamps.material.opacity = night;
+    for (const f of floating) {
+      const ph = f.phase * 1.7 + f.aid.e * 0.01;
+      f.float.group.position.y = Math.sin(t * 1.1 + ph) * 0.35 * view.chop - 0.4;
+      f.float.group.rotation.z = Math.sin(t * 0.9 + ph) * 0.06 * view.chop;
+      f.float.group.rotation.x = Math.sin(t * 0.7 + ph * 1.3) * 0.05 * view.chop;
+    }
+    // Line-of-sight checks are spread across frames.
+    const checks = Math.min(beacons.length, 6);
+    for (let k = 0; k < checks; k++) {
+      const beacon = beacons[sightCursor++ % beacons.length];
+      beacon.sprite.getWorldPosition(v);
+      beacon.sight = view.lineOfSight([v.x, v.y, v.z]) ? 1 : 0;
+    }
+    const lit = Math.max(night, view.restricted ? 1 : 0);
+    for (const beacon of beacons) {
+      beacon.sprite.getWorldPosition(v);
+      const d = v.distanceTo(view.camera.position);
+      const on = characterOn(beacon.character, t + beacon.phase) ? 1 : 0;
+      // Incandescent-like ramp so flashes do not pop.
+      beacon.level += (on - beacon.level) * Math.min(1, view.frameDt * 14);
+      const range = Math.min(beacon.range, view.fogFar * 1.25);
+      const fade = (1 - smooth(range * 0.7, range, d)) * beacon.sight * lit;
+      beacon.sprite.material.opacity = beacon.level * fade;
+      beacon.sprite.visible = beacon.sprite.material.opacity > 0.01;
+      beacon.sprite.scale.setScalar(Math.max(beacon.size, view.glowScale(d) * (beacon.kind === 'lighthouse' ? 1.35 : 1)));
+    }
+  }
+
+  return {
+    group, groundAt, aids, beacons, houses: houses.length,
+    update,
+    dispose() {
+      for (const d of disposers) d.dispose();
+      group.removeFromParent();
+    }
+  };
+}

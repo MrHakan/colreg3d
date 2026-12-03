@@ -9,9 +9,11 @@
 
    COORDINATE CONVENTION (used by every other module)
      +Z = the vessel's bow          → relative bearing 000°
-     +X = starboard                 → relative bearing 090°
+     −X = starboard                 → relative bearing 090°
      +Y = up; the sea surface is y = 0
-   Relative bearing is therefore atan2(x, z), normalised to [0, 360).
+   Three.js is right-handed, so facing +Z with +Y up puts starboard on −X.
+   Relative bearing is therefore atan2(−x, z), normalised to [0, 360); see
+   bearingOfLocal()/localAtBearing() in navigation.js.
 
    TRIANGLE BUDGET (~60k total)
      water 128×128 grid ......... 32 768   (64×64 = 8 192 in Lite FX)
@@ -24,6 +26,8 @@
    "3D unavailable" instead of taking the whole application down with it —
    the catalogue, the rule text and the quiz still work without WebGL.
    ========================================================================== */
+
+import { bearingOfLocal, localAtBearing } from './navigation.js';
 
 let threePromise = null;
 
@@ -41,6 +45,8 @@ export function loadThree() {
 
 const SEA_SIZE = 2400;              // metres across
 const SEA_SEGMENTS = { full: 128, lite: 64 };
+const SEA_FAR = 32000;              // flat far-water ring radius
+const WAVE_FADE = 1050;             // swell gone by here; < SEA_SIZE/2 − one cell
 const FOG_NEAR = 200;
 const FOG_FAR = 1500;
 
@@ -56,6 +62,16 @@ const CAMERA = {
   minPolarAngle: Math.PI * 0.06,
   home: { radius: 95, polarDeg: 74, bearingDeg: 40 },
   targetHeight: 6                   // look at the superstructure, not the keel
+};
+
+/**
+ * Range profiles. The trainer frames one vessel within a kilometre; the
+ * voyage simulator needs coastlines and lights out to the horizon.
+ */
+const PROFILES = {
+  default: { near: CAMERA.near, far: CAMERA.far, sky: 1, fogNear: FOG_NEAR, fogFar: FOG_FAR,
+    minDistance: CAMERA.minDistance, maxDistance: CAMERA.maxDistance },
+  voyage: { near: 1, far: SEA_FAR, sky: 11, fogNear: 1500, fogFar: 14000, minDistance: 6, maxDistance: 9000 }
 };
 
 const PALETTE = {
@@ -79,6 +95,7 @@ const WATER_VERT = /* glsl */`
   uniform float uTime;
   uniform float uChop;
   uniform vec4  uWaves[4];   // xy = direction, z = amplitude, w = wavelength
+  uniform float uWaveFade;   // horizontal range at which the swell has died out
 
   varying vec3  vWorld;
   varying vec3  vNormal;
@@ -87,18 +104,23 @@ const WATER_VERT = /* glsl */`
   const float G = 9.81;
 
   void main() {
-    vec3 pos = position;
+    /* Waves are evaluated in WORLD space: the grid follows the eye, and
+       local-space phases would make the whole sea slide along with it. The
+       swell fades out before the grid's edge so it meets the flat far-water
+       ring without a seam. */
+    vec4 world = modelMatrix * vec4(position, 1.0);
+    float fadeAmp = 1.0 - smoothstep(uWaveFade * 0.62, uWaveFade, length(world.xz - cameraPosition.xz));
     float h = 0.0;
     float dhdx = 0.0;
     float dhdz = 0.0;
 
     for (int i = 0; i < 4; i++) {
       vec2  dir = normalize(uWaves[i].xy);
-      float amp = uWaves[i].z * uChop;
+      float amp = uWaves[i].z * uChop * fadeAmp;
       float len = uWaves[i].w;
       float k   = 6.2831853 / len;
       float w   = sqrt(G * k);
-      float phase = k * dot(dir, pos.xz) + uTime * w;
+      float phase = k * dot(dir, world.xz) + uTime * w;
 
       h    += amp * sin(phase);
       float c = amp * k * cos(phase);
@@ -106,9 +128,7 @@ const WATER_VERT = /* glsl */`
       dhdz += c * dir.y;
     }
 
-    pos.y += h;
-
-    vec4 world = modelMatrix * vec4(pos, 1.0);
+    world.y += h;
     vWorld  = world.xyz;
     vNormal = normalize(vec3(-dhdx, 1.0, -dhdz));
     vDist   = length(world.xyz - cameraPosition);
@@ -353,7 +373,8 @@ export async function initScene(ctx) {
     uFogNear: { value: FOG_NEAR },
     uFogFar: { value: FOG_FAR },
     uSpecular: { value: 0.95 },
-    uDayMix: { value: 0 }
+    uDayMix: { value: 0 },
+    uWaveFade: { value: WAVE_FADE }
   };
 
   let waterGeo = makeWaterGeometry(THREE, lite ? SEA_SEGMENTS.lite : SEA_SEGMENTS.full);
@@ -365,6 +386,13 @@ export async function initScene(ctx) {
   });
   const water = new THREE.Mesh(waterGeo, waterMat);
   scene.add(water);
+
+  /* Flat water from the grid's edge to the horizon, with a square hole that
+     the grid fills exactly. Both move together, snapped to whole grid cells. */
+  const farWater = new THREE.Mesh(makeFarWaterGeometry(THREE), waterMat);
+  farWater.frustumCulled = false;
+  scene.add(farWater);
+  let seaCell = SEA_SIZE / (lite ? SEA_SEGMENTS.lite : SEA_SEGMENTS.full);
 
   /* ── Controls ── */
   const controls = new OrbitControls(camera, renderer.domElement);
@@ -430,6 +458,14 @@ export async function initScene(ctx) {
 
   /* ── Camera helpers ── */
 
+  /** Eye offset for a bearing (clockwise, starboard = −X) and polar angle. */
+  function sphericalOffset(radius, polarDeg, bearingDeg) {
+    const phi = THREE.MathUtils.degToRad(clamp(polarDeg, 8, 82));
+    const r = clamp(radius, CAMERA.minDistance, CAMERA.maxDistance);
+    const flat = localAtBearing(norm360(bearingDeg), r * Math.sin(phi));
+    return new THREE.Vector3(flat.x, r * Math.cos(phi), flat.z);
+  }
+
   function resetCamera() {
     lookFromBearing(CAMERA.home.bearingDeg, CAMERA.home.radius, CAMERA.home.polarDeg);
   }
@@ -439,11 +475,7 @@ export async function initScene(ctx) {
    * random aspect, and by the debug overlay to verify arc boundaries.
    */
   function lookFromBearing(bearingDeg, radius = CAMERA.home.radius, polarDeg = CAMERA.home.polarDeg) {
-    const phi = THREE.MathUtils.degToRad(clamp(polarDeg, 8, 82));
-    const theta = THREE.MathUtils.degToRad(norm360(bearingDeg));
-    const r = clamp(radius, CAMERA.minDistance, CAMERA.maxDistance);
-
-    const offset = new THREE.Vector3().setFromSphericalCoords(r, phi, theta);
+    const offset = sphericalOffset(radius, polarDeg, bearingDeg);
     camera.position.copy(vesselAnchor.position).add(offset);
     camera.position.y += CAMERA.targetHeight;
     controls.target.copy(vesselAnchor.position).setY(CAMERA.targetHeight);
@@ -457,11 +489,7 @@ export async function initScene(ctx) {
    * @param {number} radius eye distance from the centre
    */
   function frameArea(centre, radius, bearingDeg = 205, polarDeg = 62) {
-    const phi = THREE.MathUtils.degToRad(clamp(polarDeg, 8, 82));
-    const theta = THREE.MathUtils.degToRad(norm360(bearingDeg));
-    const r = clamp(radius, CAMERA.minDistance, CAMERA.maxDistance);
-
-    const offset = new THREE.Vector3().setFromSphericalCoords(r, phi, theta);
+    const offset = sphericalOffset(radius, polarDeg, bearingDeg);
     controls.target.copy(centre);
     camera.position.copy(centre).add(offset);
     controls.update();
@@ -477,7 +505,7 @@ export async function initScene(ctx) {
   function getBearing() {
     _local.copy(camera.position);
     vesselAnchor.worldToLocal(_local);
-    return norm360(THREE.MathUtils.radToDeg(Math.atan2(_local.x, _local.z)));
+    return bearingOfLocal(_local.x, _local.z);
   }
 
   function getRange() {
@@ -527,16 +555,7 @@ export async function initScene(ctx) {
       applyDayMix(dayMix);
     }
 
-    controls.update();
-
-    // Belt-and-braces pitch lock: damping can overshoot maxPolarAngle by a
-    // fraction of a degree, and the eye dipping under the sea reads as a bug.
-    if (camera.position.y < 1.5) camera.position.y = 1.5;
-
-    // Keep the sea and sky centred on the eye so their edges are never reached.
-    water.position.x = camera.position.x;
-    water.position.z = camera.position.z;
-    sky.position.copy(camera.position);
+    if (controlsDriven) controls.update();
 
     frameInfo.dt = dt;
     frameInfo.elapsed = elapsed;
@@ -544,6 +563,17 @@ export async function initScene(ctx) {
     frameInfo.range = getRange();
     frameInfo.fps = fps;
     for (const cb of frameCbs) cb(frameInfo);
+
+    // Belt-and-braces pitch lock: damping can overshoot maxPolarAngle by a
+    // fraction of a degree, and the eye dipping under the sea reads as a bug.
+    if (camera.position.y < 1.5) camera.position.y = 1.5;
+
+    // Keep the sea, sky and stars centred on the eye so their edges are never
+    // reached. The sea moves in whole grid cells so its vertices never swim.
+    water.position.x = farWater.position.x = Math.round(camera.position.x / seaCell) * seaCell;
+    water.position.z = farWater.position.z = Math.round(camera.position.z / seaCell) * seaCell;
+    sky.position.copy(camera.position);
+    stars.position.copy(camera.position);
 
     renderer.render(scene, camera);
 
@@ -560,11 +590,45 @@ export async function initScene(ctx) {
 
   function setDaylight(mode) { dayTarget = mode === 'day' ? 1 : 0; }
 
+  /* ── Voyage hooks ── */
+
+  let controlsDriven = true;
+  /** false hands the camera to the caller (bridge view); OrbitControls idle. */
+  function setControlsDriven(on) {
+    controlsDriven = on;
+    controls.enabled = on;
+  }
+
+  let profile = PROFILES.default;
+  function setRangeProfile(name) {
+    profile = PROFILES[name] ?? PROFILES.default;
+    camera.near = profile.near;
+    camera.far = profile.far;
+    camera.updateProjectionMatrix();
+    sky.scale.setScalar(profile.sky);
+    stars.scale.setScalar(profile.sky);
+    controls.minDistance = profile.minDistance;
+    controls.maxDistance = profile.maxDistance;
+    setFog(profile.fogNear, profile.fogFar);
+  }
+
+  /** Linear fog for objects and sea alike (metres). */
+  function setFog(near, far) {
+    scene.fog.near = near;
+    scene.fog.far = far;
+    waterUniforms.uFogNear.value = near;
+    waterUniforms.uFogFar.value = far;
+  }
+
+  /** 0 = flat calm … 1 = the trainer's default swell … ~2.5 = rough. */
+  function setSeaState(chop) { waterUniforms.uChop.value = clamp(chop, 0, 3); }
+
   function setPerf(mode) {
     const isLite = mode === 'lite';
     renderer.setPixelRatio(isLite ? 1 : Math.min(devicePixelRatio, 2));
 
     const segments = isLite ? SEA_SEGMENTS.lite : SEA_SEGMENTS.full;
+    seaCell = SEA_SIZE / segments;
     if (waterGeo.parameters?.widthSegments !== segments) {
       const next = makeWaterGeometry(THREE, segments);
       water.geometry = next;
@@ -610,9 +674,25 @@ export async function initScene(ctx) {
     THREE, renderer, scene, camera, controls,
     vesselAnchor, targetAnchor,
     onFrame, resetCamera, lookFromBearing, frameArea, getBearing, getRange,
-    setDaylight, setPerf, dispose,
-    get fps() { return fps; }
+    setDaylight, setPerf, setControlsDriven, setRangeProfile, setFog, setSeaState, dispose,
+    get fps() { return fps; },
+    /** 0 = night … 1 = day, including the transition. */
+    get dayMix() { return dayMix; },
+    get lite() { return renderer.getPixelRatio() === 1 && waterGeo.parameters?.widthSegments === SEA_SEGMENTS.lite; }
   };
+}
+
+/** Disc out to the horizon with a square hole the sea grid fills. */
+function makeFarWaterGeometry(THREE) {
+  const shape = new THREE.Shape();
+  shape.absarc(0, 0, SEA_FAR, 0, Math.PI * 2, false);
+  const h = SEA_SIZE / 2;
+  const hole = new THREE.Path();
+  hole.moveTo(-h, -h); hole.lineTo(-h, h); hole.lineTo(h, h); hole.lineTo(h, -h); hole.lineTo(-h, -h);
+  shape.holes.push(hole);
+  const geo = new THREE.ShapeGeometry(shape, 48);
+  geo.rotateX(-Math.PI / 2);
+  return geo;
 }
 
 /** Flat XZ grid, pre-rotated so the shader can use position.xz directly. */

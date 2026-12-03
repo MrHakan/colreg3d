@@ -32,8 +32,9 @@ import { loadPreferences, writeStored, PREFERENCES_KEY } from './storage.js';
 import { loadColregData } from './colreg-data.js';
 import { initQuiz }       from './quiz.js';
 import { initSimulator }  from './simulator.js';
+import { initVoyage }     from './voyage.js';
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 
 /** App-wide event bus. Modules listen instead of importing each other. */
 export const bus = new EventTarget();
@@ -51,10 +52,11 @@ function savePrefs() {
 }
 
 const prefs = loadPreferences();
+const MODES = ['learn', 'quiz', 'simulator', 'voyage'];
 
 /* A ?mode= query (used by the manifest shortcuts) wins over the stored value. */
 const requestedMode = new URLSearchParams(location.search).get('mode');
-if (['learn', 'quiz', 'simulator'].includes(requestedMode)) prefs.mode = requestedMode;
+if (MODES.includes(requestedMode)) prefs.mode = requestedMode;
 
 /* ── Boot overlay ──────────────────────────────────────────────────────── */
 
@@ -125,7 +127,7 @@ const modeTabs = $$('.mode');
 const panelRegion = $('#panel-region');
 
 function setMode(mode, { focusTab = false } = {}) {
-  if (!['learn', 'quiz', 'simulator'].includes(mode)) return;
+  if (!MODES.includes(mode)) return;
 
   prefs.mode = mode;
   root.dataset.mode = mode;
@@ -264,6 +266,7 @@ document.addEventListener('keydown', (ev) => {
     case '1': setMode('learn'); break;
     case '2': setMode('quiz'); break;
     case '3': setMode('simulator'); break;
+    case '4': setMode('voyage'); break;
     case 'd': case 'D': setDaylight(prefs.daylight === 'day' ? 'night' : 'day'); break;
     case 'p': case 'P': setPerf(prefs.perf === 'lite' ? 'full' : 'lite'); break;
     case 'r': case 'R': emit('camera:reset'); break;
@@ -551,13 +554,16 @@ async function start() {
   boot.progress(94, 'Preparing encounter simulator…');
   const simulator = await initSimulator({ bus, data, scene, lights });
 
+  boot.progress(97, 'Preparing ship-handling simulation…');
+  const voyage = await initVoyage({ bus, data, scene, prefs, savePrefs, toast });
+
   boot.progress(100, 'Ready');
   setTimeout(() => boot.dismiss(), 260);
 
   // Report degraded capabilities without blocking the remaining modes.
   const pending = [
     ['3D scene', scene], ['light engine', lights], ['rule database', data],
-    ['quiz', quiz], ['simulator', simulator]
+    ['quiz', quiz], ['simulator', simulator], ['simulation', voyage]
   ].filter(([, m]) => m?.pending).map(([label]) => label);
 
   if (scene?.failed) {
@@ -568,7 +574,7 @@ async function start() {
 
   /* Live handles for the arc-verification workflow described in lights.js:
      __COLREG__.scene.lookFromBearing(113) then read the debug overlay. */
-  Object.assign(window.__COLREG__, { scene, lights, data, quiz, simulator });
+  Object.assign(window.__COLREG__, { scene, lights, data, quiz, simulator, voyage });
 
   emit('app:ready', { version: APP_VERSION });
 }

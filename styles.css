@@ -16,6 +16,7 @@
      08  Viewport toolbar & debug overlay
      09  Panels & form controls
      10  Learn / Quiz / Encounters specifics
+     10b Simulation (HUD, radar, controls, traffic list)
      11  Status bar
      12  Dialog, toasts
      13  Responsive
@@ -632,7 +633,8 @@ kbd {
 .panel--grow { flex: 1 0 auto; }
 :root[data-mode="learn"]     .panel[data-for="learn"],
 :root[data-mode="quiz"]      .panel[data-for="quiz"],
-:root[data-mode="simulator"] .panel[data-for="simulator"] { display: flex; }
+:root[data-mode="simulator"] .panel[data-for="simulator"],
+:root[data-mode="voyage"]    .panel[data-for="voyage"] { display: flex; }
 
 .panel + .panel { border-top: 1px solid var(--line); }
 
@@ -1205,6 +1207,367 @@ kbd {
   color: var(--text-3);
 }
 
+/* ── 10b Simulation ────────────────────────────────────────────────────── */
+
+/* The trainer's aspect rose and toolbar belong to the single-vessel modes. */
+:root[data-mode="voyage"] .aspect,
+:root[data-mode="voyage"] .viewtools,
+:root[data-mode="voyage"] .debug { display: none; }
+
+.voy-hud {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}
+.voy-hud[hidden] { display: none; }
+.voy-hud > * { pointer-events: auto; }
+.voy-hud .voy-alerts, .voy-hud .voy-marker { pointer-events: none; }
+.viewport:has(.voy-hud[data-view="bridge"]:not([hidden])) canvas { cursor: grab; }
+.viewport:has(.voy-hud[data-view="bridge"]:not([hidden])) canvas:active { cursor: grabbing; }
+
+.voy-card,
+.voy-conn,
+.voy-radar,
+.voy-pad,
+.voy-debrief {
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--hud-bg);
+  box-shadow: var(--hud-shadow);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+
+/* Conning display */
+.voy-conn {
+  position: absolute;
+  top: var(--s-3);
+  left: max(var(--s-3), env(safe-area-inset-left));
+  display: grid;
+  grid-template-columns: 1.3fr 1fr 1fr;
+  gap: var(--s-1) var(--s-3);
+  width: 272px;
+  padding: var(--s-3);
+}
+.voy-conn__cell { display: flex; flex-direction: column; min-width: 0; }
+.voy-k {
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.voy-v {
+  font-family: var(--f-mono);
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 500;
+  color: var(--text-1);
+  white-space: nowrap;
+}
+.voy-conn__cell--hdg .voy-v { font-size: 22px; color: var(--accent); }
+.voy-conn__row {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-width: 0;
+  padding-top: var(--s-1);
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 20px;
+}
+.voy-conn__row .voy-k { flex: 0 0 52px; }
+.voy-conn__row b { font-weight: 500; white-space: nowrap; }
+.voy-rudder {
+  position: relative;
+  flex: 0 0 84px;
+  height: 8px;
+  border-radius: 4px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--c-port) 26%, transparent), var(--bg-3) 45% 55%, color-mix(in srgb, var(--c-stbd) 26%, transparent));
+}
+.voy-rudder::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: -2px;
+  bottom: -2px;
+  width: 1px;
+  background: var(--text-3);
+}
+.voy-rudder i {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  left: 50%;
+  width: 50%;
+  border-radius: 3px;
+  background: var(--text-1);
+  transform: scaleX(var(--rudder, 0));
+  transform-origin: left center;
+  transition: transform var(--t-fast) linear;
+}
+.voy-telegraph { color: var(--text-1); }
+.voy-telegraph[data-order^="-"] { color: var(--lamp-red); }
+.voy-telegraph[data-order="0"] { color: var(--text-2); }
+.voy-thruster { margin-left: auto; font-size: 12px; color: var(--accent); }
+.voy-conn__row--time { font-family: var(--f-mono); font-size: 12px; color: var(--text-2); }
+.voy-warp { color: var(--accent); }
+.voy-hud[data-paused="true"] .voy-warp { color: var(--warn); }
+.voy-view { margin-left: auto; font-family: var(--f-ui); color: var(--text-2); }
+.voy-pct { color: var(--text-3); }
+
+/* Rule prompts */
+.voy-alerts {
+  position: absolute;
+  top: var(--s-3);
+  left: 50%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+  width: min(440px, calc(100% - 600px));
+  min-width: 280px;
+  transform: translateX(-50%);
+}
+.voy-alert {
+  padding: 6px var(--s-3);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-md);
+  background: rgba(11, 14, 20, 0.86);
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--text-1);
+  box-shadow: var(--hud-shadow);
+}
+.voy-alert b { margin-right: 4px; font-family: var(--f-mono); font-weight: 600; color: var(--text-2); }
+.voy-alert[data-level="2"] { border-color: color-mix(in srgb, var(--warn) 60%, transparent); }
+.voy-alert[data-level="2"] b { color: var(--warn); }
+.voy-alert[data-level="3"] { border-color: var(--err); background: rgba(60, 12, 16, 0.9); }
+.voy-alert[data-level="3"] b { color: #ff8a8d; }
+
+/* Selected-vessel brackets */
+.voy-marker {
+  position: absolute;
+  top: 0;
+  left: 0;
+  will-change: transform;
+}
+.voy-marker[hidden] { display: none; }
+.voy-marker__box {
+  position: absolute;
+  left: -17px;
+  top: -17px;
+  width: 34px;
+  height: 34px;
+  border: 1.5px solid var(--accent);
+  border-radius: 3px;
+  -webkit-mask: conic-gradient(at 9px 9px, transparent 75%, #000 0) 0 0 / calc(100% - 9px) calc(100% - 9px);
+  mask: conic-gradient(at 9px 9px, transparent 75%, #000 0) 0 0 / calc(100% - 9px) calc(100% - 9px);
+}
+.voy-marker__text {
+  position: absolute;
+  left: 22px;
+  top: -10px;
+  padding: 1px 6px;
+  border-radius: var(--r-xs);
+  background: rgba(5, 32, 42, 0.78);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+/* Radar */
+.voy-radar {
+  position: absolute;
+  right: max(var(--s-3), env(safe-area-inset-right));
+  bottom: max(var(--s-3), env(safe-area-inset-bottom));
+  margin: 0;
+  padding: var(--s-2);
+}
+.voy-radar canvas { display: block; width: 232px; height: 232px; }
+.voy-radar__cap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  padding: var(--s-1) var(--s-1) 0;
+  font-family: var(--f-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--text-2);
+}
+.voy-radar__btns { display: inline-flex; gap: 2px; }
+.voy-mini,
+.voy-btn {
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-1);
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+.voy-mini { width: 24px; height: 22px; font-size: 14px; line-height: 1; }
+.voy-btn { height: 34px; min-width: 34px; padding: 0 10px; font-size: 12.5px; font-weight: 500; white-space: nowrap; }
+.voy-mini:hover, .voy-btn:hover { background: var(--bg-4); }
+.voy-mini:active, .voy-btn:active { background: var(--accent-soft); border-color: var(--accent); }
+.voy-mini:focus-visible, .voy-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Control pad */
+.voy-pad {
+  position: absolute;
+  left: max(var(--s-3), env(safe-area-inset-left));
+  bottom: max(var(--s-3), env(safe-area-inset-bottom));
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-1);
+  max-width: calc(100% - 290px);
+  padding: var(--s-1);
+}
+.voy-pad__group { display: inline-flex; gap: 2px; }
+.voy-pad__group + .voy-pad__group { padding-left: var(--s-1); border-left: 1px solid var(--line); }
+
+/* Debrief */
+.voy-debrief {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: min(460px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  overflow-y: auto;
+  padding: var(--s-5);
+  background: rgba(13, 17, 25, 0.94);
+  transform: translate(-50%, -50%);
+}
+.voy-debrief[hidden] { display: none; }
+.voy-debrief__title { font-size: 22px; line-height: 28px; font-weight: 600; color: var(--ok); }
+.voy-debrief[data-kind="collision"] .voy-debrief__title,
+.voy-debrief[data-kind="grounding"] .voy-debrief__title { color: var(--err); }
+.voy-debrief__text { margin-top: var(--s-2); font-size: 14px; line-height: 21px; color: var(--text-1); }
+.voy-debrief .kv__row dd { text-align: right; }
+.voy-debrief .panel__actions { flex-wrap: wrap; }
+
+/* Setup panel */
+.voy-scenarios { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s-2); }
+.voy-scenario {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-md);
+  background: var(--bg-3);
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+}
+.voy-scenario b { font-size: 13px; line-height: 18px; font-weight: 600; }
+.voy-scenario small { font-size: 11px; line-height: 15px; color: var(--text-3); }
+.voy-scenario:hover { background: var(--bg-4); }
+.voy-scenario[aria-checked="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.voy-scenario:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.voy-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-2) var(--s-3); margin-top: var(--s-3); }
+.voy-fields .field { margin: 0; }
+.voy-fields__wide { grid-column: 1 / -1; }
+.voy-objective { margin-top: var(--s-3); }
+.voy-objective__text { font-size: 13px; line-height: 19px; color: var(--text-2); }
+.voy-meter { height: 4px; margin-top: var(--s-2); overflow: hidden; border-radius: 2px; background: var(--bg-3); }
+.voy-meter i { display: block; width: 0; height: 100%; background: var(--accent); transition: width var(--t-slow) linear; }
+
+/* Traffic list */
+.voy-targets { display: flex; flex-direction: column; }
+.voy-target {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) 40px 40px 40px 44px;
+  align-items: center;
+  gap: var(--s-1);
+  width: 100%;
+  min-height: 30px;
+  padding: 0 var(--s-1);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-1);
+  font-size: 12.5px;
+  line-height: 16px;
+  text-align: right;
+  cursor: pointer;
+}
+.voy-target[hidden] { display: none; }
+.voy-target > span:nth-child(2) { overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.voy-target span:not(:nth-child(2)) { font-family: var(--f-mono); font-size: 11.5px; }
+.voy-target--head { min-height: 22px; color: var(--text-3); cursor: default; font-size: 10.5px; letter-spacing: 0.04em; text-transform: uppercase; }
+.voy-target--head span { font-family: var(--f-ui) !important; font-size: 10.5px !important; }
+button.voy-target:hover { background: var(--bg-3); }
+button.voy-target[aria-pressed="true"] { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
+.voy-target__role {
+  justify-self: start;
+  padding: 1px 4px;
+  border-radius: var(--r-xs);
+  font-size: 10px !important;
+  font-weight: 600;
+  color: var(--text-3);
+}
+.voy-target[data-role="giveway"] .voy-target__role { background: color-mix(in srgb, var(--warn) 22%, transparent); color: var(--warn); }
+.voy-target[data-role="standon"] .voy-target__role { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
+.voy-targets + .field__note + .verdict, .voy-targets + .verdict { margin-top: var(--s-3); }
+#voy-verdict { margin-top: var(--s-3); }
+
+.voy-log { display: flex; flex-direction: column; gap: var(--s-1); margin-top: var(--s-2); font-size: 12px; line-height: 17px; color: var(--text-2); }
+.voy-log li { padding-left: var(--s-2); border-left: 2px solid var(--line-2); }
+.voy-log li[data-kind="warn"] { border-color: var(--warn); }
+.voy-log li[data-kind="bad"] { border-color: var(--err); color: var(--text-1); }
+.voy-log li[data-kind="good"] { border-color: var(--ok); color: var(--text-1); }
+.voy-log time { margin-right: 4px; font-family: var(--f-mono); color: var(--text-3); }
+
+@media (max-width: 1180px) {
+  .voy-alerts { width: min(420px, calc(100% - 330px)); }
+  .voy-radar canvas { width: 180px; height: 180px; }
+  .voy-pad { max-width: calc(100% - 240px); }
+}
+
+@media (max-width: 1023px) {
+  .voy-alerts { top: auto; bottom: 64px; left: var(--s-3); width: min(420px, calc(100% - 230px)); min-width: 0; transform: none; }
+  .voy-pad { max-width: calc(100% - 220px); }
+}
+
+@media (max-width: 600px) {
+  :root[data-mode="voyage"] .stage { grid-template-rows: minmax(320px, 60dvh) minmax(0, 1fr); }
+  .voy-conn {
+    top: var(--s-2);
+    left: var(--s-2);
+    grid-template-columns: repeat(3, auto);
+    width: auto;
+    padding: var(--s-2);
+    gap: 0 var(--s-2);
+  }
+  .voy-v { font-size: 14px; line-height: 18px; }
+  .voy-conn__cell--hdg .voy-v { font-size: 16px; }
+  .voy-conn__row { font-size: 11.5px; line-height: 16px; }
+  .voy-conn__row .voy-k { flex-basis: 44px; }
+  .voy-rudder { flex-basis: 54px; }
+  .voy-conn__row--time .voy-view, .voy-conn__row--time .voy-pct { display: none; }
+  .voy-radar { right: var(--s-2); top: var(--s-2); bottom: auto; padding: var(--s-1); }
+  .voy-radar canvas { width: 116px; height: 116px; }
+  .voy-radar__cap { font-size: 9.5px; }
+  .voy-pad { left: var(--s-2); right: var(--s-2); bottom: var(--s-2); max-width: none; justify-content: center; }
+  .voy-btn { height: 30px; min-width: 30px; padding: 0 7px; font-size: 11.5px; }
+  .voy-alerts { left: var(--s-2); right: var(--s-2); bottom: 92px; width: auto; }
+  .voy-alert:nth-child(n + 2) { display: none; }
+  .voy-scenarios { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (pointer: coarse) {
+  .voy-btn { height: 40px; min-width: 40px; }
+  .voy-mini { width: 32px; height: 30px; }
+}
+
 /* ── 11  Status bar ────────────────────────────────────────────────────── */
 .statusbar {
   display: flex;
@@ -1381,6 +1744,13 @@ kbd {
   .viewtool { padding: 0 10px; }
 }
 
+/* Narrow tablets: four mode tabs, the brand and the tools share one row. */
+@media (max-width: 900px) and (min-width: 601px) {
+  .topbar { gap: var(--s-3); }
+  .brand__text small { display: none; }
+  .mode { padding: 0 var(--s-3); }
+}
+
 /* Phones: keep the header and both panels inside the viewport. */
 @media (max-width: 600px) {
   .app { min-width: 0; width: 100%; }
@@ -1473,7 +1843,11 @@ kbd {
    integrated GPUs, where each blurred layer costs real frame time. */
 :root[data-perf="lite"] .aspect,
 :root[data-perf="lite"] .viewtools,
-:root[data-perf="lite"] .debug {
+:root[data-perf="lite"] .debug,
+:root[data-perf="lite"] .voy-conn,
+:root[data-perf="lite"] .voy-radar,
+:root[data-perf="lite"] .voy-pad,
+:root[data-perf="lite"] .voy-debrief {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   background: var(--bg-2);
