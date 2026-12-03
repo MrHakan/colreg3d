@@ -1,6 +1,6 @@
 /** The encounter's optional Three.js view. No classification or DOM state. */
 import { buildVessel, makeGlowTexture, DEFAULT_CONFIG, LIGHT_COLOURS } from './lights.js';
-import { visibilityAt } from './navigation.js';
+import { visibilityAt, localAtBearing } from './navigation.js';
 
 export function createEncounterView(scene) {
   if (!scene || scene.pending || scene.failed) return null;
@@ -33,10 +33,11 @@ export function createEncounterView(scene) {
 
   function render(state, verdict, options) {
     if (!active) return;
-    const x = Math.sin(rad(state.bearing)) * state.range;
-    const z = Math.cos(rad(state.bearing)) * state.range;
+    ship.setDaylight?.(scene.dayMix ?? 0);
+    // Own vessel heads 000° at the origin, so relative bearing = true bearing.
+    const { x, z } = localAtBearing(state.bearing, state.range);
     root.position.set(x, 0, z);
-    root.rotation.y = rad(state.heading);
+    root.rotation.y = -rad(state.heading);   // clockwise heading, starboard = −X
     for (const { def, sprite } of lamps) {
       const visibility = visibilityAt(def, verdict.aspectFromTarget);
       sprite.visible = visibility > 0.01;
@@ -50,7 +51,8 @@ export function createEncounterView(scene) {
     line.visible = options.bearings;
     ownVector.visible = targetVector.visible = options.vectors;
     targetVector.position.set(x, 12, z);
-    targetVector.setDirection(new THREE.Vector3(Math.sin(rad(state.heading)), 0, Math.cos(rad(state.heading))));
+    const ahead = localAtBearing(state.heading);
+    targetVector.setDirection(new THREE.Vector3(ahead.x, 0, ahead.z));
     ownHull?.emissive.setHex(roles[verdict.ownRole]);
     ship.materials[0].emissive.setHex(roles[verdict.targetRole]);
   }
@@ -62,8 +64,8 @@ export function createEncounterView(scene) {
       if (!on) ownHull?.emissive.setHex(roles.none);
     },
     frame(state) {
-      const middle = new THREE.Vector3(Math.sin(rad(state.bearing)) * state.range / 2,
-        6, Math.cos(rad(state.bearing)) * state.range / 2);
+      const half = localAtBearing(state.bearing, state.range / 2);
+      const middle = new THREE.Vector3(half.x, 6, half.z);
       scene.frameArea(middle, state.range * 1.05 + 230, state.bearing + 270, 58);
     },
     dispose() {

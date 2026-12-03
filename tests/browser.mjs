@@ -5,14 +5,14 @@ import { readFile, mkdir } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright');
 const root = resolve(new URL('..', import.meta.url).pathname);
-let revision = '1.3.0';
+let revision = '1.4.0';
 const server = createServer(async (request, response) => {
   try {
     const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).replace(/^\/colreg3d/, '') || '/';
     const path = resolve(root, `.${pathname === '/' ? '/index.html' : pathname}`);
     if (!path.startsWith(`${root}/`)) { response.writeHead(403).end(); return; }
     let content = await readFile(path);
-    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.3.0'", `APP_VERSION = '${revision}'`));
+    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.4.0'", `APP_VERSION = '${revision}'`));
     response.setHeader('Content-Type', ({ '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' })[extname(path)] || 'application/octet-stream');
     response.setHeader('Cache-Control', 'no-store'); response.end(content);
   } catch { response.writeHead(404).end(); }
@@ -87,9 +87,47 @@ try {
   assert.equal(await page.evaluate(() => __COLREG__.quiz.progress.answered), 1);
   console.log('PASS: quiz scoring and persistence, vessel/camera restoration, presets, modal keyboard isolation');
 
+  // Simulation mode: a live session with traffic, the bridge controls, rules and radar.
+  await page.click('#tab-voyage');
+  await page.waitForFunction(() => __COLREG__.voyage.session && !document.getElementById('voy-hud').hidden);
+  assert.equal(await page.evaluate(() => __COLREG__.scene.vesselAnchor.visible), false);
+  assert.ok(await page.evaluate(() => __COLREG__.voyage.session.traffic.ships.length) > 5);
+  await page.evaluate(() => __COLREG__.voyage.start({ scenario: 'open', ship: 'coaster', visibility: 'clear', seed: 3 }));
+  await page.waitForFunction(() => document.querySelectorAll('#voy-targets .voy-target').length > 0);
+  const heading = await page.evaluate(() => __COLREG__.voyage.session.own.heading);
+  await page.click('[data-voy-cmd="stbd"]'); await page.click('[data-voy-cmd="stbd"]');
+  await page.keyboard.press('ArrowUp');
+  assert.deepEqual(await page.evaluate(() => [__COLREG__.voyage.session.own.rudder, __COLREG__.voyage.session.own.telegraph]), [10, 4]);
+  await page.evaluate(() => __COLREG__.voyage.advance(60));
+  assert.ok(await page.evaluate((h) => __COLREG__.voyage.session.own.heading - h, heading) > 5);
+  await page.waitForFunction(() => document.getElementById('voy-rudder').textContent.includes('10'));
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.assess().every((t) => /^Rule \d/.test(t.a.rule))), true);
+  await page.locator('#voy-targets .voy-target').first().click();
+  await page.waitForFunction(() => document.getElementById('voy-rule').textContent.startsWith('Rule'));
+  for (const view of ['chase', 'overhead', 'bridge']) {
+    await page.keyboard.press('c');
+    assert.equal(await page.evaluate(() => __COLREG__.voyage.view), view);
+  }
+  assert.ok(await page.evaluate(() => {
+    const canvas = document.getElementById('voy-radar');
+    const pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+    let lit = 0;
+    for (let i = 1; i < pixels.length; i += 4) if (pixels[i] > 60) lit++;
+    return lit;
+  }) > 500, 'radar draws');
+  await page.evaluate(() => __COLREG__.voyage.start({ scenario: 'strait', ship: 'container', visibility: 'fog', seed: 5 }));
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.settings.visibility), 'fog');
+  await page.waitForFunction(() => [...document.querySelectorAll('.voy-alert')].some((alert) => /Rule (6|19)/.test(alert.textContent)));
+  await page.reload(); await ready(page);
+  assert.equal(await page.evaluate(() => [document.documentElement.dataset.mode, __COLREG__.voyage.settings.scenario]).then((v) => v.join()), 'voyage,strait');
+  await page.waitForFunction(() => __COLREG__.voyage.session && !document.getElementById('voy-hud').hidden);
+  await page.click('#tab-learn');
+  assert.equal(await page.evaluate(() => [__COLREG__.scene.vesselAnchor.visible, document.getElementById('voy-hud').hidden].join()), 'true,true');
+  console.log('PASS: simulation session, conning controls, rule assessment, views, radar, fog alerts, persistence');
+
   for (const width of [1440, 768, 390]) {
     await page.setViewportSize({ width, height: 844 });
-    for (const mode of ['learn', 'quiz', 'simulator']) {
+    for (const mode of ['learn', 'quiz', 'simulator', 'voyage']) {
       await page.click(`#tab-${mode}`);
       const fits = await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
       if (!fits) {
@@ -116,7 +154,7 @@ try {
   console.log('PASS: all modes at 1440, 768, and 390 pixels');
 
   // The running worker must serve its installed snapshot even after a new install.
-  revision = '1.3.1';
+  revision = '1.4.1';
   await page.evaluate(async () => { const reg = await navigator.serviceWorker.getRegistration(); await reg.update(); });
   await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.getRegistration()).waiting));
   await page.waitForFunction(() => [...document.querySelectorAll('.toast__action')].some((button) => button.textContent === 'Reload'));
@@ -124,7 +162,7 @@ try {
     const channel = new MessageChannel();
     const status = new Promise((done) => { channel.port1.onmessage = (event) => done(event.data.appVersion); });
     navigator.serviceWorker.controller.postMessage({ type: 'GET_STATUS' }, [channel.port2]); return status;
-  }), '1.3.0');
+  }), '1.4.0');
   await Promise.all([page.waitForEvent('load'), page.getByRole('button', { name: 'Reload', exact: true }).click()]);
   await ready(page);
   assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).waiting), null);
@@ -158,6 +196,9 @@ try {
   assert.equal(await fallbackPage.locator('[data-quiz-mode="A"]').isDisabled(), true);
   await fallbackPage.click('#tab-simulator'); await fallbackPage.click('[data-sim-preset="headon"]');
   assert.equal(await fallbackPage.locator('#sim-rule').textContent(), 'Rule 14(a)');
+  await fallbackPage.click('#tab-voyage');
+  assert.equal(await fallbackPage.locator('#voy-start').isDisabled(), true);
+  assert.match(await fallbackPage.locator('#voy-brief').textContent(), /needs the 3D view/);
   console.log('PASS: WebGL failure and corrupted persistence preserve catalogue, text quizzes, and simulator');
   await fallback.close();
   assert.deepEqual(errors, []); assert.deepEqual(external, []);

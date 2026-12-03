@@ -1,0 +1,1388 @@
+/* ==========================================================================
+   COLREG 3D — Voyage simulation core
+   --------------------------------------------------------------------------
+   Pure logic for the Simulation mode: no DOM, no WebGL, fully testable in
+   Node. Everything here works in navigation coordinates — metres east (e)
+   and north (n), headings clockwise from north — and the renderer maps them
+   into the scene (x = −e, z = n; see voyage.js).
+
+     • seedable randomness, vessel catalogue and fictional names
+     • COLREG status → rule-database configuration, light mounting, Rule 22
+       ranges and aids-to-navigation light characters
+     • own-ship manoeuvring model (telegraph, rudder, bow thruster)
+     • three scenarios: strait transit, harbour departure, open sea
+     • traffic: lane following, ferries, fishing, anchorages, tows, spacing
+       and give-way behaviour for vessels that the rules make give way
+     • target assessment (Rules 13–15 plus Rule 18 responsibilities),
+       collision and grounding checks
+   ========================================================================== */
+
+import { norm360, angleDelta, resolveLight, STARBOARD_X } from './navigation.js';
+import { classifyEncounter } from './encounter.js';
+
+export const KN = 0.514444;          // m/s per knot
+export const NM = 1852;              // metres per nautical mile
+const RAD = Math.PI / 180;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const smooth = (a, b, x) => {
+  const t = clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+
+/* ── Randomness ────────────────────────────────────────────────────────── */
+
+/** Small, fast, seedable PRNG. Returns floats in [0, 1). */
+export function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+export const pick = (rng, list) => list[Math.floor(rng() * list.length) % list.length];
+export const between = (rng, lo, hi) => lo + (hi - lo) * rng();
+export function weighted(rng, table) {
+  const total = table.reduce((sum, [, w]) => sum + w, 0);
+  let r = rng() * total;
+  for (const [value, w] of table) { r -= w; if (r <= 0) return value; }
+  return table[table.length - 1][0];
+}
+
+/** Smooth 2D value noise in [−1, 1]; deterministic, no tables. */
+export function valueNoise(x, y) {
+  const hash = (i, j) => {
+    let h = Math.imul(i, 374761393) + Math.imul(j, 668265263);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+  };
+  const xi = Math.floor(x), yi = Math.floor(y);
+  const fx = x - xi, fy = y - yi;
+  const sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
+  return (a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy) * 2 - 1;
+}
+
+/* ── Vessel catalogue ──────────────────────────────────────────────────── */
+
+/** Proportions are fractions of length; speeds in knots. */
+export const SHIP_TYPES = Object.freeze({
+  container: { label: 'Container ship', L: [150, 330], B: 0.14, D: 0.082, T: 0.045, speed: [14, 21] },
+  tanker: { label: 'Tanker', L: [110, 330], B: 0.18, D: 0.095, T: 0.06, speed: [11, 15] },
+  bulk: { label: 'Bulk carrier', L: [120, 290], B: 0.16, D: 0.092, T: 0.058, speed: [11, 14] },
+  lng: { label: 'LNG carrier', L: [250, 295], B: 0.16, D: 0.1, T: 0.042, speed: [16, 19] },
+  coaster: { label: 'General cargo ship', L: [70, 125], B: 0.16, D: 0.09, T: 0.055, speed: [10, 13] },
+  cruise: { label: 'Cruise ship', L: [200, 330], B: 0.125, D: 0.07, T: 0.027, speed: [16, 21] },
+  ferry: { label: 'Passenger ferry', L: [45, 180], B: 0.17, D: 0.085, T: 0.035, speed: [12, 20] },
+  tug: { label: 'Tug', L: [24, 38], B: 0.35, D: 0.16, T: 0.12, speed: [8, 12] },
+  barge: { label: 'Barge', L: [40, 70], B: 0.26, D: 0.075, T: 0.05, speed: [0, 0] },
+  trawler: { label: 'Fishing vessel', L: [18, 45], B: 0.26, D: 0.15, T: 0.09, speed: [3, 10] },
+  sailboat: { label: 'Sailing yacht', L: [9, 18], B: 0.3, D: 0.13, T: 0.055, speed: [4, 8] },
+  motorboat: { label: 'Motor yacht', L: [7, 14], B: 0.33, D: 0.17, T: 0.06, speed: [12, 22] },
+  pilot: { label: 'Pilot boat', L: [14, 20], B: 0.31, D: 0.17, T: 0.07, speed: [10, 18] }
+});
+
+/** Ships the trainee can take command of. */
+export const OWN_SHIPS = Object.freeze({
+  container: { type: 'container', L: 220, label: 'Container ship · 220 m' },
+  ferry: { type: 'ferry', L: 140, label: 'Ro-Pax ferry · 140 m' },
+  coaster: { type: 'coaster', L: 95, label: 'General cargo · 95 m' },
+  tug: { type: 'tug', L: 32, label: 'Harbour tug · 32 m' }
+});
+
+const NAMES = {
+  big: ['Aegean Star', 'Marmara Dawn', 'Nordic Pioneer', 'Cape Horizon', 'Blue Meridian', 'Silver Tide',
+    'Levant Trader', 'Anatolian Sun', 'Ionian Breeze', 'Polar Light', 'Atlas Voyager', 'Orion Express',
+    'Kuzey Rüzgarı', 'Ege Güneşi', 'Pelagos', 'Morning Glory', 'Sea Falcon', 'Amber Wave', 'Northern Spirit',
+    'Coral Bay', 'Ocean Pilgrim', 'Deniz Yıldızı', 'Poyraz', 'Lodos', 'Karayel', 'Mistral Bay', 'Cygnus',
+    'Andromeda', 'Taurus Bridge', 'Halcyon', 'Meltem', 'Sirius Line'],
+  small: ['Yakamoz', 'Martı', 'Reis', 'Hamsi', 'Palamut', 'Lüfer', 'Kestrel', 'Albatross', 'Sirocco',
+    'Gümüş', 'Dolphin', 'Ada', 'Petrel', 'Kaptan', 'Mercan', 'Sinbad', 'Zephyr', 'Kırlangıç']
+};
+
+/** Fictional name, with a hull number for working craft. */
+export function shipName(type, rng) {
+  if (type === 'pilot') return `Pilot ${1 + Math.floor(rng() * 9)}`;
+  if (type === 'tug') return `${pick(rng, ['Kaptan', 'Hercules', 'Ercan', 'Boğa', 'Titan', 'Atlas'])} ${1 + Math.floor(rng() * 12)}`;
+  if (type === 'barge') return `Barge ${100 + Math.floor(rng() * 800)}`;
+  const small = ['trawler', 'sailboat', 'motorboat'].includes(type);
+  return pick(rng, small ? NAMES.small : NAMES.big) + (small && rng() < 0.5 ? ` ${1 + Math.floor(rng() * 20)}` : '');
+}
+
+/** Concrete dimensions for one vessel of a type. */
+export function makeShipSpec(type, rng, overrides = {}) {
+  const t = SHIP_TYPES[type];
+  if (!t) throw new RangeError(`Unknown ship type: ${type}`);
+  const L = Math.round(overrides.L ?? between(rng, t.L[0], t.L[1]));
+  return {
+    type, L,
+    B: Math.round(L * t.B * 10) / 10,
+    D: Math.max(1.2, Math.round(L * t.D * 10) / 10),
+    T: Math.max(0.5, Math.round(L * t.T * 10) / 10),
+    maxSpeedKn: t.speed[1],
+    seed: overrides.seed ?? Math.floor(rng() * 2 ** 31),
+    name: overrides.name ?? shipName(type, rng),
+    combinedLantern: overrides.combinedLantern ?? (type === 'sailboat' && L < 20 && rng() < 0.5),
+    label: t.label
+  };
+}
+
+/* ── COLREG status → rule-database configuration ───────────────────────── */
+
+/**
+ * `precedence` orders Rule 18 responsibilities for a power-driven vessel:
+ * 5 NUC/RAM, 4 constrained by draught, 3 fishing, 2 sailing, 1 power-driven.
+ */
+export const STATUSES = Object.freeze({
+  underway: { label: 'Power-driven, underway', precedence: 1,
+    entry: (s) => (s.L < 12 ? 'power-under-12m' : s.L < 50 ? 'power-under-50m' : 'power-50m-and-over') },
+  anchored: { label: 'At anchor', precedence: 0,
+    entry: (s) => (s.L < 50 ? 'anchored-under-50m' : 'anchored-50m-and-over') },
+  moored: { label: 'Made fast alongside', precedence: 0, entry: () => null },
+  towing: { label: 'Towing, tow 200 m or less', precedence: 1, entry: () => 'towing-under-200m' },
+  towed: { label: 'Being towed', precedence: 1, entry: () => 'vessel-towed' },
+  trawling: { label: 'Engaged in trawling', precedence: 3, entry: () => 'fishing-trawling' },
+  fishing: { label: 'Engaged in fishing', precedence: 3, entry: () => 'fishing-other' },
+  sailing: { label: 'Sailing', precedence: 2,
+    entry: (s) => (s.combinedLantern ? 'sailing-under-20m-combined' : 'sailing-underway') },
+  pilot: { label: 'Pilot vessel on pilotage duty', precedence: 1, entry: () => 'pilot-underway' },
+  cbd: { label: 'Constrained by her draught', precedence: 4, entry: () => 'constrained-by-draught' },
+  nuc: { label: 'Not under command', precedence: 5, entry: () => 'nuc-making-way' },
+  ram: { label: 'Restricted in her ability to manoeuvre', precedence: 5, entry: () => 'ram-making-way' }
+});
+
+export function colregEntryId(spec, status) {
+  return (STATUSES[status] ?? STATUSES.underway).entry(spec);
+}
+
+/**
+ * Positions a configuration's lights on a hull's mounts. All-round lights
+ * stack down the mast in database order (the data lists them top first:
+ * green over white, white over red, red over red). Masthead lights in a
+ * vertical line rise from the forward masthead position.
+ */
+export function mountLights(entry, mounts) {
+  const st = mounts.stack;
+  const step = mounts.vertStep ?? 2;
+  const fwd = mounts.mastheadFwd ?? mounts.mastheadAft ?? [st.x ?? 0, st.top + 1, st.z];
+  let stackIndex = 0;
+  const up = (p, dy) => [p[0], p[1] + dy, p[2]];
+  return (entry?.lights ?? []).map((light) => {
+    const { arc, centre } = resolveLight(light);
+    let pos;
+    switch (light.id) {
+      case 'masthead-fwd': case 'masthead-vert-3': pos = fwd; break;
+      case 'masthead-vert-2': pos = up(fwd, step); break;
+      case 'masthead-vert-1': pos = up(fwd, step * 2); break;
+      case 'masthead-aft': pos = mounts.mastheadAft ?? [fwd[0], fwd[1] + 4.5, fwd[2] - 2]; break;
+      case 'sidelight-stbd': pos = [STARBOARD_X * mounts.side.x, mounts.side.y, mounts.side.z]; break;
+      case 'sidelight-port': pos = [-STARBOARD_X * mounts.side.x, mounts.side.y, mounts.side.z]; break;
+      case 'sternlight': pos = mounts.stern; break;
+      case 'towing': pos = mounts.towing; break;
+      case 'anchor-fwd': pos = mounts.anchorFwd; break;
+      case 'anchor-aft': pos = mounts.anchorAft ?? mounts.stern; break;
+      case 'combined-lantern-stbd': case 'combined-lantern-port': case 'combined-lantern-stern':
+        pos = mounts.combined ?? fwd; break;
+      default: pos = [st.x ?? 0, st.top - stackIndex++ * st.step, st.z];
+    }
+    return {
+      id: light.id, label: light.label ?? light.id, colour: light.colour ?? 'white',
+      arc, centre, flashing: light.flashing === true, pos: [...pos], rule: light.rule
+    };
+  });
+}
+
+/** Rule 22 minimum ranges of visibility, in nautical miles. */
+export function lightRangeNm(lightId, length) {
+  const kind = /^masthead/.test(lightId) ? 'masthead'
+    : /^(sidelight|combined)/.test(lightId) ? 'side' : 'other';
+  if (length >= 50) return { masthead: 6, side: 3, other: 3 }[kind];
+  if (length >= 20) return { masthead: 5, side: 2, other: 2 }[kind];
+  if (length >= 12) return { masthead: 3, side: 2, other: 2 }[kind];
+  return { masthead: 2, side: 1, other: 2 }[kind];
+}
+
+/* ── Aids to navigation: light characters ──────────────────────────────── */
+
+/**
+ * Parses chart abbreviations such as "Fl(2) W 10s", "LFl W 10s", "Iso G 4s",
+ * "Oc R 6s", "Q", "VQ(3) 5s" and "F R" into alternating on/off phases.
+ */
+export function parseCharacter(text) {
+  const m = /^(F|Fl|LFl|Iso|Oc|Q|VQ)(?:\((\d+)\))?(?:\s+([WRGY]))?(?:\s+(\d+(?:\.\d+)?)s)?$/.exec(String(text).trim());
+  if (!m) throw new SyntaxError(`Unrecognised light character: ${text}`);
+  const [, kind, groupText, letter = 'W', periodText] = m;
+  const colour = { W: 'white', R: 'red', G: 'green', Y: 'yellow' }[letter];
+  const group = Number(groupText ?? 1);
+  const period = Number(periodText ?? 0);
+  let phases;
+  if (kind === 'F') phases = [1, 0];
+  else if (kind === 'Iso') phases = [period / 2, period / 2];
+  else if (kind === 'Oc') phases = [period * 0.75, period * 0.25];
+  else if (kind === 'LFl') phases = [2, Math.max(1, period - 2)];
+  else {
+    const [on, gap] = kind === 'Fl' ? [0.5, 1] : kind === 'Q' ? [0.4, 0.6] : [0.2, 0.3];
+    phases = [];
+    for (let i = 0; i < group; i++) phases.push(on, gap);
+    const used = phases.reduce((sum, p) => sum + p, 0);
+    if (period > used) phases[phases.length - 1] += period - used;
+  }
+  return { text, kind, group, colour, phases, period: phases.reduce((sum, p) => sum + p, 0) };
+}
+
+/** Whether a light of this character is lit at time t (seconds). */
+export function characterOn(character, t) {
+  const { phases, period } = character;
+  if (!period) return true;
+  let x = ((t % period) + period) % period;
+  for (let i = 0; i < phases.length; i++) {
+    if (x < phases[i]) return i % 2 === 0;
+    x -= phases[i];
+  }
+  return false;
+}
+
+/* ── Own-ship manoeuvring model ────────────────────────────────────────── */
+
+export const TELEGRAPH = Object.freeze([
+  { order: -3, label: 'Full astern', short: 'F.AST', frac: -0.55 },
+  { order: -2, label: 'Half astern', short: 'H.AST', frac: -0.38 },
+  { order: -1, label: 'Slow astern', short: 'S.AST', frac: -0.2 },
+  { order: 0, label: 'Stop', short: 'STOP', frac: 0 },
+  { order: 1, label: 'Dead slow ahead', short: 'D.SLOW', frac: 0.2 },
+  { order: 2, label: 'Slow ahead', short: 'SLOW', frac: 0.38 },
+  { order: 3, label: 'Half ahead', short: 'HALF', frac: 0.62 },
+  { order: 4, label: 'Full ahead', short: 'FULL', frac: 1 }
+]);
+export const RUDDER_MAX = 35;
+export const telegraphEntry = (order) => TELEGRAPH.find((t) => t.order === order) ?? TELEGRAPH[3];
+
+/** Maximum rate of turn (deg/s) at full speed and full rudder. */
+export const maxRateOfTurn = (L) => clamp(260 / L, 0.5, 8);
+
+export function createOwnShip(spec, start) {
+  const telegraph = start.telegraph ?? 0;
+  return {
+    spec, e: start.e, n: start.n, heading: norm360(start.heading),
+    speed: telegraphEntry(telegraph).frac * spec.maxSpeedKn * KN,
+    rot: 0, telegraph, rudder: 0, thruster: 0
+  };
+}
+
+/**
+ * Advances own ship by dt seconds. First-order lags give big ships their
+ * long acceleration, stopping and turning times; the rudder works on flow,
+ * so it is weak at low speed and reversed with sternway; the bow thruster
+ * only bites below about 4 knots.
+ */
+export function stepOwnShip(st, dt) {
+  const { L, maxSpeedKn } = st.spec;
+  const maxV = maxSpeedKn * KN;
+  const target = telegraphEntry(st.telegraph).frac * maxV;
+  const braking = target * st.speed < 0 || Math.abs(target) < Math.abs(st.speed);
+  const tau = braking ? (target * st.speed < 0 ? 15 + L * 0.25 : 30 + L * 0.45) : 20 + L * 0.3;
+  st.speed += (target - st.speed) * (1 - Math.exp(-dt / tau));
+
+  const rotMax = maxRateOfTurn(L);
+  const flow = clamp(st.speed / maxV, -0.5, 1);
+  let rotTarget = (clamp(st.rudder, -RUDDER_MAX, RUDDER_MAX) / RUDDER_MAX) * rotMax * flow * (flow < 0 ? 0.6 : 1);
+  const thrusterGrip = clamp(1 - Math.abs(st.speed) / (4 * KN), 0, 1);
+  rotTarget += st.thruster * clamp(110 / L, 0.2, 4) * thrusterGrip;
+  st.rot += (rotTarget - st.rot) * (1 - Math.exp(-dt / (3 + L * 0.04)));
+  st.heading = norm360(st.heading + st.rot * dt);
+  st.speed *= 1 - Math.min(0.5, Math.abs(st.rot / rotMax) * 0.012 * dt);
+
+  const h = st.heading * RAD;
+  st.e += Math.sin(h) * st.speed * dt;
+  st.n += Math.cos(h) * st.speed * dt;
+  if (st.thruster) {
+    const lateral = st.thruster * 0.3 * thrusterGrip * clamp(60 / L, 0.15, 1);
+    st.e += Math.cos(h) * lateral * dt;
+    st.n -= Math.sin(h) * lateral * dt;
+  }
+  return st;
+}
+
+/* ── Geometry helpers ──────────────────────────────────────────────────── */
+
+export const trueBearingTo = (from, to) => norm360(Math.atan2(to.e - from.e, to.n - from.n) / RAD);
+export const distance = (a, b) => Math.hypot(a.e - b.e, a.n - b.n);
+const rect = (e, n, r) => e >= r.e0 && e <= r.e1 && n >= r.n0 && n <= r.n1;
+
+function segmentDistance(p1, p2, q1, q2) {
+  const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const toSeg = (p, a, b) => {
+    const vx = b[0] - a[0], vy = b[1] - a[1];
+    const len2 = vx * vx + vy * vy || 1e-9;
+    const t = clamp(((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / len2, 0, 1);
+    return d(p, [a[0] + vx * t, a[1] + vy * t]);
+  };
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const intersect = cross(p1, p2, q1) * cross(p1, p2, q2) < 0 && cross(q1, q2, p1) * cross(q1, q2, p2) < 0;
+  if (intersect) return 0;
+  return Math.min(toSeg(p1, q1, q2), toSeg(p2, q1, q2), toSeg(q1, p1, p2), toSeg(q2, p1, p2));
+}
+
+/** Bow and stern points of a vessel's centreline. */
+export function footprint(ship) {
+  const h = ship.heading * RAD;
+  const half = ship.spec.L * 0.46;
+  return {
+    bow: [ship.e + Math.sin(h) * half, ship.n + Math.cos(h) * half],
+    stern: [ship.e - Math.sin(h) * half, ship.n - Math.cos(h) * half]
+  };
+}
+
+export function shipsCollide(a, b) {
+  if (distance(a, b) > (a.spec.L + b.spec.L) / 2 + 20) return false;
+  const fa = footprint(a), fb = footprint(b);
+  return segmentDistance(fa.stern, fa.bow, fb.stern, fb.bow) < (a.spec.B + b.spec.B) * 0.42;
+}
+
+/** Hull points (bow, stern, both sides amidships) that are on land. */
+export function groundingPoints(ship, isLand) {
+  const h = ship.heading * RAD;
+  const { bow, stern } = footprint(ship);
+  const half = ship.spec.B * 0.45;
+  const side = [Math.cos(h) * half, -Math.sin(h) * half];     // starboard
+  const pts = { bow, stern, starboard: [ship.e + side[0], ship.n + side[1]], port: [ship.e - side[0], ship.n - side[1]] };
+  return Object.entries(pts).filter(([, p]) => isLand(p[0], p[1])).map(([name]) => name);
+}
+
+/* ── Target assessment ─────────────────────────────────────────────────── */
+
+const RULE18_PHRASE = {
+  nuc: 'not under command', ram: 'restricted in her ability to manoeuvre',
+  trawling: 'engaged in fishing', fishing: 'engaged in fishing', sailing: 'sailing'
+};
+
+/**
+ * Classifies a target from own ship's bridge: the Rules 13–15 geometry from
+ * encounter.js, then the Rule 18 responsibilities that override crossing and
+ * head-on (but never overtaking), and special cases for anchored vessels.
+ * @param {{narrow?: boolean, visualRange?: number, riskCpa?: number}} ctx narrow channel or
+ *   traffic lane (Rules 9/10); beyond `visualRange` metres a target is not in sight (Rule 19)
+ */
+export function assessTarget(own, target, ctx = {}) {
+  const range = Math.max(1, distance(own, target));
+  const trueBearing = trueBearingTo(own, target);
+  const relBearing = norm360(trueBearing - own.heading);
+  const verdict = classifyEncounter({
+    relBearing, targetHeading: target.heading, range,
+    targetSpeed: Math.max(0, target.speed / KN),
+    ownHeading: own.heading, ownSpeed: Math.max(0, own.speed / KN)
+  });
+  const status = STATUSES[target.status] ?? STATUSES.underway;
+  const out = { ...verdict, trueBearing, relBearing, range, status: target.status, statusLabel: status.label };
+
+  if (target.status === 'anchored' || target.status === 'moored') {
+    return {
+      ...out, rule: target.status === 'anchored' ? 'Rule 30 / Rule 8' : 'Rule 8',
+      situation: target.status === 'anchored' ? 'Vessel at anchor' : 'Vessel alongside',
+      ownRole: 'giveway', targetRole: 'none', doubt: false,
+      action: 'She cannot get out of your way. Pass at a safe distance and a safe speed, taking early action (Rules 6, 8 and 16).'
+    };
+  }
+  if (ctx.visualRange && range > ctx.visualRange) return rule19(out, verdict, ctx);
+  if (!verdict.closing) return out;
+  if (verdict.rule.startsWith('Rule 13') && verdict.ownRole === 'giveway') {
+    if (status.precedence > 1) {
+      out.action += ' Rule 18 opens with “except where Rules 9, 10 and 13 otherwise require”: overtaking still makes you give way.';
+    }
+    return out;
+  }
+  if (status.precedence >= 2 && !(verdict.rule.startsWith('Rule 13') && verdict.ownRole === 'standon')) {
+    if (target.status === 'cbd') {
+      return {
+        ...out, rule: 'Rule 18(d)', situation: 'Constrained by her draught',
+        ownRole: 'giveway', targetRole: 'standon', doubt: false,
+        action: 'Avoid impeding the safe passage of a vessel constrained by her draught showing the Rule 28 signals (Rule 18(d)(i)); she must navigate with particular caution (Rule 18(d)(ii)).'
+      };
+    }
+    let action = `A power-driven vessel underway shall keep out of the way of a vessel ${RULE18_PHRASE[target.status] ?? 'with priority'} (Rule 18(a)).`;
+    if (ctx.narrow && ['trawling', 'fishing', 'sailing'].includes(target.status)) {
+      action += ' In a narrow channel or traffic lane she must also not impede your passage (Rules 9 and 10), but once risk of collision exists Rule 18 applies.';
+    }
+    return {
+      ...out, rule: 'Rule 18(a)', situation: `She is ${RULE18_PHRASE[target.status] ?? status.label.toLowerCase()}`,
+      ownRole: 'giveway', targetRole: 'standon', doubt: false, action
+    };
+  }
+  return out;
+}
+
+/**
+ * Rule 19: vessels not in sight of one another in or near an area of
+ * restricted visibility. There is no stand-on vessel; whoever detects a
+ * developing close-quarters situation by radar alone takes avoiding action,
+ * subject to the two prohibitions of Rule 19(d).
+ */
+function rule19(out, verdict, ctx) {
+  const rel = out.relBearing;
+  const forward = rel < 90 || rel > 270;
+  const beingOvertaken = verdict.rule.startsWith('Rule 13') && verdict.targetRole === 'giveway' && verdict.ownRole === 'standon';
+  const overtakingHer = verdict.rule.startsWith('Rule 13') && verdict.ownRole === 'giveway';
+  const close = verdict.closing && verdict.tcpa > 0 && verdict.cpa < (ctx.riskCpa ?? 926);
+  let action;
+  if (forward && !overtakingHer) {
+    action = 'She is forward of your beam: avoid an alteration of course to port (Rule 19(d)(i)) — alter to starboard and/or reduce speed.';
+  } else if (forward) {
+    action = 'You are overtaking her: an alteration to port is not prohibited for a vessel being overtaken (Rule 19(d)(i)), but keep well clear.';
+  } else {
+    action = `She is ${Math.abs(rel - 180) < 22.5 ? 'astern' : 'abaft your beam'}: avoid an alteration of course towards her (Rule 19(d)(ii)).`;
+  }
+  if (beingOvertaken) action += ' She is coming up from astern and must also act under Rule 19.';
+  action += ' On hearing her fog signal forward of the beam, reduce to the minimum speed at which you can keep your course, and navigate with extreme caution (Rule 19(e)). Proceed at a safe speed (Rule 6) sounding the signals of Rule 35.';
+  return {
+    ...out, rule: 'Rule 19', situation: 'Not in sight — detected by radar only',
+    ownRole: close ? 'giveway' : 'none', targetRole: close ? 'giveway' : 'none', doubt: false,
+    restricted: true, action
+  };
+}
+
+/* ── Scenarios ─────────────────────────────────────────────────────────── */
+
+/** Strait plan: a winding channel whose shores open out at both ends. */
+export const STRAIT = Object.freeze({
+  centre: (n) => 320 * Math.sin(n / 2300 + 0.4) + 160 * Math.sin(n / 870 + 1.3),
+  halfWidth: (n) => {
+    const a = Math.abs(n);
+    let w = 860 + 240 * Math.sin(n / 1500 + 2.1) + 110 * Math.sin(n / 640);
+    if (a > 5200) w += (a - 5200) ** 2 / 600;
+    return w;
+  },
+  /** Lanes stop well short of the shore, clear of the ferry slips. */
+  laneHalf: (n) => Math.min(STRAIT.halfWidth(n) - 260, 880),
+  bridgeN: 1300,
+  exitN: 8200
+});
+
+const straitLand = (e, n) => Math.abs(e - STRAIT.centre(n)) - STRAIT.halfWidth(n);
+
+/** Hills that rise from a beach; d is distance inland from the shoreline. */
+function shoreHeight(d, e, n, relief = 1) {
+  if (d <= 0) return Math.max(-40, d * 0.08);
+  const ridge = 1.5 * smooth(0, 30, d) + Math.max(0, d - 30) * 0.07;
+  const hills = valueNoise(e / 900, n / 900) * 55 + valueNoise(e / 260, n / 260) * 12;
+  return Math.min(240, ridge + Math.max(0, hills + 24) * smooth(80, 700, d) * relief);
+}
+
+const HARBOUR = Object.freeze({
+  quayN: 420,
+  breakwaters: [
+    { e0: -1360, e1: -1290, n0: -660, n1: 440 },
+    { e0: -1360, e1: -190, n0: -700, n1: -630 },
+    { e0: 190, e1: 1360, n0: -700, n1: -630 },
+    { e0: 1290, e1: 1360, n0: -660, n1: 440 }
+  ],
+  entrance: { e: 0, n: -665 },
+  fairway: { e: 0, n: -3600 },
+  coastN: (e) => 420 - 900 * smooth(1500, 6500, Math.abs(e))
+});
+
+const ISLET = Object.freeze({ e: 2600, n: 7400, r: 230 });
+
+const densityCount = (density, [lo, mid, hi]) => ({ light: lo, moderate: mid, heavy: hi }[density] ?? mid);
+
+/** Route through a lane at fraction k of the half-width (positive = east). */
+function straitLane(k, n0, n1, step = 450) {
+  const pts = [];
+  const dir = Math.sign(n1 - n0);
+  for (let n = n0; dir > 0 ? n <= n1 : n >= n1; n += dir * step) pts.push([STRAIT.centre(n) + k * STRAIT.laneHalf(n), n]);
+  return pts;
+}
+
+/**
+ * A waypoint index whose distance from own ship lies in [min, max]: the
+ * first such point along the route (`first`) or a random one.
+ */
+function pointInWindow(route, own, min, max, rng = null) {
+  const ok = [];
+  for (let i = 0; i < route.length - 1; i++) {
+    const d = Math.hypot(route[i][0] - own.e, route[i][1] - own.n);
+    if (d >= min && d <= max) { if (!rng) return i; ok.push(i); }
+  }
+  return ok.length ? ok[Math.floor(rng() * ok.length)] : -1;
+}
+
+/** Anchors a ship at the first sampled position clear of other traffic. */
+function anchorClear(ctx, add, sample) {
+  const { rng } = ctx;
+  for (let tries = 0; tries < 16; tries++) {
+    const [e, n, heading] = sample();
+    if (!clearOf(ctx, e, n, 650)) continue;
+    return add(entity(weighted(rng, [['tanker', 3], ['bulk', 3], ['container', 2], ['coaster', 2]]), rng, {
+      status: 'anchored', mode: 'anchored', speedKn: 0, e, n, heading: norm360(heading)
+    }));
+  }
+  return null;
+}
+
+/** True when no traffic vessel lies within r metres of (e, n). */
+function clearOf(ctx, e, n, r) {
+  return !ctx.ships.some((s) => Math.hypot(s.e - e, s.n - n) < r + s.spec.L / 2);
+}
+
+const COMMERCIAL = [['container', 26], ['tanker', 18], ['bulk', 20], ['lng', 5], ['coaster', 16], ['cruise', 5], ['ferry', 4], ['tow', 6]];
+
+export const SCENARIOS = Object.freeze({
+  strait: {
+    id: 'strait',
+    label: 'Strait transit',
+    brief: 'Northbound through a winding strait with a traffic separation scheme, crossing ferries, a suspension bridge and lighthouses at both entrances.',
+    objective: 'Transit northbound in the eastern traffic lane and clear the northern entrance.',
+    narrow: true,
+    /** Rule 9/10 waters: inside the strait proper, not the open approaches. */
+    narrowAt: () => true,
+    start: (spec) => ({ e: STRAIT.centre(-8400) + 380, n: -8400, heading: 0, telegraph: spec.L > 60 ? 3 : 2 }),
+    isLand: (e, n) => straitLand(e, n) > 0,
+    heightAt: (e, n) => shoreHeight(straitLand(e, n), e, n),
+    terrain: { e0: -9000, e1: 9000, n0: -9600, n1: 9600, step: 150 },
+    progress: (own) => clamp((own.n + 8400) / (STRAIT.exitN + 8400), 0, 1),
+    done: (own) => own.n > STRAIT.exitN,
+    warnings(own) {
+      const out = [];
+      if (Math.abs(own.n) < 5600) {
+        const offset = own.e - STRAIT.centre(own.n);
+        const southbound = Math.abs(angleDelta(own.heading, 180)) < 70;
+        if (!southbound && offset < -40) out.push({ id: 'lane', rule: 'Rule 10(b)(i)', text: 'Wrong traffic lane — northbound traffic keeps to the eastern lane.' });
+        else if (Math.abs(offset) < 40) out.push({ id: 'zone', rule: 'Rule 10(b)(ii)', text: 'In the separation zone — keep clear of the separation line.' });
+      }
+      return out;
+    },
+    aids() {
+      const aids = [];
+      const shore = (n, side, inland) => STRAIT.centre(n) + side * (STRAIT.halfWidth(n) + inland);
+      aids.push({ kind: 'lighthouse', name: 'South Point', e: shore(-5300, -1, 70), n: -5300, character: 'Fl(2) W 10s', height: 24 });
+      aids.push({ kind: 'lighthouse', name: 'Kale Burnu', e: shore(-5650, 1, 70), n: -5650, character: 'Fl(3) W 15s', height: 28 });
+      aids.push({ kind: 'lighthouse', name: 'North Cape', e: shore(5450, -1, 70), n: 5450, character: 'LFl W 10s', height: 26 });
+      aids.push({ kind: 'lighthouse', name: 'Fener Ada', e: shore(5200, 1, 70), n: 5200, character: 'Fl W 5s', height: 22 });
+      for (let n = -4800, i = 0; n <= 4800; n += 1600, i++) {
+        if (Math.abs(n - STRAIT.bridgeN) < 300) continue;
+        aids.push({ kind: 'special', name: `TSS ${i + 1}`, e: STRAIT.centre(n), n, character: 'Fl Y 4s', phase: i * 0.7 });
+      }
+      return aids;
+    },
+    bridge: () => ({ n: STRAIT.bridgeN, e0: STRAIT.centre(STRAIT.bridgeN) - STRAIT.halfWidth(STRAIT.bridgeN) - 60,
+      e1: STRAIT.centre(STRAIT.bridgeN) + STRAIT.halfWidth(STRAIT.bridgeN) + 60, deck: 72, tower: 185 }),
+    ferryCrossings: [-2600, 2700, 4300],
+    houses(rng, count = 1100) {
+      const out = [];
+      const towns = [-4300, -2600, -900, 1300, 2700, 4300];
+      for (let tries = 0; out.length < count && tries < count * 4; tries++) {
+        const n = rng() < 0.8 ? pick(rng, towns) + (rng() - 0.5) * 1700 : between(rng, -6500, 6500);
+        const side = rng() < 0.5 ? -1 : 1;
+        const d = 30 + 900 * rng() ** 1.8;
+        const e = STRAIT.centre(n) + side * (STRAIT.halfWidth(n) + d);
+        const h = shoreHeight(straitLand(e, n), e, n);
+        if (h <= 0.5 || h > 130) continue;
+        out.push({ e, n, h, w: between(rng, 8, 16), d: between(rng, 8, 14), storeys: 1 + Math.floor(rng() * rng() * 6), rot: rng() * Math.PI });
+      }
+      return out;
+    },
+    populate(ctx, own, add) {
+      const { rng, density } = ctx;
+      for (let i = 0; i < densityCount(density, [5, 9, 13]); i++) this.spawnLane(ctx, own, add, rng() < 0.5 ? 1 : -1, true);
+      this.ferryCrossings.slice(0, densityCount(density, [1, 2, 3])).forEach((n, i) => {
+        const n2 = n + 380;
+        const west = [STRAIT.centre(n) - STRAIT.halfWidth(n) + 110, n];
+        const east = [STRAIT.centre(n2) + STRAIT.halfWidth(n2) - 110, n2];
+        const route = rng() < 0.5 ? [west, east] : [east, west];
+        const s = add(entity('ferry', rng, { L: between(rng, 48, 72), status: 'underway', route, mode: 'route', loop: 'pingpong', dwell: 50, speedKn: between(rng, 11, 14), yields: true }));
+        // Crossing ferries wait at the slip for a gap in the lanes (Rule 10(c)).
+        s.ferry = true;
+        setAt(s, 0);
+        s.speed = 0;
+        s.waitUntil = rng() * 60;
+      });
+      for (let i = 0; i < densityCount(density, [1, 3, 5]); i++) {
+        // Inshore craft keep clear of the ferry slips and the bridge piers.
+        let n = 0;
+        const side = rng() < 0.5 ? -1 : 1;
+        ctx.inshore ??= [];
+        for (let tries = 0; tries < 16; tries++) {
+          n = between(rng, -4800, 3000);
+          const slip = [...this.ferryCrossings, STRAIT.bridgeN].some((c) => c > n - 700 && c < n + 2500);
+          const taken = ctx.inshore.some((u) => u.side === side && u.n < n + 2300 && u.n + 2300 > n);
+          if (!slip && !taken) break;
+        }
+        ctx.inshore.push({ n, side });
+        const type = rng() < 0.6 ? 'trawler' : 'sailboat';
+        const span = between(rng, 900, 1800);
+        const off = between(rng, 110, 170);
+        const route = [];
+        for (let k = 0; k <= 6; k++) {
+          const nn = n + (span * k) / 6;
+          route.push([STRAIT.centre(nn) + side * (STRAIT.halfWidth(nn) - off), nn]);
+        }
+        const s = add(entity(type, rng, { L: type === 'trawler' ? between(rng, 14, 24) : undefined,
+          status: type === 'trawler' ? 'fishing' : 'sailing', route, mode: 'route', loop: 'pingpong', yields: true,
+          speedKn: type === 'trawler' ? between(rng, 2, 3.5) : between(rng, 4, 6) }));
+        placeAlong(s, rng());
+      }
+      for (let i = 0; i < densityCount(density, [2, 3, 5]); i++) {
+        anchorClear(ctx, add, () => [STRAIT.centre(-8000) - between(rng, 1600, 3800), between(rng, -9400, -7000), between(rng, 185, 215)]);
+      }
+    },
+    /** One lane ship; `initial` scatters it along the lane, else it enters out of sight. */
+    spawnLane(ctx, own, add, dir, initial) {
+      const { rng } = ctx;
+      const k = dir * between(rng, 0.22, 0.58);
+      const route = dir > 0 ? straitLane(k, -16000, 16000) : straitLane(k, 16000, -16000);
+      const index = initial ? pointInWindow(route, own, 1500, 10500, rng) : pointInWindow(route, own, 7000, 10500);
+      if (index < 0 || !clearOf(ctx, route[index][0], route[index][1], 900)) return null;
+      const kind = weighted(rng, COMMERCIAL);
+      if (kind === 'tow') return spawnTow(ctx, add, route, index, `lane${dir}`);
+      const s = add(entity(kind, rng, {
+        status: kind === 'tanker' && rng() < 0.35 ? 'cbd' : rng() < 0.03 ? 'nuc' : 'underway',
+        route, mode: 'route', loop: 'once', routeKey: `lane${dir}`
+      }));
+      if (s.status === 'nuc') s.targetSpeed = Math.min(s.targetSpeed, 4 * KN);
+      if (s.status === 'cbd') s.targetSpeed = Math.min(s.targetSpeed, 10 * KN);
+      setAt(s, index);
+      return s;
+    },
+    maintain(ctx, own, add, ships) {
+      const lane = ships.filter((s) => s.routeKey?.startsWith('lane') && !s.towedBy).length;
+      if (lane < densityCount(ctx.density, [5, 9, 13])) this.spawnLane(ctx, own, add, ctx.rng() < 0.5 ? 1 : -1, false);
+    }
+  },
+
+  harbour: {
+    id: 'harbour',
+    label: 'Harbour departure',
+    brief: 'Let go from the quay, turn in the basin, leave between the breakwater heads and follow the buoyed channel (IALA Region A) to the fairway buoy.',
+    objective: 'Unberth, clear the harbour entrance and reach the fairway buoy.',
+    narrow: true,
+    narrowAt: (e, n) => n > -3300 && Math.abs(e) < 1400,
+    harbour: HARBOUR,
+    start: (spec) => ({ e: -700, n: HARBOUR.quayN - spec.B / 2 - 1.5, heading: 90, telegraph: 0 }),
+    isLand: (e, n) => n > HARBOUR.coastN(e) || HARBOUR.breakwaters.some((r) => rect(e, n, r)),
+    heightAt(e, n) {
+      const d = n - HARBOUR.coastN(e);
+      if (d <= 0) return Math.max(-25, d * 0.1);
+      const port = 1 - smooth(1300, 1800, Math.abs(e));
+      const portH = d < 460 ? 3 : 3 + (d - 460) * 0.06 + Math.max(0, valueNoise(e / 700, n / 700) * 40 + 15) * smooth(460, 1000, d);
+      return port * portH + (1 - port) * shoreHeight(d, e, n, 0.8);
+    },
+    terrain: { e0: -9000, e1: 9000, n0: -900, n1: 7000, step: 140 },
+    progress(own) {
+      const left = clamp(Math.hypot(own.e + 700, own.n - HARBOUR.quayN) / 160, 0, 1) * 0.25;
+      const toEntrance = clamp((HARBOUR.quayN - own.n) / (HARBOUR.quayN - HARBOUR.entrance.n), 0, 1) * 0.35;
+      const toFairway = clamp((HARBOUR.entrance.n - own.n) / (HARBOUR.entrance.n - HARBOUR.fairway.n), 0, 1) * 0.4;
+      return left + toEntrance + toFairway;
+    },
+    done: (own) => Math.hypot(own.e - HARBOUR.fairway.e, own.n - HARBOUR.fairway.n) < 260,
+    warnings(own) {
+      const out = [];
+      const inBasin = own.n > HARBOUR.entrance.n && Math.abs(own.e) < 1290;
+      if (inBasin && Math.abs(own.speed) > 6.3 * KN) out.push({ id: 'speed', rule: 'Rule 6', text: 'Harbour speed limit 6 kn — proceed at a safe speed.' });
+      const outbound = Math.abs(angleDelta(own.heading, 180)) < 60;
+      if (outbound && own.n < -800 && own.n > -3300 && own.e > 40) out.push({ id: 'channel', rule: 'Rule 9(a)', text: 'Keep to the starboard (western) side of the channel.' });
+      return out;
+    },
+    aids() {
+      const H = HARBOUR;
+      const aids = [
+        { kind: 'head-port', name: 'West breakwater head', e: -215, n: -665, character: 'Fl R 4s', height: 10 },
+        { kind: 'head-stbd', name: 'East breakwater head', e: 215, n: -665, character: 'Fl G 4s', height: 10, phase: 2 },
+        { kind: 'safe-water', name: 'Fairway buoy', e: H.fairway.e, n: H.fairway.n, character: 'LFl W 10s' },
+        { kind: 'lighthouse', name: 'Burun', e: -4200, n: H.coastN(-4200) + 60, character: 'Fl(3) W 15s', height: 30 },
+        { kind: 'lighthouse', name: 'Doğu Feneri', e: 5200, n: H.coastN(5200) + 50, character: 'Oc W 6s', height: 22 }
+      ];
+      [-1300, -2050, -2800].forEach((n, i) => {
+        const pair = i % 2 ? '(2) ' : ' ';
+        aids.push({ kind: 'lateral-port', name: `No. ${i * 2 + 2}`, e: -240, n, character: `Fl${pair.trim() ? '(2)' : ''} R ${i % 2 ? 6 : 3}s`, phase: i * 0.4 });
+        aids.push({ kind: 'lateral-stbd', name: `No. ${i * 2 + 1}`, e: 240, n, character: `Fl${pair.trim() ? '(2)' : ''} G ${i % 2 ? 6 : 3}s`, phase: i * 0.9 });
+      });
+      return aids;
+    },
+    houses(rng, count = 900) {
+      const out = [];
+      for (let tries = 0; out.length < count && tries < count * 4; tries++) {
+        const e = rng() < 0.75 ? (rng() - 0.5) * 5200 : between(rng, -8000, 8000);
+        const d = 480 + 2200 * rng() ** 1.6;
+        const n = HARBOUR.coastN(e) + (Math.abs(e) > 1500 ? d - 400 : d);
+        const h = this.heightAt(e, n);
+        if (h <= 1 || h > 150) continue;
+        out.push({ e, n, h, w: between(rng, 9, 18), d: between(rng, 9, 16), storeys: 1 + Math.floor(rng() * rng() * 7), rot: rng() < 0.6 ? 0 : rng() * Math.PI });
+      }
+      return out;
+    },
+    populate(ctx, own, add) {
+      const { rng, density } = ctx;
+      const q = HARBOUR.quayN;
+      const berthed = (type, L, e, heading) => {
+        const s = add(entity(type, rng, { L, status: 'moored', mode: 'moored', speedKn: 0, heading }));
+        s.e = e; s.n = q - s.spec.B / 2 - 1.5;
+        return s;
+      };
+      berthed('container', between(rng, 170, 210), 380, 270);
+      const leaver = berthed('container', between(rng, 150, 190), 820, 270);
+      leaver.departAt = between(rng, 150, 360);
+      leaver.departRoute = [[620, 220], [250, -200], [-70, -560], [-110, -1000], [-110, -2400], [-600, -5200], [-1500, -14000]];
+      berthed('ferry', between(rng, 90, 120), -1170 + 10, 90);
+      for (let i = 0; i < densityCount(density, [2, 3, 5]); i++) {
+        anchorClear(ctx, add, () => [(i % 2 ? 1 : -1) * between(rng, 1700, 4200), between(rng, -5400, -3000), between(rng, 160, 230)]);
+      }
+      const pilot = add(entity('pilot', rng, { status: 'pilot', mode: 'route', loop: 'loop', speedKn: 9, yields: true,
+        route: [[450, -4300], [1050, -4300], [1050, -4900], [450, -4900]] }));
+      placeAlong(pilot, rng());
+      const tug = add(entity('tug', rng, { status: 'underway', mode: 'route', loop: 'pingpong', dwell: 40, speedKn: 6,
+        route: [[1000, 150], [200, -280], [-900, 80]] }));
+      placeAlong(tug, rng());
+      for (let i = 0; i < densityCount(density, [1, 2, 4]); i++) {
+        const type = rng() < 0.5 ? 'trawler' : rng() < 0.5 ? 'sailboat' : 'motorboat';
+        let a, b;
+        for (let tries = 0; tries < 12; tries++) {
+          a = [between(rng, -5000, -1500), between(rng, -5500, -2000)];
+          b = [between(rng, 1000, 5000), between(rng, -6000, -2200)];
+          if (clearOf(ctx, a[0], a[1], 700) && clearOf(ctx, b[0], b[1], 700)) break;
+        }
+        const s = add(entity(type, rng, { status: type === 'trawler' ? 'trawling' : type === 'sailboat' ? 'sailing' : 'underway',
+          mode: 'route', loop: 'pingpong', route: rng() < 0.5 ? [a, b] : [b, a], yields: true,
+          speedKn: type === 'trawler' ? 3.5 : undefined }));
+        placeAlong(s, rng());
+      }
+      for (let i = 0; i < densityCount(density, [2, 3, 5]); i++) this.spawnCoastal(ctx, own, add, true);
+      this.spawnArrival(ctx, own, add, true);
+    },
+    spawnCoastal(ctx, own, add, initial) {
+      const { rng } = ctx;
+      // Westbound traffic keeps to the north of the coastal route, eastbound to the south.
+      const dir = rng() < 0.5 ? 1 : -1;
+      const n = dir > 0 ? between(rng, -8600, -7700) : between(rng, -7300, -6400);
+      const route = [[-dir * 20000, n], [dir * 20000, n + between(rng, -300, 300)]];
+      const e = initial ? between(rng, -9000, 9000) : -dir * 10000;
+      const nAt = route[0][1] + (route[1][1] - route[0][1]) * ((e - route[0][0]) / (route[1][0] - route[0][0]));
+      if (Math.hypot(e - own.e, nAt - own.n) < 2500 || !clearOf(ctx, e, nAt, 900)) return null;
+      const kind = weighted(rng, COMMERCIAL);
+      const s = add(entity(kind === 'tow' ? 'coaster' : kind, rng, { status: 'underway', mode: 'route', loop: 'once', route, routeKey: `coast${dir}` }));
+      s.e = e; s.n = nAt;
+      s.wp = 1; s.heading = trueBearingTo(s, { e: route[1][0], n: route[1][1] });
+      return s;
+    },
+    /** An inbound ship that follows the channel in and berths at the east quay. */
+    spawnArrival(ctx, own, add) {
+      const { rng } = ctx;
+      const type = weighted(rng, [['container', 3], ['coaster', 3], ['ferry', 1]]);
+      const route = [[130, -14000], [130, -2600], [110, -1100], [80, -560], [300, -150], [880, 220], [1080, 300]];
+      const s = add(entity(type, rng, {
+        L: type === 'container' ? between(rng, 150, 180) : undefined,
+        status: 'underway', mode: 'route', loop: 'once', route, routeKey: 'arrival',
+        slowZone: { n: -1500, speedKn: 6 }
+      }));
+      s.e = 130; s.n = -7600; s.wp = 1; s.heading = 0;
+      s.berth = { e: 1080, n: HARBOUR.quayN - s.spec.B / 2 - 1.5, heading: 90 };
+      return s;
+    },
+    maintain(ctx, own, add, ships) {
+      const coastal = ships.filter((s) => s.routeKey?.startsWith('coast')).length;
+      if (coastal < densityCount(ctx.density, [2, 3, 5])) this.spawnCoastal(ctx, own, add, false);
+    }
+  },
+
+  open: {
+    id: 'open',
+    label: 'Open sea passage',
+    brief: 'Deep water, no land but an islet with a lighthouse. Traffic arrives from every quarter on courses that cross yours: head-on, crossing and overtaking.',
+    objective: 'Make good a course of 000° for 8 nautical miles, keeping clear as the rules require.',
+    narrow: false,
+    narrowAt: () => false,
+    start: (spec) => ({ e: 0, n: 0, heading: 0, telegraph: spec.L > 60 ? 3 : 3 }),
+    isLand: (e, n) => SCENARIOS.open.heightAt(e, n) > 0,
+    heightAt(e, n) {
+      const d = Math.hypot(e - ISLET.e, n - ISLET.n);
+      if (d > ISLET.r * 1.6) return -40;
+      const r = ISLET.r * (1 + 0.18 * valueNoise(e / 90, n / 90));
+      return d < r ? 4 + 34 * (1 - (d / r) ** 2) + valueNoise(e / 40, n / 40) * 3 : Math.max(-40, (r - d) * 0.3);
+    },
+    terrain: { e0: ISLET.e - 420, e1: ISLET.e + 420, n0: ISLET.n - 420, n1: ISLET.n + 420, step: 20 },
+    obstacles: [{ e: ISLET.e, n: ISLET.n, r: ISLET.r * 1.5 }],
+    progress: (own) => clamp(own.n / (8 * NM), 0, 1),
+    done: (own) => own.n >= 8 * NM,
+    warnings: () => [],
+    aids: () => [{ kind: 'lighthouse', name: 'Kaya Ada', e: ISLET.e, n: ISLET.n, character: 'Fl(3) W 15s', height: 24, base: 30 }],
+    houses: () => [],
+    populate(ctx, own, add) {
+      const { rng, density } = ctx;
+      const want = densityCount(density, [5, 8, 12]);
+      for (let i = 0, tries = 0; i < want && tries < want * 6; tries++) if (this.spawnEncounter(ctx, own, add, i)) i++;
+      const fleet = densityCount(density, [1, 3, 4]);
+      const centre = [between(rng, -3500, -1200), between(rng, 4500, 9000)];
+      for (let i = 0; i < fleet; i++) {
+        // Each trawler works her own ground, about a mile from the next.
+        const c = [centre[0] - i * 1700 + between(rng, -200, 200), centre[1] + between(rng, -600, 600)];
+        const r = between(rng, 300, 600);
+        const route = Array.from({ length: 6 }, (_, k) => [c[0] + Math.sin(k * 1.05) * r, c[1] + Math.cos(k * 1.05) * r]);
+        const s = add(entity('trawler', rng, { status: 'trawling', mode: 'route', loop: 'loop', route, speedKn: between(rng, 2.5, 4) }));
+        placeAlong(s, rng());
+      }
+    },
+    /**
+     * A vessel on a course that brings her within about a mile of own ship's
+     * predicted position in 8–25 minutes: head-on, crossing from either
+     * side, overtaking or being overtaken.
+     */
+    spawnEncounter(ctx, own, add, index = 0) {
+      const { rng } = ctx;
+      const kind = weighted(rng, [...COMMERCIAL, ['sailboat', 6], ['motorboat', 4], ['trawler', 5]]);
+      const type = kind === 'tow' ? 'tug' : kind;
+      const status = type === 'sailboat' ? 'sailing' : type === 'trawler' ? (rng() < 0.6 ? 'trawling' : 'underway')
+        : type === 'tug' ? 'towing' : rng() < 0.04 ? 'nuc' : rng() < 0.04 ? 'ram' : 'underway';
+      const plan = weighted(rng, [['headon', 2], ['stbd', 3], ['port', 3], ['overtaking', 1.2], ['overtaken', 1.2], ['random', 1.5]]);
+      const ownSpeed = Math.max(own.speed, 5 * KN);
+      const spec = makeShipSpec(type, rng);
+      let speedKn = between(rng, SHIP_TYPES[type].speed[0], SHIP_TYPES[type].speed[1]);
+      let course;
+      if (plan === 'headon') course = own.heading + 180 + between(rng, -8, 8);
+      else if (plan === 'stbd') course = own.heading - between(rng, 50, 130);
+      else if (plan === 'port') course = own.heading + between(rng, 50, 130);
+      else if (plan === 'overtaking') { course = own.heading + between(rng, -8, 8); speedKn = Math.min(speedKn, ownSpeed / KN * 0.6); }
+      else if (plan === 'overtaken') { course = own.heading + between(rng, -10, 10); speedKn = Math.max(speedKn, ownSpeed / KN * 1.45); }
+      else course = rng() * 360;
+      if (status === 'trawling') speedKn = between(rng, 2.5, 4);
+      if (status === 'nuc' || status === 'ram') speedKn = Math.min(speedKn, 5);
+      if (status === 'towing') speedKn = Math.min(speedKn, 7);
+      course = norm360(course);
+      const tc = between(rng, 480, 1500) + index * 150;
+      // Stagger the meetings so that two vessels never converge on own ship together.
+      const meetAt = (ctx.time ?? 0) + tc;
+      if (ctx.ships.some((o) => o.meetAt && Math.abs(o.meetAt - meetAt) < 150)) return null;
+      const h = own.heading * RAD;
+      const miss = 1300 * rng() ** 1.6;
+      const missAngle = rng() * Math.PI * 2;
+      const cpa = [own.e + Math.sin(h) * ownSpeed * tc + Math.cos(missAngle) * miss, own.n + Math.cos(h) * ownSpeed * tc + Math.sin(missAngle) * miss];
+      const v = speedKn * KN;
+      const start = [cpa[0] - Math.sin(course * RAD) * v * tc, cpa[1] - Math.cos(course * RAD) * v * tc];
+      const range = Math.hypot(start[0] - own.e, start[1] - own.n);
+      if (range < 2800 || range > 10500 || !clearOf(ctx, start[0], start[1], 1200)) return null;
+      if (SCENARIOS.open.isLand(start[0], start[1])) return null;
+      const far = [start[0] + Math.sin(course * RAD) * 60000, start[1] + Math.cos(course * RAD) * 60000];
+      if (status === 'towing') {
+        const tug = spawnTow(ctx, add, [start, far], 0, 'open', speedKn);
+        tug.meetAt = meetAt;
+        return tug;
+      }
+      const s = add(entity(type, rng, { spec, status, mode: 'route', loop: 'once', route: [start, far], speedKn, routeKey: 'open' }));
+      s.e = start[0]; s.n = start[1]; s.wp = 1; s.heading = course; s.meetAt = meetAt;
+      return s;
+    },
+    maintain(ctx, own, add, ships) {
+      const moving = ships.filter((s) => s.routeKey === 'open' && !s.towedBy).length;
+      if (moving < densityCount(ctx.density, [5, 8, 12])) this.spawnEncounter(ctx, own, add);
+    }
+  }
+});
+
+export const SCENARIO_IDS = Object.freeze(Object.keys(SCENARIOS));
+
+/* ── Traffic ───────────────────────────────────────────────────────────── */
+
+/** A traffic vessel in navigation coordinates. */
+function entity(type, rng, o = {}) {
+  const spec = o.spec ?? makeShipSpec(type, rng, { L: o.L });
+  const t = SHIP_TYPES[type];
+  const speedKn = o.speedKn ?? between(rng, t.speed[0], t.speed[1]);
+  const route = o.route ?? null;
+  const s = {
+    id: 0, spec, status: o.status ?? 'underway', mode: o.mode ?? 'route',
+    e: o.e ?? route?.[0][0] ?? 0, n: o.n ?? route?.[0][1] ?? 0,
+    heading: norm360(o.heading ?? 0), speed: speedKn * KN, targetSpeed: speedKn * KN, cruiseSpeed: speedKn * KN,
+    route, wp: 1, loop: o.loop ?? 'once', dwell: o.dwell ?? 0, waitUntil: 0, routeKey: o.routeKey ?? null, yields: o.yields === true,
+    rotMax: maxRateOfTurn(spec.L) * 0.7, slowZone: o.slowZone ?? null, alive: true
+  };
+  if (s.mode !== 'route') s.speed = s.targetSpeed = 0;
+  s.entryId = colregEntryId(spec, s.status);
+  if (route && route.length > 1 && o.heading === undefined) s.heading = trueBearingTo({ e: route[0][0], n: route[0][1] }, { e: route[1][0], n: route[1][1] });
+  return s;
+}
+
+/** Puts a route-following vessel at waypoint index i, heading for i + 1. */
+function setAt(s, i) {
+  const r = s.route;
+  const a = r[Math.min(i, r.length - 2)];
+  const b = r[Math.min(i + 1, r.length - 1)];
+  s.e = a[0]; s.n = a[1]; s.wp = Math.min(i + 1, r.length - 1);
+  s.heading = trueBearingTo({ e: a[0], n: a[1] }, { e: b[0], n: b[1] });
+}
+
+/** Puts a vessel a fraction of the way along its route's first leg set. */
+function placeAlong(s, fraction) {
+  const r = s.route;
+  const legs = r.length - (s.loop === 'loop' ? 0 : 1);
+  const x = clamp(fraction, 0, 0.999) * legs;
+  const i = Math.floor(x);
+  const a = r[i % r.length], b = r[(i + 1) % r.length];
+  const f = x - i;
+  s.e = a[0] + (b[0] - a[0]) * f; s.n = a[1] + (b[1] - a[1]) * f;
+  s.wp = (i + 1) % r.length;
+  s.heading = trueBearingTo({ e: a[0], n: a[1] }, { e: b[0], n: b[1] });
+}
+
+/** A tug with a barge on a hawser, sharing one route. */
+function spawnTow(ctx, add, route, index, routeKey, speedKn) {
+  const { rng } = ctx;
+  const tug = add(entity('tug', rng, { status: 'towing', mode: 'route', loop: 'once', route, routeKey, speedKn: speedKn ?? between(rng, 6, 8) }));
+  setAt(tug, index);
+  if (routeKey === 'open') { tug.e = route[0][0]; tug.n = route[0][1]; tug.wp = 1; }
+  const barge = add(entity('barge', rng, { status: 'towed', mode: 'towed', speedKn: 0, routeKey }));
+  barge.towedBy = tug.id;
+  tug.tow = { barge: barge.id, length: between(rng, 110, 170), trail: [] };
+  const h = tug.heading * RAD;
+  const back = tug.tow.length + barge.spec.L / 2;
+  barge.e = tug.e - Math.sin(h) * back; barge.n = tug.n - Math.cos(h) * back; barge.heading = tug.heading;
+  return tug;
+}
+
+/** Closest point of approach between two vessels, from their current motion. */
+export function closestApproach(a, b) {
+  const ha = a.heading * RAD, hb = b.heading * RAD;
+  const pe = b.e - a.e, pn = b.n - a.n;
+  const ve = Math.sin(hb) * b.speed - Math.sin(ha) * a.speed;
+  const vn = Math.cos(hb) * b.speed - Math.cos(ha) * a.speed;
+  const v2 = ve * ve + vn * vn;
+  const tcpa = v2 > 1e-6 ? -(pe * ve + pn * vn) / v2 : 0;
+  const t = Math.max(0, tcpa);
+  return { cpa: Math.hypot(pe + ve * t, pn + vn * t), tcpa };
+}
+
+const asUnderway = (s) => ({ e: s.e, n: s.n, heading: s.heading, speed: Math.max(0, s.speed), status: 'underway' });
+
+/**
+ * Traffic manager. `step` advances every vessel, keeps spacing on shared
+ * routes, makes the vessel that the rules make give way act (towards other
+ * traffic and towards own ship), retires vessels that are done or far away
+ * and lets the scenario top the traffic back up.
+ */
+export function createTraffic(scenario, { seed = 1, density = 'moderate', own }) {
+  const rng = mulberry32(seed);
+  const ships = [];
+  const byId = new Map();
+  let nextId = 1;
+  let time = 0;
+  let maintainClock = 0;
+  // Own ship is not in the traffic list; manoeuvres made for her refer to her by this id.
+  const OWN = 'own';
+  let ownRef = null;
+  const find = (id) => (id === OWN ? ownRef : byId.get(id));
+  const ctx = { rng, density, scenario, ships };
+  const add = (s) => { s.id = nextId++; ships.push(s); byId.set(s.id, s); return s; };
+  scenario.populate(ctx, own, add);
+
+  const precedenceOf = (s) => STATUSES[s.status]?.precedence ?? 1;
+  const narrowAt = (e, n) => (scenario.narrowAt ? scenario.narrowAt(e, n) : !!scenario.narrow);
+  const moving = (s) => s.alive && s.mode === 'route' && !s.towedBy;
+
+  function setStatus(s, status) {
+    s.status = status;
+    s.entryId = colregEntryId(s.spec, status);
+  }
+
+  /**
+   * Whether a crossing ferry can leave the slip: no vessel underway will pass
+   * her crossing line while she is on it, give or take a couple of minutes.
+   */
+  function gapToCross(f) {
+    const A = [f.e, f.n], B = f.route[f.wp];
+    const D = [B[0] - A[0], B[1] - A[1]];
+    const T = Math.hypot(D[0], D[1]) / Math.max(0.5, f.cruiseSpeed);
+    for (const o of ships) {
+      if (o === f || !o.alive || (o.mode !== 'route' && o.mode !== 'towed') || o.ferry) continue;
+      if (Math.hypot(o.e - f.e, o.n - f.n) > 9000) continue;
+      const h = o.heading * RAD;
+      const V = [Math.sin(h) * Math.max(o.speed, 0.3), Math.cos(h) * Math.max(o.speed, 0.3)];
+      const det = -V[0] * D[1] + D[0] * V[1];
+      if (Math.abs(det) < 1e-6) continue;
+      const w = [A[0] - o.e, A[1] - o.n];
+      const t = (w[0] * -D[1] + D[0] * w[1]) / det;
+      const u = (V[0] * w[1] - V[1] * w[0]) / det;
+      if (u < -0.15 || u > 1.15) continue;
+      const pass = (o.spec.L + f.spec.L) / Math.max(1, o.speed) + 120;
+      if (t > -pass && Math.abs(t - u * T) < pass) return false;
+    }
+    return true;
+  }
+
+  /** Distance off the current route leg, in metres. */
+  function crossTrack(s) {
+    const r = s.route;
+    const a = r[(s.wp - 1 + r.length) % r.length], b = r[s.wp];
+    const de = b[0] - a[0], dn = b[1] - a[1];
+    const len = Math.hypot(de, dn) || 1;
+    return Math.abs((s.e - a[0]) * dn - (s.n - a[1]) * de) / len;
+  }
+
+  /** Tug-assisted sideways move onto or off a berth. */
+  function crab(s, dt) {
+    const c = s.crab;
+    const de = c.e - s.e, dn = c.n - s.n;
+    const d = Math.hypot(de, dn);
+    const move = Math.min(d, c.speed * dt);
+    if (d > 1e-6) { s.e += (de / d) * move; s.n += (dn / d) * move; }
+    s.heading = norm360(s.heading + clamp(angleDelta(s.heading, c.heading), -0.6 * dt, 0.6 * dt));
+    s.speed = 0;
+    if (d < 0.5 && Math.abs(angleDelta(s.heading, c.heading)) < 0.5) {
+      s.crab = null;
+      if (c.then === 'moored') { s.mode = 'moored'; setStatus(s, 'moored'); s.targetSpeed = 0; }
+      else { s.mode = 'route'; s.speed = 0.3; }
+    }
+  }
+
+  function follow(s, dt) {
+    if (s.waitUntil > time) { s.speed = Math.max(0, s.speed - 0.15 * dt); return; }
+    if (s.ferry && !s.committed) {
+      if (!gapToCross(s)) { s.waitUntil = time + 15; return; }
+      s.committed = true;
+    }
+    const r = s.route;
+    const target = r[s.wp];
+    const dist = Math.hypot(target[0] - s.e, target[1] - s.n);
+    if (dist < Math.max(70, s.spec.L * 0.7)) {
+      if (s.wp < r.length - 1) s.wp++;
+      else if (s.loop === 'loop') s.wp = 0;
+      else if (s.loop === 'pingpong') { s.route = r.slice().reverse(); s.wp = 1; s.waitUntil = time + s.dwell; s.committed = false; }
+      else if (s.berth) {
+        s.mode = 'crab'; s.crab = { ...s.berth, speed: 0.35, then: 'moored' }; s.berth = null; s.speed = 0;
+        return;
+      } else { s.alive = false; return; }
+    }
+    let avoiding = s.avoid && s.avoid.until > time;
+    const other = !avoiding ? null : s.avoid.obstacle ?? (s.avoid.of ? find(s.avoid.of) : null);
+    // Once the other vessel is passing clear, the manoeuvre is over; and no
+    // manoeuvre may carry her far off her track.
+    const drift = avoiding && (s.avoid.level ?? 0) < 2 && crossTrack(s) - (s.avoid.xt0 ?? 0) > Math.max(900, s.spec.L * 5);
+    if (avoiding && ((other && closestApproach(s, other).tcpa < 0) || drift)) {
+      s.avoid = null; avoiding = false;
+    }
+    let desired = trueBearingTo(s, { e: r[s.wp][0], n: r[s.wp][1] });
+    if (avoiding && s.avoid.aim && other) {
+      // Steer for a point clear of her: astern when crossing, abeam when overtaking.
+      const ho = other.heading * RAD;
+      const clearance = other.spec.L / 2 + s.spec.L / 2 + 250;
+      let ae, an;
+      if (s.avoid.aim === 'astern') { ae = other.e - Math.sin(ho) * clearance; an = other.n - Math.cos(ho) * clearance; }
+      else if (s.avoid.aim === 'clear') {
+        // A vessel that is not under way: pass her on the side already open,
+        // judged once against the intended track.
+        const hr = desired * RAD;
+        if (s.avoid.side === undefined) {
+          const lat = (other.e - s.e) * Math.cos(hr) - (other.n - s.n) * Math.sin(hr);
+          s.avoid.side = lat > 0 ? -1 : 1;
+        }
+        ae = other.e + Math.cos(hr) * clearance * s.avoid.side;
+        an = other.n - Math.sin(hr) * clearance * s.avoid.side;
+      } else {
+        const side = s.avoid.side ?? 1;
+        ae = other.e + Math.cos(ho) * clearance * side + Math.sin(ho) * clearance;
+        an = other.n - Math.sin(ho) * clearance * side + Math.cos(ho) * clearance;
+      }
+      const off = angleDelta(desired, trueBearingTo(s, { e: ae, n: an }));
+      desired = norm360(desired + (s.avoid.aim === 'astern' ? clamp(off, 15, 90) : clamp(off, -85, 85)));
+    } else if (avoiding && s.avoid.turn) desired = norm360(desired + s.avoid.turn);
+    if (avoiding && scenario.isLand) {
+      // Never steer for the shore to avoid a ship: hold the track and use speed instead.
+      const look = Math.max(150, s.spec.L * 1.5);
+      const hd = desired * RAD;
+      if (scenario.isLand(s.e + Math.sin(hd) * look, s.n + Math.cos(hd) * look)) desired = trueBearingTo(s, { e: r[s.wp][0], n: r[s.wp][1] });
+    }
+    const turn = clamp(angleDelta(s.heading, desired), -s.rotMax * dt, s.rotMax * dt);
+    s.heading = norm360(s.heading + turn);
+    let want = s.targetSpeed;
+    if (s.slowZone && s.n > s.slowZone.n) want = Math.min(want, s.slowZone.speedKn * KN);
+    if (avoiding && s.avoid.slow !== undefined) want *= s.avoid.slow;
+    if (s.berth && s.wp === r.length - 1) want = Math.min(want, Math.max(0.5, dist / 150));
+    const accel = 0.02 + 2 / s.spec.L;
+    s.speed += clamp(want - s.speed, -accel * 1.6 * dt, accel * dt);
+    const h = s.heading * RAD;
+    s.e += Math.sin(h) * s.speed * dt;
+    s.n += Math.cos(h) * s.speed * dt;
+  }
+
+  function towAlong(tug, dt) {
+    const barge = byId.get(tug.tow.barge);
+    if (!barge) return;
+    const trail = tug.tow.trail;
+    const last = trail[trail.length - 1];
+    if (!last || Math.hypot(tug.e - last[0], tug.n - last[1]) > 4) trail.push([tug.e, tug.n]);
+    let need = tug.tow.length + barge.spec.L / 2 + tug.spec.L / 2;
+    let point = null;
+    for (let i = trail.length - 1; i > 0; i--) {
+      const seg = Math.hypot(trail[i][0] - trail[i - 1][0], trail[i][1] - trail[i - 1][1]);
+      if (seg >= need) {
+        const f = need / seg;
+        point = [trail[i][0] + (trail[i - 1][0] - trail[i][0]) * f, trail[i][1] + (trail[i - 1][1] - trail[i][1]) * f];
+        trail.splice(0, Math.max(0, i - 2));
+        break;
+      }
+      need -= seg;
+    }
+    if (!point) {
+      const h = tug.heading * RAD;
+      const back = tug.tow.length + barge.spec.L / 2 + tug.spec.L / 2;
+      point = [tug.e - Math.sin(h) * back, tug.n - Math.cos(h) * back];
+    }
+    const moved = Math.hypot(point[0] - barge.e, point[1] - barge.n);
+    if (moved > 0.01) barge.heading = trueBearingTo(barge, { e: point[0], n: point[1] });
+    barge.speed = dt > 0 ? moved / dt : 0;
+    barge.e = point[0]; barge.n = point[1];
+  }
+
+  /**
+   * Sets an avoiding action unless a stronger one is running. A manoeuvre
+   * already under way for the same vessel is held, not re-planned, so it
+   * cannot dither as the geometry changes.
+   */
+  function avoid(s, action) {
+    const cur = s.avoid && s.avoid.until > time ? s.avoid : null;
+    if (cur && (cur.level ?? 0) > (action.level ?? 0)) return;
+    if (cur && action.of && cur.of === action.of && (cur.level ?? 0) === (action.level ?? 0)) {
+      cur.until = Math.max(cur.until, action.until);
+      return;
+    }
+    action.xt0 = cur?.xt0 ?? (s.route ? crossTrack(s) : 0);
+    s.avoid = action;
+  }
+
+  /**
+   * Where `s` stands relative to `other`'s track: `before` while she has yet
+   * to reach it, so waiting keeps her clear; once on it, stopping would leave
+   * her in the way, so she presses on across.
+   */
+  function crossingState(s, other) {
+    const h = other.heading * RAD;
+    const de = s.e - other.e, dn = s.n - other.n;
+    const lateral = de * Math.cos(h) - dn * Math.sin(h);   // + = to her starboard
+    const ahead = de * Math.sin(h) + dn * Math.cos(h);
+    const hs = s.heading * RAD;
+    const unitLat = Math.sin(hs) * Math.cos(h) - Math.cos(hs) * Math.sin(h);
+    const band = s.spec.L / 2 + other.spec.B / 2 + 60;
+    const towards = lateral * unitLat < 0;
+    if (!towards) return 'on';
+    // Could she cross ahead with a minute to spare at her service speed?
+    const cross = (Math.abs(lateral) + band) / Math.max(0.5, Math.abs(unitLat) * s.cruiseSpeed);
+    const arrive = (ahead - other.spec.L / 2) / Math.max(0.5, other.speed);
+    if (ahead > 0 && cross + 60 < arrive) return 'on';
+    return Math.abs(lateral) > band ? 'before' : 'on';
+  }
+
+  /** The action a give-way vessel takes; head-on vessels both go to starboard. */
+  function giveWay(s, other, rule, tcpa, narrow) {
+    // Small craft act late and briefly; ships a few minutes out.
+    if (tcpa > (s.spec.L < 25 ? 240 : 480)) return;
+    const until = time + Math.min(360, tcpa + 60);
+    const headOn = rule.startsWith('Rule 14');
+    const overtaking = rule.startsWith('Rule 13');
+    const of = other === ownRef ? OWN : other.id;
+    if (narrow) {
+      if (overtaking) avoid(s, { of, until, slow: clamp(other.speed / Math.max(0.5, s.cruiseSpeed) * 0.85, 0.15, 1), level: 1 });
+      else if (headOn) avoid(s, { of, until, slow: 0.6, turn: 10, level: 1 });
+      else if (crossingState(s, other) === 'before') avoid(s, { of, until: time + Math.min(120, tcpa), slow: 0.05, level: 1 });
+      else avoid(s, { of, until: time + 60, slow: 1.15, level: 1 });
+    } else if (headOn) {
+      avoid(s, { of, until, turn: 35, level: 1 });
+    } else if (overtaking) {
+      const ho = other.heading * RAD;
+      const lateral = (s.e - other.e) * Math.cos(ho) - (s.n - other.n) * Math.sin(ho);
+      avoid(s, { of, until, aim: 'abeam', side: lateral >= 0 ? 1 : -1, level: 1 });
+    } else {
+      avoid(s, { of, until, aim: 'astern', level: 1 });
+    }
+  }
+
+  /** A stand-on vessel in a channel eases down for a vessel stopped across her track. */
+  function blocked(s, other) {
+    const h = s.heading * RAD;
+    const de = other.e - s.e, dn = other.n - s.n;
+    const ahead = de * Math.sin(h) + dn * Math.cos(h);
+    const lateral = Math.abs(de * Math.cos(h) - dn * Math.sin(h));
+    if (ahead > 0 && ahead < Math.max(1200, s.spec.L * 6) && lateral < other.spec.L / 2 + s.spec.B + 40) {
+      avoid(s, { until: time + 30, slow: clamp((ahead - s.spec.L) / 1500, 0, 0.6), level: 1 });
+    }
+  }
+
+  /** Rule 17(b): when collision cannot be avoided by the give-way vessel alone. */
+  function lastMoment(s, other, tcpa, narrow) {
+    if (s.ferry && s.committed) { avoid(s, { until: time + 60, slow: 1.15, level: 2 }); return; }
+    const h = s.heading * RAD;
+    const de = other.e - s.e, dn = other.n - s.n;
+    const ahead = de * Math.sin(h) + dn * Math.cos(h);
+    const lateral = de * Math.cos(h) - dn * Math.sin(h);
+    // Forward of the beam: ease down and go to starboard. Abeam or abaft:
+    // keep way on and open the distance from her side.
+    const forward = ahead > Math.abs(lateral) * 0.5;
+    const slow = forward ? Math.min(0.25, s.speed / Math.max(0.5, s.targetSpeed)) : 1;
+    const turn = narrow ? 0 : forward ? 35 : lateral > 0 ? -25 : 25;
+    avoid(s, { until: time + Math.min(240, tcpa + 60), slow, turn, level: 2 });
+  }
+
+  function interact(own) {
+    for (const s of ships) if (s.mode === 'route') s.targetSpeed = s.cruiseSpeed;
+    // Spacing on shared routes: follow the vessel ahead at her speed.
+    for (const s of ships) {
+      if (!moving(s) || !s.routeKey) continue;
+      const h = s.heading * RAD;
+      for (const o of ships) {
+        if (o === s || !moving(o) || o.routeKey !== s.routeKey) continue;
+        const de = o.e - s.e, dn = o.n - s.n;
+        const ahead = de * Math.sin(h) + dn * Math.cos(h);
+        const lateral = Math.abs(de * Math.cos(h) - dn * Math.sin(h));
+        if (ahead > 0 && ahead < Math.max(900, (s.spec.L + o.spec.L) * 2.2) && lateral < 250) {
+          s.targetSpeed = Math.min(s.targetSpeed, o.speed * 0.95);
+        }
+      }
+    }
+    // Traffic among itself: whoever the rules make give way does so.
+    const live = ships.filter(moving);
+    const pairs = ships.filter((s) => moving(s) || (s.alive && s.towedBy));
+    for (let i = 0; i < pairs.length; i++) {
+      for (let j = i + 1; j < pairs.length; j++) {
+        const a = pairs[i], b = pairs[j];
+        if (a.tow?.barge === b.id || b.tow?.barge === a.id) continue;
+        if (Math.abs(a.e - b.e) > 5000 || Math.abs(a.n - b.n) > 5000) continue;
+        const { cpa, tcpa } = closestApproach(a, b);
+        const narrow = narrowAt((a.e + b.e) / 2, (a.n + b.n) / 2);
+        const safe = narrow ? Math.max(200, (a.spec.L + b.spec.L) * 0.9) : Math.max(320, (a.spec.L + b.spec.L) * 1.25);
+        if (!(cpa < safe && tcpa > 0 && tcpa < 720)) continue;
+        const towA = !!a.towedBy, towB = !!b.towedBy;
+        if (cpa < (a.spec.L + b.spec.L) / 2 + 60 && tcpa < 150) {
+          if (!towA) lastMoment(a, b, tcpa, narrow);
+          if (!towB) lastMoment(b, a, tcpa, narrow);
+          continue;
+        }
+        const ra = assessTarget(asUnderway(a), asUnderway(b));
+        if (!ra.closing) continue;
+        let giveA = ra.ownRole === 'giveway', giveB = ra.targetRole === 'giveway';
+        if (!ra.rule.startsWith('Rule 13')) {
+          const pa = precedenceOf(a), pb = precedenceOf(b);
+          if (pa !== pb) { giveA = pa < pb; giveB = pb < pa; }
+          // Rules 9(b)–(d) and 10(j): small craft, fishing and crossing vessels shall not impede.
+          const ya = a.yields && !a.committed, yb = b.yields && !b.committed;
+          if (narrow && ya !== yb) { giveA = ya; giveB = yb; }
+        }
+        // A tow cannot manoeuvre, and a ferry part-way across presses on.
+        if (towA || (a.ferry && a.committed)) { giveA = false; giveB = !towB && !(b.ferry && b.committed); }
+        if (towB || (b.ferry && b.committed)) { giveB = false; giveA = !towA && !(a.ferry && a.committed); }
+        if (a.ferry && a.committed) avoid(a, { of: b.id, until: time + 60, slow: 1.15, level: 1 });
+        if (b.ferry && b.committed) avoid(b, { of: a.id, until: time + 60, slow: 1.15, level: 1 });
+        if (giveA) giveWay(a, b, ra.rule, tcpa, narrow);
+        if (giveB) giveWay(b, a, ra.rule, tcpa, narrow);
+        if (narrow) { blocked(a, b); blocked(b, a); }
+      }
+    }
+    // Vessels at anchor or alongside cannot get out of the way (Rule 8).
+    for (const s of live) {
+      const h = s.heading * RAD;
+      for (const o of ships) {
+        if (o.mode !== 'anchored') continue;
+        const de = o.e - s.e, dn = o.n - s.n;
+        const ahead = de * Math.sin(h) + dn * Math.cos(h);
+        const lateral = de * Math.cos(h) - dn * Math.sin(h);
+        const clear = o.spec.L / 2 + s.spec.L / 2 + 120;
+        if (ahead > 0 && ahead < Math.max(1500, s.spec.L * 8) && Math.abs(lateral) < clear) {
+          avoid(s, { of: o.id, until: time + (ahead + clear) / Math.max(1, s.speed), aim: 'clear', level: 1 });
+        }
+      }
+    }
+    // Charted dangers: a point of land is passed like a ship at anchor.
+    for (const ob of scenario.obstacles ?? []) {
+      const obstacle = { e: ob.e, n: ob.n, heading: 0, speed: 0, spec: { L: ob.r * 2, B: ob.r * 2 } };
+      for (const s of live) {
+        const h = s.heading * RAD;
+        const de = ob.e - s.e, dn = ob.n - s.n;
+        const ahead = de * Math.sin(h) + dn * Math.cos(h);
+        const lateral = de * Math.cos(h) - dn * Math.sin(h);
+        const clear = ob.r + s.spec.L / 2 + 150;
+        if (ahead > 0 && ahead < Math.max(2500, s.spec.L * 10) && Math.abs(lateral) < clear) {
+          avoid(s, { obstacle, until: time + (ahead + clear) / Math.max(1, s.speed), aim: 'clear', level: 3 });
+        }
+      }
+    }
+    if (!own) return;
+    // Towards own ship: strictly by the rules, so the trainee sees them work.
+    for (const s of live) {
+      if (distance(s, own) > 7000) continue;
+      const { cpa, tcpa } = closestApproach(s, own);
+      if (!(tcpa > 0 && tcpa < 900)) continue;
+      const narrow = narrowAt(s.e, s.n);
+      if (cpa < (s.spec.L + own.spec.L) / 2 + 30 && tcpa < 90) { lastMoment(s, own, tcpa, narrow); continue; }
+      if (cpa > 600) continue;
+      const fromHer = assessTarget(asUnderway(s), asUnderway(own));
+      const herPriority = precedenceOf(s) > 1 && !fromHer.rule.startsWith('Rule 13');
+      if (fromHer.ownRole === 'giveway' && !herPriority && fromHer.closing) giveWay(s, own, fromHer.rule, tcpa, narrow);
+    }
+  }
+
+  /**
+   * Last-resort safety net: traffic never runs into traffic. If two hulls
+   * touch, both are put back where they were and turn away from each other.
+   */
+  function separate(dt) {
+    const live = ships.filter((s) => s.alive && s.mode === 'route' && !s.towedBy);
+    for (let i = 0; i < live.length; i++) {
+      for (let j = i + 1; j < live.length; j++) {
+        const a = live[i], b = live[j];
+        if (a.tow?.barge === b.id || b.tow?.barge === a.id) continue;
+        if (!shipsCollide(a, b)) continue;
+        for (const s of [a, b]) if (s.prev) { s.e = s.prev[0]; s.n = s.prev[1]; }
+        if (shipsCollide(a, b)) {
+          // Already overlapping: ease them apart.
+          const de = b.e - a.e, dn = b.n - a.n;
+          const d = Math.hypot(de, dn) || 1;
+          const push = 2 * dt;
+          a.e -= (de / d) * push; a.n -= (dn / d) * push;
+          b.e += (de / d) * push; b.n += (dn / d) * push;
+        }
+        for (const [s, o] of [[a, b], [b, a]]) {
+          s.speed = 0;
+          const h = s.heading * RAD;
+          const lateral = (o.e - s.e) * Math.cos(h) - (o.n - s.n) * Math.sin(h);
+          avoid(s, { until: time + 60, slow: 0.3, turn: lateral > 0 ? -50 : 50, level: 4 });
+        }
+      }
+    }
+  }
+
+  function step(dt, own) {
+    ownRef = own ?? null;
+    time += dt;
+    ctx.time = time;
+    for (const s of ships) s.prev = [s.e, s.n];
+    for (const s of ships) {
+      if (s.mode === 'moored' && s.departAt && time > s.departAt) {
+        // Tugs walk her off the quay before she turns, so her stern clears it.
+        s.mode = 'crab'; setStatus(s, 'underway');
+        s.crab = { e: s.e, n: s.n - (s.spec.B / 2 + 55), heading: s.heading, speed: 0.4, then: 'route' };
+        s.route = s.departRoute; s.wp = 0; s.loop = 'once'; s.routeKey = 'departure';
+        s.targetSpeed = s.cruiseSpeed = Math.min(s.cruiseSpeed, 9 * KN);
+        s.slowZone = { n: -1500, speedKn: 6 }; s.departAt = null;
+      }
+      if (s.mode === 'crab') crab(s, dt);
+      else if (s.mode === 'route') follow(s, dt);
+    }
+    for (const s of ships) if (s.tow) towAlong(s, dt);
+    separate(dt);
+    interact(own);
+    for (const s of ships) {
+      if (!own || !s.alive || s.mode !== 'route' || s.towedBy) continue;
+      const d = distance(s, own);
+      const opening = (s.e - own.e) * Math.sin(s.heading * RAD) + (s.n - own.n) * Math.cos(s.heading * RAD) > 0;
+      if (d > 16000 || (d > 11000 && opening)) s.alive = false;
+    }
+    for (const s of ships) {
+      if (!s.alive && s.tow) { const barge = byId.get(s.tow.barge); if (barge) barge.alive = false; }
+    }
+    for (let i = ships.length - 1; i >= 0; i--) {
+      if (!ships[i].alive) { byId.delete(ships[i].id); ships.splice(i, 1); }
+    }
+    maintainClock += dt;
+    if (maintainClock > 6 && own) {
+      maintainClock = 0;
+      scenario.maintain(ctx, own, add, ships);
+    }
+  }
+
+  return { ships, step, get time() { return time; }, byId: (id) => byId.get(id) };
+}

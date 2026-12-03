@@ -17,17 +17,33 @@ export function writeStored(key, value, storage) {
 }
 
 const choice = (value, allowed, fallback) => allowed.includes(value) ? value : fallback;
+
+/** Simulation-mode setup; option lists mirror voyage.js. */
+export const VOYAGE_CHOICES = Object.freeze({
+  scenario: ['strait', 'harbour', 'open'],
+  ship: ['container', 'ferry', 'coaster', 'tug'],
+  density: ['moderate', 'light', 'heavy'],
+  visibility: ['clear', 'haze', 'fog'],
+  sea: ['moderate', 'calm', 'rough']
+});
+
+function loadVoyage(value) {
+  const v = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  return Object.fromEntries(Object.entries(VOYAGE_CHOICES).map(([key, list]) => [key, choice(v[key], list, list[0])]));
+}
+
 const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : 0;
 
 export function loadPreferences(storage) {
   const value = readStored(PREFERENCES_KEY, storage);
   return {
-    mode: choice(value.mode, ['learn', 'quiz', 'simulator'], 'learn'),
+    mode: choice(value.mode, ['learn', 'quiz', 'simulator', 'voyage'], 'learn'),
     daylight: choice(value.daylight, ['day', 'night'], 'night'),
     perf: choice(value.perf, ['full', 'lite'], 'full'),
     quizMode: choice(value.quizMode, ['A', 'B', 'C'], 'A'),
     shapes: value.shapes === true, arcs: value.arcs === true, debug: value.debug === true,
-    selectedEntry: typeof value.selectedEntry === 'string' ? value.selectedEntry : null
+    selectedEntry: typeof value.selectedEntry === 'string' ? value.selectedEntry : null,
+    voyage: loadVoyage(value.voyage)
   };
 }
 

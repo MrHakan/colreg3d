@@ -1,10 +1,11 @@
 # COLREG 3D — Navigational Lights & Shapes Trainer
 
 An offline, client-side trainer with 33 vessel configurations, three quiz modes,
-and a two-vessel encounter explorer. Three.js is vendored; the application makes
-no third-party requests and works on GitHub Pages project paths.
+a two-vessel encounter explorer and a ship-handling simulation with random
+traffic. Three.js is vendored; the application makes no third-party requests and
+works on GitHub Pages project paths.
 
-**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.3.0
+**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.4.0
 
 ## Run
 
@@ -21,9 +22,40 @@ modules and service workers cannot run from a `file:` URL.
 | Learn | Search and filter configurations from Rules 23–31; inspect lights, sectors, and day signals. Selection and overlay preferences survive reloads. |
 | Quiz | Identify a night aspect, match a named vessel's night/day signals, or choose its rule citation. Progress, high scores, and per-rule misses are stored locally. |
 | Encounters | Set target bearing, heading, range, and speed; inspect relative motion, CPA/TCPA, light aspect, and Rules 13–15 geometry. |
+| Simulation | Take command of a container ship, ferry, coaster or tug in a strait transit, a harbour departure or an open-sea passage. Random traffic of thirteen vessel types shows the lights and shapes of its status and keeps the rules itself; the bridge shows a radar, a target list with the applicable rule and live Rule 6–19 prompts. |
 
 If WebGL initialization fails, the catalogue, text quiz modes, and encounter
-readout remain usable. Aspect questions require a working 3D view.
+readout remain usable. Aspect questions and the simulation require a working 3D
+view.
+
+### Simulation mode
+
+| Scenario | Setting |
+| --- | --- |
+| Strait transit | Northbound through a winding strait with a traffic separation scheme (Rule 10), crossing ferries, fishing boats and yachts, a lit suspension bridge, lighthouses and IALA-A buoyage. Clear the northern entrance to complete. |
+| Harbour departure | Let go from the container quay, turn in the basin with the bow thruster, leave between the breakwater heads and follow the buoyed channel past pilot, tug and anchored traffic to the fairway buoy. |
+| Open sea | Deep water with an islet and its lighthouse; traffic arrives from every quarter on head-on, crossing and overtaking courses. Make good 000° for 8 NM. |
+
+Set traffic density, visibility (clear, haze, fog) and sea state before
+starting; each start draws new random traffic, and the debrief can replay the
+same traffic or draw new. In haze and fog a target beyond the visual range is
+not in sight: its assessment switches to Rule 19 and the radar becomes the
+primary sensor. Arrival, a collision or a grounding ends the run with a debrief
+(time, distance run, closest approach, rule prompts).
+
+Traffic vessels follow lanes, channels and ferry routes, keep out of each
+other's way under Rules 13–18 (including the own ship, which they treat as a
+power-driven vessel underway), take avoiding action early and in ample time
+(Rule 8) and fall back on Rule 17(b) action at close quarters. Their lights come
+straight from the rule database: each status maps to a configuration (for
+example `constrained-by-draught`, `fishing-trawling`, `towing-under-200m`) whose
+lights are placed on the hull per Annex I and shown to their Rule 22 ranges.
+
+Ship models are procedural: hull lines, superstructures, cargo, masts and
+lamps are built from the vessel's length and a seed, so no two ships look the
+same. Large-ship designs keep the SOLAS V/22 bridge view: container stacks and
+LNG domes stay below the sightline to the sea surface two ship lengths (at most
+500 m) ahead.
 
 ## Architecture
 
@@ -43,6 +75,10 @@ controllers. Pure modules can be tested in Node without a browser or WebGL.
 | `js/encounter-view.js` | Optional target vessel, bearing line, vectors, and role tint |
 | `js/lights.js` | Vessel/light/day-shape construction and animated visibility |
 | `js/scene.js` | Renderer, ocean, lighting, camera, and frame lifecycle |
+| `js/ship-models.js` | Procedural hulls and superstructures for 13 vessel types plus the trainer vessel, with Annex I light mounts |
+| `js/sim-core.js` | Pure simulation: ship specs and statuses, light mounting, light characters, own-ship manoeuvring, target assessment (Rules 13–19), scenarios, AI traffic |
+| `js/sim-world.js` | Strait, harbour and open-sea terrain, towns, the bridge, port, lighthouses and buoys |
+| `js/voyage.js` | Simulation mode: ships, lights, wakes, cameras, radar, HUD, alerts and debrief |
 | `js/main.js` | Boot orchestration, mode switching, preferences, PWA, and shell UI |
 
 Controllers receive dependencies explicitly. The shell passes an `EventTarget`
@@ -50,8 +86,12 @@ bus for changes such as `mode:change`, `scene:arcs`, `quiz:mode`, and
 `sim:classified`; modules do not import the shell's state. Renderer, lights, and
 encounter-view resources have disposal APIs. Rendering skips hidden documents.
 
-Coordinates: `+Z` is the bow/north, `+X` is starboard/east, `+Y` is up, and the
-sea is `y = 0`. Bearings increase clockwise: `atan2(x, z)`.
+Coordinates: `+Z` is the bow/north, `+Y` is up and the sea is `y = 0`. Three.js
+is right-handed, so with the bow ahead and `+Y` up, **starboard is `−X`**
+(`STARBOARD_X` in `navigation.js`); mapping starboard to `+X` mirrors every
+vessel. Bearings increase clockwise: `bearingOfLocal(x, z) = atan2(−x, z)`. The
+simulation keeps nautical east/north (`e`, `n`) and maps them to `x = −e`,
+`z = n`, `rotation.y = −heading`.
 
 ## Verification
 
@@ -69,7 +109,11 @@ must agree between `package.json`, the shell, and the service worker.
 Regression coverage includes malformed documents, corrupt/blocked storage,
 shared light resolution, 6,000 seeded quiz questions, rotational invariance,
 overtaking boundaries and relative motion, day-shape geometry, TCPA rounding,
-worker activation, cache isolation, and missing cached assets.
+worker activation, cache isolation, and missing cached assets. Simulation tests
+check Annex I light positions on every ship design, the SOLAS bridge sightline,
+Rule 22 ranges, chart light characters, own-ship dynamics, Rules 13–19
+assessment, that traffic neither collides nor grounds, that give-way vessels
+keep clear of the own ship, and that the 3D terrain matches each scenario.
 
 Real-browser suite (also required by CI before deployment):
 
@@ -82,7 +126,8 @@ npm run test:browser
 The suite starts its own HTTP server and tests the `/colreg3d/` project path,
 WebGL startup, saved preferences, catalogue keyboard/search interaction,
 flashing lights, quiz scoring/persistence, mode restoration, presets, modal
-keyboard isolation, all modes at desktop/tablet/phone widths, a real waiting
+keyboard isolation, a simulation session (controls, views, radar, fog alerts,
+persistence), all modes at desktop/tablet/phone widths, a real waiting
 worker update, offline reloads, and graceful WebGL failure. Screenshots are
 written to the ignored `test-results/` directory. Set
 `BROWSER_EXECUTABLE_PATH` for an existing Chromium installation or
@@ -124,6 +169,9 @@ the cone pointing down for a sailing vessel under power, mine-clearance yardarm
 signals, and a white/blue rigid Code flag A replica. Flashing lights retain their
 flash metadata through the data-to-scene adapter.
 
+The simulation is a training aid with simplified ship dynamics and an
+autonomous traffic model; it is not a type-approved bridge simulator.
+
 The encounter explorer is a **stateless, constant-course teaching model for two
 power-driven vessels in sight of each other**. Overtaking is tested before
 head-on/crossing, with closing range rather than scalar speed alone establishing
@@ -154,10 +202,16 @@ To update it, replace both `three.module.min.js` and `three.core.min.js`,
 
 ## Controls
 
-`1`/`2`/`3`: modes · `D`: day/night · `P`: performance · `R`: reset camera ·
+`1`/`2`/`3`/`4`: modes · `D`: day/night · `P`: performance · `R`: reset camera ·
 `S`: shapes · `A`: sectors · `G`: arc verification · `?`: help.
 
 Quiz: arrows move between answers, Enter selects/submits, `N` advances after
 submission. Catalogue: Up/Down/Home/End select configurations. Touch: one finger
 orbits; pinch zooms. Reduced-motion and high-contrast CSS preferences are
 supported; Lite FX reduces ocean geometry and renderer resolution.
+
+Simulation: `←`/`→` rudder 5° (`Shift` hard over), `X` midships, `↑`/`↓`
+telegraph, `Q`/`E` bow thruster, `H` short blast, `J` prolonged blast, `C` view
+(bridge, chase, overhead), `T` next target, `+`/`−` radar range, `[`/`]` time
+warp, `Space` pause. On the bridge, drag to look around, scroll to zoom and
+double-click to look ahead.
