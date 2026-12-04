@@ -5,7 +5,7 @@ a two-vessel encounter explorer and a ship-handling simulation with random
 traffic. Three.js is vendored; the application makes no third-party requests and
 works on GitHub Pages project paths.
 
-**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.5.0
+**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.6.0
 
 ## Run
 
@@ -57,19 +57,36 @@ same. Large-ship designs keep the SOLAS V/22 bridge view: container stacks and
 LNG domes stay below the sightline to the sea surface two ship lengths (at most
 500 m) ahead.
 
-The helm buttons give rudder orders: the steering gear swings the rudder at its
-slew rate (35° to 30° the other side within the SOLAS 28 s), and the conning
-display shows the order with a tick on the rudder angle indicator while the
-gear is still moving. A turning ship pivots about a point a quarter of her
-length forward of amidships when making headway (aft of it with sternway), so
-her stern swings out of the turn — mind the quay when you let go.
+The ship is conned from a bridge console. The engine order telegraph is a
+lever with eight notches (click or drag it); a marker beside it shows what the
+engine is actually giving, so a reversal from full ahead to full astern takes
+its time — about 20 s on the container ship, a few seconds on the ferry and the
+tug. The rudder angle indicator's needle is the rudder and its rim marker the
+helm order (drag the dial to steer): the steering gear swings the rudder at its
+slew rate (35° to 30° the other side within the SOLAS 28 s). The bow thruster is
+a three-way switch that loses grip with headway, and the whistle gives a short
+blast on a tap and a prolonged one when held. The conning display adds course
+and speed over the ground, under-keel clearance (with squat) and the wind and
+set. Full screen (button or `F`) gives the view and its instruments the whole
+screen.
+
+Each hull has her own handling, tuned to trial figures: crash-stop distances
+from about 8 ship lengths (container ship) down to 3 (tug), a single right-hand
+propeller that walks the stern to port when going astern, a turning circle that
+bleeds off speed, leeway in the wind and squat in shallow water. A turning ship
+pivots about a point a quarter of her length forward of amidships when making
+headway (aft of it with sternway), so her stern swings out of the turn — mind
+the quay when you let go. The strait runs a south-going current, strongest in
+mid-channel, and outside the harbour breakwater a weak set runs to the west:
+watch COG against heading.
 
 The world is drawn for the watch, not for show: a sky with sun and moon discs,
 drifting cloud by sea state and a dusk band while day turns to night; water
 that shoals to green-blue over the banks, with surf on the beaches and white
 horses in a rough sea; pine-covered hills; ribbed and seamed container stacks;
-and, at night, every lit light and beacon laid on the water as a reflection in
-its own colour. Fog greys out the sky, hides the stars and fades shore lights
+moving ships throwing a bow wave, a stern wake and faint Kelvin arms on the
+water shader; quays with a marked concrete apron; and, at night, every lit
+light and beacon laid on the water as a reflection in its own colour. Fog greys out the sky, hides the stars and fades shore lights
 with distance instead of tinting them.
 
 ## Architecture
@@ -228,5 +245,5 @@ supported; Lite FX reduces ocean geometry and renderer resolution.
 Simulation: `←`/`→` rudder 5° (`Shift` hard over), `X` midships, `↑`/`↓`
 telegraph, `Q`/`E` bow thruster, `H` short blast, `J` prolonged blast, `C` view
 (bridge, chase, overhead), `T` next target, `+`/`−` radar range, `[`/`]` time
-warp, `Space` pause. On the bridge, drag to look around, scroll to zoom and
+warp, `Space` pause, `F` full screen (`Esc` leaves). On the bridge, drag to look around, scroll to zoom and
 double-click to look ahead.
