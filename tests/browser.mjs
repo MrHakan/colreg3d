@@ -28,6 +28,9 @@ const ready = async (page) => {
 };
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  // Reloads boot straight back into the simulation, which has taken up to ~40 s on 2-vCPU CI
+  // runners with software WebGL; give every navigation more than the 30 s default.
+  context.setDefaultNavigationTimeout(90_000);
   context.on('request', (request) => { if (!request.url().startsWith(origin)) external.push(request.url()); });
   const page = await context.newPage();
   page.on('pageerror', (error) => errors.push(error.message));
@@ -289,9 +292,11 @@ try {
     const status = new Promise((done) => { channel.port1.onmessage = (event) => done(event.data.appVersion); });
     navigator.serviceWorker.controller.postMessage({ type: 'GET_STATUS' }, [channel.port2]); return status;
   }), '1.7.0');
-  // The reload boots straight back into the simulation. On 2-vCPU CI runners with software
-  // WebGL this whole update step has taken 17-32 s, so the load gets more than the 30 s default.
-  await Promise.all([page.waitForEvent('load', { timeout: 90_000 }), page.getByRole('button', { name: 'Reload', exact: true }).click()]);
+  // The click waits for the reload it starts, so it gets the navigation timeout too.
+  await Promise.all([
+    page.waitForEvent('load', { timeout: 90_000 }),
+    page.getByRole('button', { name: 'Reload', exact: true }).click({ timeout: 90_000 })
+  ]);
   await ready(page);
   assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).waiting), null);
   console.log('PASS: real service-worker update waits for explicit Reload');
