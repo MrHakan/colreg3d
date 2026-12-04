@@ -272,15 +272,99 @@ export const rudderRate = (L) => clamp(520 / L, 2.4, 6);
 /** Pivot point distance forward of amidships when making headway, as a fraction of L. */
 export const PIVOT_AHEAD = 0.25;
 
+/** Rate of turn (deg/s) a single right-hand screw adds going full astern: the bow cants to starboard. */
+export const PROP_WALK = 0.05;
+
+/** Sideways drift as a fraction of the wind's beam component, once the ship has settled (~20 s). */
+export const LEEWAY = 0.02;
+
+/** Shallow-water squat in metres is SQUAT_K · STW² (knots) when the water is under 1.5 draughts deep. */
+export const SQUAT_K = 0.012;
+
+/* Share of hull resistance that grows linearly with speed (the rest goes
+   with its square), so a stopped engine lets a ship coast for a long time
+   but she does come to rest. */
+const LINEAR_DRAG = 0.3;
+
+/**
+ * Handling figures for the own-ship types, after typical sea-trial data:
+ * crash stop from full ahead in ship lengths, time the engine needs at rest
+ * before it can run the other way (s), yaw time constant (s), and twin screws
+ * (no prop walk). Other types get figures scaled from their length.
+ */
+const HANDLING = Object.freeze({
+  container: { stopL: 8, tacticalL: 4.3, reversal: 20, yawTau: 22, twin: false },
+  ferry: { stopL: 5, tacticalL: 3.6, reversal: 6, yawTau: 12, twin: true },
+  coaster: { stopL: 6, tacticalL: 3.8, reversal: 10, yawTau: 10, twin: false },
+  tug: { stopL: 3, tacticalL: 2.6, reversal: 3, yawTau: 4, twin: true }
+});
+
+/** Extra hull drag in a turn at full rate: a hard-over turn bleeds speed to about 73 %. */
+const TURN_DRAG = 1.6;
+
+const thrustOf = (f) => (f * Math.abs(f) + LINEAR_DRAG * f) / (1 + LINEAR_DRAG);
+const dragOf = (u, turning = 0) => (u * Math.abs(u) * (1 + TURN_DRAG * turning) + LINEAR_DRAG * u) / (1 + LINEAR_DRAG);
+
+/** Straight-line crash stop from full ahead, in ship lengths, for a speed time scale tau. */
+function crashStopLengths(tau, h, L, V) {
+  const dt = 0.5, astern = TELEGRAPH[0].frac;
+  let u = 1, engine = 1, idle = 0, x = 0, reversed = false;
+  for (let t = 0; t < 7200 && u > 0; t += dt) {
+    if (engine === 0 && idle >= h.reversal) reversed = true;
+    const want = reversed ? astern : 0;
+    engine = Math.abs(want - engine) <= h.ramp * dt ? want : engine + Math.sign(want - engine) * h.ramp * dt;
+    idle = engine === 0 ? idle + dt : 0;
+    u += ((thrustOf(engine) - dragOf(u)) / tau) * dt;
+    x += Math.max(0, u) * V * dt;
+  }
+  return x / L;
+}
+
+export function handlingOf(spec) {
+  const { L, maxSpeedKn } = spec;
+  const base = HANDLING[spec.type] ?? {
+    stopL: clamp(L / 28, 3, 10), tacticalL: 3.8, reversal: clamp(L / 11, 3, 20), yawTau: 3 + L * 0.04, twin: false
+  };
+  const h = { ...base, ramp: clamp(25 / L, 0.1, 0.5) };   // engine load change per second (fraction of full)
+  const V = Math.max(1, maxSpeedKn) * KN;
+  /* Speed time scale tau (du/dt = (thrust − drag) / tau, u = speed / max),
+     solved so a crash stop ends stopL lengths on, as on sea trials. */
+  let lo = 5, hi = 3000;
+  for (let i = 0; i < 32; i++) {
+    const mid = (lo + hi) / 2;
+    if (crashStopLengths(mid, h, L, V) < h.stopL) lo = mid; else hi = mid;
+  }
+  h.tau = (lo + hi) / 2;
+  // Rate of turn scales with speed over length, so the turning circle is a fixed number of lengths.
+  h.rotMax = (360 / Math.PI) * V / (h.tacticalL * L);
+  return h;
+}
+
 export function createOwnShip(spec, start) {
   const telegraph = start.telegraph ?? 0;
+  const frac = telegraphEntry(telegraph).frac;
+  const speed = frac * spec.maxSpeedKn * KN;
+  const h = norm360(start.heading);
   return {
-    spec, e: start.e, n: start.n, heading: norm360(start.heading),
-    speed: telegraphEntry(telegraph).frac * spec.maxSpeedKn * KN,
+    spec, e: start.e, n: start.n, heading: h, speed,
     // helm: the ordered rudder angle; null lets callers set `rudder` directly.
-    rot: 0, telegraph, rudder: 0, helm: null, thruster: 0
+    rot: 0, telegraph, rudder: 0, helm: null, thruster: 0,
+    // engine: actual output as a telegraph fraction; it lags the order.
+    engine: frac, engineDir: Math.sign(frac), stopClock: Infinity, leeway: 0,
+    // Ground velocity beyond her own way through the water (m/s east, north):
+    // sway, leeway and current.
+    drift: [0, 0],
+    handling: handlingOf(spec),
+    // env: { current(e, n) → [east, north] m/s, windFrom (deg), windKn }
+    env: null
   };
 }
+
+/** True while the engine is still running down or waiting to restart the other way. */
+export const engineReversing = (st) => {
+  const order = telegraphEntry(st.telegraph).frac;
+  return order !== 0 && Math.sign(st.engine) !== Math.sign(order);
+};
 
 /**
  * Advances own ship by dt seconds. First-order lags give big ships their
@@ -293,25 +377,47 @@ export function createOwnShip(spec, start) {
  */
 export function stepOwnShip(st, dt) {
   const { L, maxSpeedKn } = st.spec;
+  const hd = st.handling ?? (st.handling = handlingOf(st.spec));
+  if (st.engine === undefined) {
+    st.engine = telegraphEntry(st.telegraph).frac; st.engineDir = Math.sign(st.engine);
+    st.stopClock = Infinity; st.leeway = 0;
+  }
   if (st.helm != null) {
     const order = clamp(st.helm, -RUDDER_MAX, RUDDER_MAX);
     const step = rudderRate(L) * dt;
     st.rudder += clamp(order - st.rudder, -step, step);
   }
-  const maxV = maxSpeedKn * KN;
-  const target = telegraphEntry(st.telegraph).frac * maxV;
-  const braking = target * st.speed < 0 || Math.abs(target) < Math.abs(st.speed);
-  const tau = braking ? (target * st.speed < 0 ? 15 + L * 0.25 : 30 + L * 0.45) : 20 + L * 0.3;
-  st.speed += (target - st.speed) * (1 - Math.exp(-dt / tau));
 
-  const rotMax = maxRateOfTurn(L);
-  const flow = clamp(st.speed / maxV, -0.5, 1);
+  /* Engine: follows the telegraph at its load-change rate, but to run the
+     other way it must first stop and stay stopped for the reversal time. */
+  const order = telegraphEntry(st.telegraph).frac;
+  let want = order;
+  if (want !== 0 && st.engineDir !== 0 && Math.sign(want) !== st.engineDir) {
+    if (st.engine !== 0 || st.stopClock < hd.reversal) want = 0;
+    else st.engineDir = Math.sign(want);
+  }
+  const load = hd.ramp * dt;
+  st.engine = Math.abs(want - st.engine) <= load ? want : st.engine + Math.sign(want - st.engine) * load;
+  st.stopClock = st.engine === 0 ? st.stopClock + dt : 0;
+  if (st.engine !== 0) st.engineDir = Math.sign(st.engine);
+
+  // Thrust against resistance; a hard turn adds drag, so she loses speed in it.
+  const maxV = maxSpeedKn * KN;
+  const u = st.speed / maxV;
+  const rotMax = hd.rotMax;
+  st.speed += ((thrustOf(st.engine) - dragOf(u, Math.min(1, (st.rot / rotMax) ** 2))) / hd.tau) * maxV * dt;
+
+  // The rudder works on the water flowing past it: her way, or the screw race
+  // when the engine runs ahead (a kick ahead gives steerage from rest).
+  const wash = st.engine > 0 ? 0.5 * st.engine : 0;
+  const flow = clamp(st.engine > 0 ? Math.max(u, wash) : u, -0.5, 1);
   let rotTarget = (clamp(st.rudder, -RUDDER_MAX, RUDDER_MAX) / RUDDER_MAX) * rotMax * flow * (flow < 0 ? 0.6 : 1);
   const thrusterGrip = clamp(1 - Math.abs(st.speed) / (4 * KN), 0, 1);
   rotTarget += st.thruster * clamp(110 / L, 0.2, 4) * thrusterGrip;
-  st.rot += (rotTarget - st.rot) * (1 - Math.exp(-dt / (3 + L * 0.04)));
+  // A right-hand single screw going astern walks the stern to port.
+  if (!hd.twin && st.engine < 0) rotTarget += PROP_WALK * (st.engine / TELEGRAPH[0].frac);
+  st.rot += (rotTarget - st.rot) * (1 - Math.exp(-dt / hd.yawTau));
   st.heading = norm360(st.heading + st.rot * dt);
-  st.speed *= 1 - Math.min(0.5, Math.abs(st.rot / rotMax) * 0.012 * dt);
 
   const h = st.heading * RAD;
   st.e += Math.sin(h) * st.speed * dt;
@@ -321,9 +427,56 @@ export function stepOwnShip(st, dt) {
   const way = clamp(st.speed / (2 * KN), -1, 1);
   let lateral = -way * PIVOT_AHEAD * L * st.rot * RAD;
   if (st.thruster) lateral += st.thruster * 0.3 * thrusterGrip * clamp(60 / L, 0.15, 1);
-  st.e += Math.cos(h) * lateral * dt;
-  st.n -= Math.sin(h) * lateral * dt;
+
+  // Wind pushes her sideways (leeway, settling over ~20 s); current sets her bodily.
+  const env = st.env;
+  if (env) {
+    if (env.windKn) {
+      const to = (env.windFrom + 180) * RAD;
+      const beam = (Math.sin(to) * Math.cos(h) - Math.cos(to) * Math.sin(h)) * env.windKn * KN;
+      st.leeway += (LEEWAY * beam - st.leeway) * (1 - Math.exp(-dt / 20));
+      lateral += st.leeway;
+    }
+  }
+  const set = env?.current?.(st.e, st.n) ?? [0, 0];
+  const drift = st.drift ?? (st.drift = [0, 0]);
+  drift[0] = Math.cos(h) * lateral + set[0];
+  drift[1] = -Math.sin(h) * lateral + set[1];
+  st.e += drift[0] * dt;
+  st.n += drift[1] * dt;
   return st;
+}
+
+/** Velocity over the ground [east, north] in m/s: way through the water plus drift. */
+export function groundVelocity(s) {
+  const h = s.heading * RAD;
+  return [Math.sin(h) * s.speed + (s.drift?.[0] ?? 0), Math.cos(h) * s.speed + (s.drift?.[1] ?? 0)];
+}
+
+/** Course and speed over the ground: [COG in degrees, SOG in m/s]. */
+export function overGround(s) {
+  const [ve, vn] = groundVelocity(s);
+  return [norm360(Math.atan2(ve, vn) / RAD), Math.hypot(ve, vn)];
+}
+
+/**
+ * Under-keel clearance at the shallowest of the hull's bow, stern, sides and
+ * middle: depth − draught − squat. `depthAt(e, n)` is the seabed height
+ * (negative under water). Squat follows SQUAT_K·STW² in water under 1.5
+ * draughts deep and fades out by 4 draughts.
+ */
+export function underKeel(ship, depthAt) {
+  const { bow, stern } = footprint(ship);
+  const h = ship.heading * RAD;
+  const half = ship.spec.B * 0.45;
+  const side = [Math.cos(h) * half, -Math.sin(h) * half];
+  const pts = [bow, stern, [ship.e, ship.n], [ship.e + side[0], ship.n + side[1]], [ship.e - side[0], ship.n - side[1]]];
+  let depth = Infinity;
+  for (const p of pts) depth = Math.min(depth, -depthAt(p[0], p[1]));
+  const T = ship.spec.T;
+  const stw = ship.speed / KN;
+  const squat = SQUAT_K * stw * stw * (1 - smooth(1.5, 4, depth / T));
+  return { depth, squat, ukc: depth - T - squat };
 }
 
 /* ── Geometry helpers ──────────────────────────────────────────────────── */
@@ -560,6 +713,14 @@ export const SCENARIOS = Object.freeze({
     start: (spec) => ({ e: STRAIT.centre(-8400) + 380, n: -8400, heading: 0, telegraph: spec.L > 60 ? 3 : 2 }),
     isLand: (e, n) => straitLand(e, n) > 0,
     heightAt: (e, n) => shoreHeight(straitLand(e, n), e, n),
+    /** Surface current setting south down the channel: 1 kn mid-stream, slacker by the banks. */
+    current(e, n) {
+      const off = Math.abs(e - STRAIT.centre(n)) / STRAIT.halfWidth(n);
+      if (off >= 1) return [0, 0];
+      const slope = (STRAIT.centre(n + 50) - STRAIT.centre(n - 50)) / 100;
+      const k = -(0.35 + 0.65 * (1 - off * off)) * KN / Math.hypot(slope, 1);
+      return [k * slope, k];
+    },
     terrain: { e0: -9000, e1: 9000, n0: -9600, n1: 9600, step: 150 },
     progress: (own) => clamp((own.n + 8400) / (STRAIT.exitN + 8400), 0, 1),
     done: (own) => own.n > STRAIT.exitN,
@@ -688,7 +849,9 @@ export const SCENARIOS = Object.freeze({
       const portH = d < 460 ? 3 : 3 + (d - 460) * 0.06 + Math.max(0, valueNoise(e / 700, n / 700) * 40 + 15) * smooth(460, 1000, d);
       return port * portH + (1 - port) * shoreHeight(d, e, n, 0.8);
     },
-    /** Water depth for the sea's colour: the port basin is dredged to 16 m. */
+    /** Slack inside the breakwaters; a 0.4 kn westerly set builds outside them. */
+    current: (e, n) => [-0.4 * KN * smooth(-700, -1100, n), 0],
+    /** Water depth for the sea's colour and the keel: the port basin is dredged to 16 m. */
     seabedAt(e, n) {
       const d = n - HARBOUR.coastN(e);
       if (d > 0) return this.heightAt(e, n);
@@ -965,12 +1128,16 @@ function spawnTow(ctx, add, route, index, routeKey, speedKn) {
   return tug;
 }
 
-/** Closest point of approach between two vessels, from their current motion. */
+/**
+ * Closest point of approach between two vessels, from their current motion.
+ * Uses velocity over the ground where a vessel tracks it (own ship, with
+ * current and leeway); traffic holds its lanes over the ground.
+ */
 export function closestApproach(a, b) {
-  const ha = a.heading * RAD, hb = b.heading * RAD;
   const pe = b.e - a.e, pn = b.n - a.n;
-  const ve = Math.sin(hb) * b.speed - Math.sin(ha) * a.speed;
-  const vn = Math.cos(hb) * b.speed - Math.cos(ha) * a.speed;
+  const va = groundVelocity(a), vb = groundVelocity(b);
+  const ve = vb[0] - va[0];
+  const vn = vb[1] - va[1];
   const v2 = ve * ve + vn * vn;
   const tcpa = v2 > 1e-6 ? -(pe * ve + pn * vn) / v2 : 0;
   const t = Math.max(0, tcpa);

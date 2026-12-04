@@ -6,7 +6,7 @@ import { STARBOARD_X } from '../js/navigation.js';
 import {
   KN, SHIP_TYPES, OWN_SHIPS, STATUSES, SCENARIOS, SCENARIO_IDS, mulberry32, makeShipSpec, colregEntryId,
   mountLights, lightRangeNm, parseCharacter, characterOn, createOwnShip, stepOwnShip, assessTarget,
-  rudderRate, PIVOT_AHEAD,
+  rudderRate, PIVOT_AHEAD, handlingOf, engineReversing, underKeel, overGround, LEEWAY, SQUAT_K, NM, STRAIT,
   createTraffic, shipsCollide, groundingPoints, closestApproach, distance
 } from '../js/sim-core.js';
 import { buildShip, createShipMaterials, DESIGN_TYPES } from '../js/ship-models.js';
@@ -230,6 +230,117 @@ test('own-ship model: a turning ship pivots forward of amidships and her stern s
   assert.ok(Math.hypot(tug.e - e0, tug.n - n0) < 1e-6, 'no sway without way on');
 });
 
+/** Own ship of a type as the simulator builds her, running at full sea speed. */
+const atFullSpeed = (type, L, heading = 0) => {
+  const spec = makeShipSpec(type, mulberry32(1), { L });
+  const own = createOwnShip(spec, { e: 0, n: 0, heading, telegraph: 4 });
+  own.speed = spec.maxSpeedKn * KN;
+  return own;
+};
+const run = (own, seconds, dt = 0.25) => { for (let t = 0; t < seconds; t += dt) stepOwnShip(own, dt); return own; };
+
+test('own-ship model: crash stops, engine reversal and prop walk match trial figures', () => {
+  const trials = { container: [220, 8, 20], ferry: [140, 5, 6], coaster: [95, 6, 10], tug: [32, 3, 3] };
+  for (const [type, [L, stopL, reversal]] of Object.entries(trials)) {
+    const own = atFullSpeed(type, L);
+    assert.equal(own.handling.reversal, reversal);
+    own.telegraph = -3;
+    let t = 0, firstAstern = null;
+    while (own.speed > 0 && t < 3600) {
+      stepOwnShip(own, 0.25); t += 0.25;
+      if (firstAstern === null && own.engine < 0) firstAstern = t;
+      if (firstAstern === null) assert.ok(engineReversing(own), `${type}: shows the engine reversing until it runs astern`);
+    }
+    assert.ok(firstAstern >= reversal, `${type}: astern only after stopping and the ${reversal} s reversal (${firstAstern} s)`);
+    const crash = Math.hypot(own.e, own.n) / L;
+    assert.ok(Math.abs(crash - stopL) <= stopL * 0.2, `${type}: crash stop in ${crash.toFixed(1)} L (trial ${stopL} L)`);
+    const swing = own.heading > 180 ? own.heading - 360 : own.heading;
+    if (own.handling.twin) assert.ok(Math.abs(swing) < 0.5, `${type}: twin screws stop straight (${swing.toFixed(1)}°)`);
+    else assert.ok(swing > 1 && swing < 90, `${type}: a right-hand screw cants the bow to starboard going astern (${swing.toFixed(1)}°)`);
+
+    // Stopping the engine instead carries her much further.
+    const free = atFullSpeed(type, L);
+    free.telegraph = 0;
+    t = 0;
+    while (free.speed > 0.5 * KN && t < 7200) { stepOwnShip(free, 0.25); t += 0.25; }
+    assert.ok(Math.hypot(free.e, free.n) / L > crash * 1.5, `${type}: STOP carries her further than a crash stop`);
+  }
+
+  // Back to ahead after a stop needs no reversal: the engine was never turned.
+  const own = atFullSpeed('container', 220);
+  own.telegraph = 0; run(own, 30);
+  assert.equal(own.engine, 0);
+  own.telegraph = 2; run(own, 2);
+  assert.ok(own.engine > 0, 'restarts ahead at once');
+  // A ship long stopped can go astern at once too.
+  own.telegraph = 0; run(own, 60);
+  own.telegraph = -1; run(own, 2);
+  assert.ok(own.engine < 0, 'starts astern at once after a long stop');
+});
+
+test('own-ship model: turning circles and speed loss match trial figures', () => {
+  const trials = { container: [220, 4.3], ferry: [140, 3.6], coaster: [95, 3.8], tug: [32, 2.6] };
+  for (const [type, [L, tacticalL]] of Object.entries(trials)) {
+    const turn = (side) => {
+      const own = atFullSpeed(type, L);
+      const v0 = own.speed;
+      own.helm = 35 * side;
+      let t = 0, tactical = null, slowest = Infinity;
+      while (t < 3600 && tactical === null) {
+        stepOwnShip(own, 0.25); t += 0.25;
+        const turned = side > 0 ? own.heading : 360 - own.heading;
+        if (turned > 90 && turned < 270) slowest = Math.min(slowest, own.speed);
+        if (turned >= 180 && turned < 270) tactical = Math.abs(own.e) / L;
+      }
+      return { tactical, loss: slowest / v0 };
+    };
+    const stbd = turn(1), port = turn(-1);
+    assert.ok(Math.abs(stbd.tactical - tacticalL) <= tacticalL * 0.15, `${type}: tactical diameter ${stbd.tactical.toFixed(2)} L (trial ${tacticalL} L)`);
+    assert.ok(Math.abs(stbd.tactical - port.tactical) <= stbd.tactical * 0.15, `${type}: turns alike to port and starboard`);
+    assert.ok(stbd.loss > 0.65 && stbd.loss < 0.8, `${type}: keeps ${(stbd.loss * 100).toFixed(0)} % of her speed in a hard turn`);
+  }
+});
+
+test('own-ship model: current sets her, wind gives leeway, shallow water squats her', () => {
+  // Stopped mid-stream in the strait she drifts half a mile south in 30 minutes.
+  const spec = makeShipSpec('container', mulberry32(1), { L: 220 });
+  const own = createOwnShip(spec, { e: STRAIT.centre(-2000), n: -2000, heading: 0, telegraph: 0 });
+  own.speed = 0;
+  own.env = { current: SCENARIOS.strait.current };
+  run(own, 1800);
+  const drift = Math.hypot(own.e - STRAIT.centre(-2000), own.n + 2000) / NM;
+  assert.ok(Math.abs(drift - 0.5) < 0.05, `drifts ${drift.toFixed(2)} NM in 30 min`);
+  const [set] = overGround(own);
+  assert.ok(set > 135 && set < 225, `the current sets her south (${set.toFixed(0)}°)`);
+  assert.deepEqual(SCENARIOS.strait.current(STRAIT.centre(0) + STRAIT.halfWidth(0) + 50, 0), [0, 0], 'no current on land');
+
+  // A beam wind of 25 kn makes about half a knot of leeway once she settles.
+  const ship = atFullSpeed('container', 220);
+  ship.env = { windFrom: 270, windKn: 25 };
+  run(ship, 120);
+  assert.ok(Math.abs(ship.drift[0] / KN - LEEWAY * 25) < LEEWAY * 25 * 0.15, `leeway ${(ship.drift[0] / KN).toFixed(2)} kn to leeward`);
+  const [cog] = overGround(ship);
+  assert.ok(cog > 0.5 && cog < 5, `she makes good a course to leeward of her heading (${cog.toFixed(1)}°)`);
+
+  // The CPA follows her over the ground: drifting onto a buoy-like target.
+  const drifting = createOwnShip(spec, { e: 0, n: 0, heading: 0, telegraph: 0 });
+  drifting.speed = 0; drifting.drift = [1, 0];
+  const { cpa, tcpa } = closestApproach(drifting, { e: 1000, n: 0, heading: 90, speed: 0 });
+  assert.ok(cpa < 1 && Math.abs(tcpa - 1000) < 1, 'CPA uses the drift');
+
+  // Squat and under-keel clearance over a flat 12 m bottom.
+  const flat = (depth) => () => -depth;
+  const box = atFullSpeed('container', 220);
+  box.speed = 10 * KN;
+  const shallow = underKeel(box, flat(12));
+  assert.ok(Math.abs(shallow.squat - SQUAT_K * 100) < 1e-9, `squat ${shallow.squat.toFixed(2)} m at 10 kn`);
+  assert.ok(shallow.ukc < 1 && shallow.ukc > 0, `UKC ${shallow.ukc.toFixed(2)} m: warn, not yet aground`);
+  box.speed = 0;
+  assert.ok(underKeel(box, flat(12)).ukc > 2, 'stopped, no squat');
+  box.speed = 10 * KN;
+  assert.ok(underKeel(box, flat(60)).squat < 1e-9, 'no squat in deep water');
+});
+
 test('target assessment applies Rules 13–19 and the Rule 18 hierarchy', () => {
   const spec = makeShipSpec('container', mulberry32(1), { L: 200 });
   const own = { e: 0, n: 0, heading: 0, speed: 12 * KN, spec };
@@ -270,6 +381,8 @@ test('scenarios start own ship afloat with room around her', () => {
       const spec = makeShipSpec(choice.type, mulberry32(5), { L: choice.L });
       const own = createOwnShip(spec, scenario.start(spec));
       assert.deepEqual(groundingPoints(own, scenario.isLand), [], `${id}/${key} starts afloat`);
+      const depthAt = (e, n) => (scenario.seabedAt ?? scenario.heightAt).call(scenario, e, n);
+      assert.ok(underKeel(own, depthAt).ukc > 2, `${id}/${key} starts with water under her keel`);
       assert.equal(scenario.done(own), false);
       assert.ok(scenario.progress(own) < 0.05);
       const traffic = createTraffic(scenario, { seed: 4, density: 'heavy', own });

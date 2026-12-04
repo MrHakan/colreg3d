@@ -19,6 +19,7 @@
 import {
   SCENARIOS, OWN_SHIPS, KN, NM, mulberry32, makeShipSpec, createOwnShip, stepOwnShip, createTraffic,
   assessTarget, closestApproach, shipsCollide, groundingPoints, mountLights, lightRangeNm, telegraphEntry,
+  underKeel, overGround, engineReversing,
   colregEntryId, RUDDER_MAX, distance
 } from './sim-core.js';
 import { createShipMaterials, buildShip } from './ship-models.js';
@@ -47,9 +48,9 @@ export const VISIBILITY = Object.freeze({
   fog: { label: 'Fog — about 0.3 nm', fogNear: 30, fogFar: 750, visual: 560, restricted: true, haze: 1 }
 });
 export const SEA_STATES = Object.freeze({
-  calm: { label: 'Calm', chop: 0.35, clouds: 0.2 },
-  moderate: { label: 'Moderate', chop: 1, clouds: 0.45 },
-  rough: { label: 'Rough', chop: 2, clouds: 0.8 }
+  calm: { label: 'Calm', chop: 0.35, clouds: 0.2, windKn: 6 },
+  moderate: { label: 'Moderate', chop: 1, clouds: 0.45, windKn: 16 },
+  rough: { label: 'Rough', chop: 2, clouds: 0.8, windKn: 28 }
 });
 export const DENSITIES = Object.freeze(['light', 'moderate', 'heavy']);
 export const VOYAGE_DEFAULTS = Object.freeze({ scenario: 'strait', ship: 'container', density: 'moderate', visibility: 'clear', sea: 'moderate' });
@@ -364,8 +365,12 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       vis: VISIBILITY[settings.visibility], sea: SEA_STATES[settings.sea],
       stats: { distance: 0, closest: Infinity, closestName: '', alerts: new Map() },
       active: new Map(), log: [], alerts: [], warnClock: 0, panelClock: 0, radarClock: 0, landClock: 0, hudClock: 0,
-      label: `${scenario.label} · ${shipDef.label}`, ownKey: settings.ship, density: settings.density
+      label: `${scenario.label} · ${shipDef.label}`, ownKey: settings.ship, density: settings.density,
+      depthAt: (e, n) => (scenario.seabedAt ?? scenario.heightAt).call(scenario, e, n), ukc: null
     };
+    session.stats.minUkc = Infinity;
+    // The wind keeps one direction for the voyage (to the nearest 10°); the sea state sets its strength.
+    own.env = { current: scenario.current ?? null, windFrom: Math.round(mulberry32(seed ^ 0x3d1)() * 36) * 10 % 360, windKn: 0 };
     session.ownVisual = createVisual(own, true);
     look.yaw = 0; look.pitch = -1.5;
     applyConditions();
@@ -384,6 +389,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     if (!session) return;
     session.vis = VISIBILITY[settings.visibility];
     session.sea = SEA_STATES[settings.sea];
+    if (session.own.env) session.own.env.windKn = session.sea.windKn ?? 0;
     if (active) {
       scene.setFog(session.vis.fogNear, session.vis.fogFar);
       scene.setSeaState(session.sea.chop);
@@ -426,6 +432,13 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     const aground = groundingPoints(own, scenario.isLand);
     if (aground.length) {
       finish('grounding', `Aground — ${aground.join(' and ')} on the ${scenario.id === 'harbour' ? 'shore or breakwater' : 'shore'}.`);
+      return;
+    }
+    const keel = underKeel(own, session.depthAt);
+    session.ukc = keel;
+    stats.minUkc = Math.min(stats.minUkc, keel.ukc);
+    if (keel.ukc <= 0) {
+      finish('grounding', `Touched bottom in ${keel.depth.toFixed(1)} m of water: draught ${own.spec.T} m${keel.squat >= 0.1 ? `, squat ${keel.squat.toFixed(1)} m` : ''}.`);
       return;
     }
     if (!session.completed && scenario.done(own)) {
@@ -744,6 +757,11 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   function scenarioWarnings() {
     const list = session.scenario.warnings(session.own) ?? [];
     session.scenarioAlerts = list.map((w) => ({ id: `sc:${w.id}`, level: 1, rule: w.rule, text: w.text }));
+    const keel = session.ukc;
+    if (keel && keel.ukc < 1) {
+      const squat = keel.squat >= 0.1 ? ` (squat ${keel.squat.toFixed(1)} m)` : '';
+      session.scenarioAlerts.push({ id: 'ukc', level: 2, rule: 'Rule 6(a)(vi)', text: `Shallow water: ${Math.max(0, keel.ukc).toFixed(1)} m under the keel${squat} — slow down or stand off.` });
+    }
   }
 
   /* ── HUD ───────────────────────────────────────────────────────────── */
@@ -1098,6 +1116,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
         ['Time on passage', formatClock(session.time)],
         ['Distance run', `${fmtNm(stats.distance)} nm`],
         ['Closest approach', Number.isFinite(stats.closest) ? `${Math.round(stats.closest)} m (centres) — ${stats.closestName}` : '—'],
+        ['Least under-keel clearance', Number.isFinite(stats.minUkc) ? `${Math.max(0, stats.minUkc).toFixed(1)} m` : '—'],
         ['Rule prompts', stats.alerts.size ? [...stats.alerts].map(([rule, n]) => `${rule} ×${n}`).join(', ') : 'none']
       ];
       dl.replaceChildren(...rows.map(([k, val]) => {
