@@ -197,6 +197,30 @@ try {
     for (let i = 1; i < pixels.length; i += 4) if (pixels[i] > 60) lit++;
     return lit;
   }) > 500, 'radar draws');
+  // Encounter debrief: one card per contact that posed a risk of collision.
+  const debrief = await page.evaluate(() => {
+    const v = __COLREG__.voyage, s = v.session;
+    v.advance(900);
+    if (!s.result) {
+      const other = s.traffic.ships.find((ship) => !ship.towedBy && ship.status !== 'moored');
+      Object.assign(s.own, { e: other.e, n: other.n });
+      v.advance(1);
+    }
+    const box = document.getElementById('voy-debrief');
+    return {
+      result: s.result?.kind ?? null, shown: !box.hidden, rows: v.encounters(),
+      cards: document.querySelectorAll('#voy-debrief-encounters .voy-enc').length,
+      none: document.getElementById('voy-debrief-none').hidden,
+      facts: [...document.querySelectorAll('#voy-debrief-encounters .voy-enc__fact dt')].slice(0, 4).map((dt) => dt.textContent)
+    };
+  });
+  assert.ok(debrief.result && debrief.shown, `debrief shown ${JSON.stringify(debrief.result)}`);
+  assert.equal(debrief.cards, Math.min(8, debrief.rows.length));
+  assert.equal(debrief.none, debrief.rows.length > 0);
+  if (debrief.rows.length) {
+    assert.deepEqual(debrief.facts, ['Risk seen', 'Your order', 'Ship answered', debrief.rows[0].passed ? 'Passed' : 'Closest so far']);
+    assert.ok(debrief.rows.every((row) => /^Rule /.test(row.rule) && row.passing >= 0 && Number.isFinite(row.cpa0)));
+  }
   await page.evaluate(() => __COLREG__.voyage.start({ scenario: 'strait', ship: 'container', visibility: 'fog', seed: 5 }));
   assert.equal(await page.evaluate(() => __COLREG__.voyage.settings.visibility), 'fog');
   await page.waitForFunction(() => [...document.querySelectorAll('.voy-alert')].some((alert) => /Rule (6|19)/.test(alert.textContent)));

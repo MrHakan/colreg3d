@@ -281,6 +281,15 @@ export const LEEWAY = 0.02;
 /** Shallow-water squat in metres is SQUAT_K · STW² (knots) when the water is under 1.5 draughts deep. */
 export const SQUAT_K = 0.012;
 
+/**
+ * Bank effect at 10 knots through the water with a bank right alongside:
+ * the stern is drawn towards it (m/s of sway) and the bow sheers away from
+ * it (deg/s of yaw). Both go with the square of the speed and fade out two
+ * beams off the ship's side.
+ */
+export const BANK_SUCTION = 0.10;
+export const BANK_SHEER = 0.08;
+
 /* Share of hull resistance that grows linearly with speed (the rest goes
    with its square), so a stopped engine lets a ship coast for a long time
    but she does come to rest. */
@@ -417,6 +426,17 @@ export function stepOwnShip(st, dt) {
   rotTarget += st.thruster * clamp(110 / L, 0.2, 4) * thrusterGrip;
   // A right-hand single screw going astern walks the stern to port.
   if (!hd.twin && st.engine < 0) rotTarget += PROP_WALK * (st.engine / TELEGRAPH[0].frac);
+  // Bank effect: with a bank or shoal closer on one side, the stern is drawn
+  // towards it and the bow sheers away. Only with headway; negligible slow.
+  let bankSway = 0;
+  st.bank = 0;
+  if (st.env?.depthAt && st.speed > 0.5 * KN) {
+    const near = bankProximity(st, st.env.depthAt);
+    const v2 = (st.speed / (10 * KN)) ** 2;
+    st.bank = near.stbd - near.port;   // + = the nearer bank is to starboard
+    rotTarget -= st.bank * BANK_SHEER * v2;
+    bankSway = st.bank * BANK_SUCTION * v2;
+  }
   st.rot += (rotTarget - st.rot) * (1 - Math.exp(-dt / hd.yawTau));
   st.heading = norm360(st.heading + st.rot * dt);
 
@@ -426,7 +446,7 @@ export function stepOwnShip(st, dt) {
   // Sway that puts the pivot point PIVOT_AHEAD·L forward (aft with sternway):
   // positive to starboard. Fades through zero speed, where thrusters rule.
   const way = clamp(st.speed / (2 * KN), -1, 1);
-  let lateral = -way * PIVOT_AHEAD * L * st.rot * RAD;
+  let lateral = -way * PIVOT_AHEAD * L * st.rot * RAD + bankSway;
   if (st.thruster) lateral += st.thruster * 0.3 * thrusterGrip * clamp(60 / L, 0.15, 1);
 
   // Wind pushes her sideways (leeway, settling over ~20 s); current sets her bodily.
@@ -478,6 +498,54 @@ export function underKeel(ship, depthAt) {
   const stw = ship.speed / KN;
   const squat = SQUAT_K * stw * stw * (1 - smooth(1.5, 4, depth / T));
   return { depth, squat, ukc: depth - T - squat };
+}
+
+/**
+ * How close the nearest bank is on each side: 1 right alongside, falling to
+ * 0 two beams off the ship's side (or with no bank that close). A bank is
+ * water shallower than 1.2 draughts, or land; it is looked for abeam of
+ * amidships and of the quarter, where the suction acts. `depthAt(e, n)` is
+ * the seabed height (negative under water).
+ * @returns {{port: number, stbd: number}}
+ */
+export function bankProximity(ship, depthAt) {
+  const { B, T, L } = ship.spec;
+  const h = ship.heading * RAD;
+  const fwd = [Math.sin(h), Math.cos(h)], stbd = [Math.cos(h), -Math.sin(h)];
+  const shoal = (e, n) => -depthAt(e, n) < 1.2 * T;
+  const reach = 2 * B, stepOut = B / 2;
+  const out = { port: 0, stbd: 0 };
+  for (const side of [1, -1]) {
+    let nearest = reach;
+    for (const along of [0, -0.3 * L]) {
+      const e0 = ship.e + fwd[0] * along, n0 = ship.n + fwd[1] * along;
+      const at = (d) => {
+        const off = side * (B / 2 + d);
+        return shoal(e0 + stbd[0] * off, n0 + stbd[1] * off);
+      };
+      // Walk out from the side, then narrow the first shoal step down.
+      let lo = -1, hi = -1;
+      for (let d = 0; d < nearest; d += stepOut) {
+        if (at(d)) { hi = d; lo = Math.max(0, d - stepOut); break; }
+      }
+      if (hi < 0) continue;
+      if (hi > 0) {
+        for (let i = 0; i < 4; i++) {
+          const mid = (lo + hi) / 2;
+          if (at(mid)) hi = mid; else lo = mid;
+        }
+      }
+      nearest = Math.min(nearest, hi);
+    }
+    out[side > 0 ? 'stbd' : 'port'] = clamp(1 - nearest / reach, 0, 1);
+  }
+  return out;
+}
+
+/** Least distance between two hulls (centreline segments less half beams), in metres. */
+export function hullClearance(a, b) {
+  const fa = footprint(a), fb = footprint(b);
+  return Math.max(0, segmentDistance(fa.stern, fa.bow, fb.stern, fb.bow) - (a.spec.B + b.spec.B) / 2);
 }
 
 /* ── Geometry helpers ──────────────────────────────────────────────────── */
@@ -537,8 +605,10 @@ const RULE18_PHRASE = {
  * Classifies a target from own ship's bridge: the Rules 13–15 geometry from
  * encounter.js, then the Rule 18 responsibilities that override crossing and
  * head-on (but never overtaking), and special cases for anchored vessels.
- * @param {{narrow?: boolean, visualRange?: number, riskCpa?: number}} ctx narrow channel or
- *   traffic lane (Rules 9/10); beyond `visualRange` metres a target is not in sight (Rule 19)
+ * @param {{narrow?: boolean, visualRange?: number, riskCpa?: number, overtaking?: Map}} ctx narrow
+ *   channel or traffic lane (Rules 9/10); beyond `visualRange` metres a target is not in sight
+ *   (Rule 19); `overtaking` maps target ids to 'own' or 'target' while an overtaking that began
+ *   earlier is not yet past and clear (Rule 13(d))
  */
 export function assessTarget(own, target, ctx = {}) {
   const range = Math.max(1, distance(own, target));
@@ -564,6 +634,24 @@ export function assessTarget(own, target, ctx = {}) {
     };
   }
   if (ctx.visualRange && range > ctx.visualRange) return rule19(out, verdict, ctx);
+  // Rule 13(d): once overtaking, always overtaking until finally past and
+  // clear; a later change of bearing does not turn it into a crossing.
+  const overtook = ctx.overtaking?.get?.(target.id);
+  const nowOvertaking = verdict.rule.startsWith('Rule 13');
+  if (overtook === 'own' && !(nowOvertaking && verdict.ownRole === 'giveway')) {
+    return {
+      ...out, rule: 'Rule 13(d)', situation: 'Overtaking — not yet past and clear',
+      ownRole: 'giveway', targetRole: 'standon', doubt: false,
+      action: 'You came up as the overtaking vessel. A later change of bearing does not make this a crossing: keep out of her way until you are finally past and clear (Rule 13(d)).'
+    };
+  }
+  if (overtook === 'target' && !(nowOvertaking && verdict.ownRole === 'standon')) {
+    return {
+      ...out, rule: 'Rule 13(d)', situation: 'Being overtaken — she is not yet past and clear',
+      ownRole: 'standon', targetRole: 'giveway', doubt: false,
+      action: 'She came up as the overtaking vessel and stays the give-way vessel until finally past and clear (Rule 13(d)). Keep your course and speed (Rule 17(a)(i)) and watch her closely.'
+    };
+  }
   if (!verdict.closing) return out;
   if (verdict.rule.startsWith('Rule 13') && verdict.ownRole === 'giveway') {
     if (status.precedence > 1) {

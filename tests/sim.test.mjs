@@ -7,8 +7,10 @@ import {
   KN, SHIP_TYPES, OWN_SHIPS, STATUSES, SCENARIOS, SCENARIO_IDS, mulberry32, makeShipSpec, colregEntryId,
   mountLights, lightRangeNm, parseCharacter, characterOn, createOwnShip, stepOwnShip, assessTarget,
   rudderRate, PIVOT_AHEAD, handlingOf, engineReversing, underKeel, overGround, LEEWAY, SQUAT_K, NM, STRAIT,
-  createTraffic, shipsCollide, groundingPoints, closestApproach, distance
+  createTraffic, shipsCollide, groundingPoints, closestApproach, distance, bankProximity, hullClearance,
+  BANK_SUCTION, BANK_SHEER
 } from '../js/sim-core.js';
+import { createEncounterLog, noteOrders, trackEncounters, summariseEncounters } from '../js/debrief.js';
 import { buildShip, createShipMaterials, DESIGN_TYPES } from '../js/ship-models.js';
 import { buildWorld } from '../js/sim-world.js';
 import { sanitiseVoyagePrefs, formatClock, VOYAGE_DEFAULTS, VISIBILITY } from '../js/voyage.js';
@@ -569,4 +571,128 @@ test('simulation preferences survive corrupt storage', () => {
   assert.deepEqual(prefs.voyage, { ...VOYAGE_DEFAULTS, scenario: 'open' });
   assert.equal(formatClock(3725.9), '01:02:05');
   assert.equal(formatClock(-4), '00:00:00');
+});
+
+/* ── Bank effect, Rule 13(d) memory and the encounter debrief ─────────── */
+
+const bigShip = (kn, depthAt) => {
+  const spec = makeShipSpec('container', mulberry32(3), { L: 300 });
+  const st = createOwnShip(spec, { e: 0, n: 0, heading: 0, telegraph: 3 });
+  st.speed = kn * KN;
+  st.helm = 0;
+  st.env = depthAt ? { depthAt, windKn: 0 } : null;
+  return st;
+};
+
+test('bank effect draws the stern to the near bank and sheers the bow away', () => {
+  assert.ok(BANK_SUCTION > 0 && BANK_SHEER > 0);
+  const B = bigShip(0).spec.B;
+  const stbdBank = (e) => (e > B / 2 + 20 ? -4 : -40);
+  const portBank = (e) => (e < -(B / 2 + 20) ? -4 : -40);
+  const run = (kn, depthAt) => {
+    const st = bigShip(kn, depthAt);
+    for (let i = 0; i < 240; i++) stepOwnShip(st, 0.25);
+    return st;
+  };
+  const near = bankProximity(bigShip(10), stbdBank);
+  assert.ok(near.stbd > 0.6 && near.port === 0, JSON.stringify(near));
+  assert.deepEqual(bankProximity(bigShip(10), () => -40), { port: 0, stbd: 0 });
+
+  const s10 = run(10, stbdBank), p10 = run(10, portBank), s5 = run(5, stbdBank);
+  assert.ok(s10.bank > 0.6 && p10.bank < -0.6);
+  // Stern drawn to starboard, bow sheering to port; mirrored for a port bank.
+  assert.ok(s10.e > 1 && s10.heading > 350 && s10.heading < 359.5, `e ${s10.e} hdg ${s10.heading}`);
+  assert.ok(p10.e < -1 && p10.heading > 0.5 && p10.heading < 10, `e ${p10.e} hdg ${p10.heading}`);
+  // Grows with the square of the speed.
+  assert.ok(angleDiff(s10.heading) > 2.5 * angleDiff(s5.heading));
+  // Centred between two banks it cancels; deep water does nothing.
+  const both = run(10, (e) => (Math.abs(e) > B / 2 + 20 ? -4 : -40));
+  assert.ok(Math.abs(both.e) < 1e-6 && Math.abs(angleDiff(both.heading)) < 1e-6);
+  const deep = run(10, () => -40);
+  assert.equal(deep.heading, 0);
+  // No headway, no bank effect.
+  const stopped = bigShip(0, stbdBank);
+  stopped.telegraph = 0;
+  stepOwnShip(stopped, 0.25);
+  assert.equal(stopped.bank, 0);
+
+  function angleDiff(h) { return Math.abs(((h + 540) % 360) - 180); }
+});
+
+test('Rule 13(d): an overtaking stays an overtaking until finally past and clear', () => {
+  const own = bigShip(16);
+  const spec = makeShipSpec('bulk', mulberry32(9), { L: 200 });
+  // Coming up from 30° abaft her starboard beam: we are overtaking.
+  const tgt = { id: 4, spec, status: 'underway', e: -400, n: 1200, heading: 330, speed: 10 * KN, drift: [0, 0] };
+  const first = assessTarget(own, tgt, {});
+  assert.equal(first.rule, 'Rule 13(a)');
+  assert.equal(first.ownRole, 'giveway');
+  // Later the bearing broadens forward of her beam; without the memory this
+  // reads as a crossing, with it we stay the give-way overtaking vessel.
+  const later = { ...tgt, heading: 255 };
+  const fresh = assessTarget(own, later, {});
+  assert.notEqual(fresh.rule, 'Rule 13(a)');
+  const memo = new Map([[tgt.id, 'own']]);
+  const kept = assessTarget(own, later, { overtaking: memo });
+  assert.equal(kept.rule, 'Rule 13(d)');
+  assert.equal(kept.ownRole, 'giveway');
+  assert.equal(kept.targetRole, 'standon');
+  // And when she is the one that came up from astern, she stays give-way.
+  const theirs = assessTarget(own, later, { overtaking: new Map([[tgt.id, 'target']]) });
+  assert.equal(theirs.ownRole, 'standon');
+  // Restricted visibility: Rule 19 still governs vessels not in sight.
+  assert.equal(assessTarget(own, later, { overtaking: memo, visualRange: 500 }).rule, 'Rule 19');
+});
+
+/** Own ship crossing a give-way situation; turns to starboard at `actAt` seconds. */
+function crossingVoyage(actAt) {
+  const own = bigShip(12);
+  for (let i = 0; i < 400; i++) stepOwnShip(own, 0.25);
+  Object.assign(own, { e: 0, n: 0, heading: 0, rot: 0 });
+  const V1 = own.speed, V2 = 14 * KN, T0 = 900;
+  const spec = makeShipSpec('bulk', mulberry32(9), { L: 200 });
+  const tgt = { id: 7, spec, status: 'underway', e: V2 * T0, n: V1 * T0, heading: 270, speed: V2, drift: [0, 0] };
+  const log = createEncounterLog();
+  let time = 0, clock = 0, done = false;
+  for (let i = 0; i < 4 * 1500; i++) {
+    if (time >= actAt && !done && own.helm === 0) own.helm = 20;
+    if (own.helm === 20 && own.heading > 40 && own.heading < 180) { own.helm = 0; done = true; }
+    noteOrders(log, own, time);
+    stepOwnShip(own, 0.25);
+    tgt.e -= V2 * 0.25;
+    time += 0.25;
+    clock += 0.25;
+    if (clock >= 1) { clock = 0; trackEncounters(log, own, [tgt], time, { riskCpa: 926 }); }
+  }
+  return summariseEncounters(log);
+}
+
+test('encounter debrief records risk, the order, the ship answering and the passing distance', () => {
+  const early = crossingVoyage(60), late = crossingVoyage(720);
+  assert.equal(early.length, 1);
+  const [e] = early, [l] = late;
+  for (const r of [e, l]) {
+    assert.equal(r.rule, 'Rule 15');
+    assert.equal(r.role, 'giveway');
+    assert.ok(r.cpa0 < 100 && r.tcpa0 > 600, `cpa0 ${r.cpa0} tcpa0 ${r.tcpa0}`);
+    assert.equal(r.action.text, 'Starboard 20°');
+    assert.ok(r.turned >= 30, `turned ${r.turned}`);
+    assert.ok(r.response && r.response.after > 0 && r.response.after < 120, JSON.stringify(r.response));
+    assert.ok(r.passed);
+  }
+  assert.equal(e.timing, 'early');
+  assert.deepEqual(e.notes, []);
+  assert.ok(e.passing > 1 * NM && e.clearance > 0.9 * NM);
+  assert.equal(l.timing, 'late');
+  assert.ok(l.passing < e.passing / 4);
+  assert.ok(l.notes.some((n) => n.includes('Rule 16')));
+  // Doing nothing as the give-way vessel is reported as such.
+  const idle = crossingVoyage(Infinity)[0];
+  assert.equal(idle.action, null);
+  assert.equal(idle.timing, 'none');
+  assert.ok(idle.notes.some((n) => n.startsWith('No helm or engine order')));
+  // hullClearance is centreline distance less the half beams, never negative.
+  const a = bigShip(0), b = { ...bigShip(0), e: a.spec.B + 10 };
+  assert.ok(Math.abs(hullClearance(a, b) - 10) < 1e-9);
+  assert.equal(hullClearance(a, a), 0);
 });
