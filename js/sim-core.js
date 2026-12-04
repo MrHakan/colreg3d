@@ -296,7 +296,7 @@ const HANDLING = Object.freeze({
   container: { stopL: 8, tacticalL: 4.3, reversal: 20, yawTau: 22, twin: false },
   ferry: { stopL: 5, tacticalL: 3.6, reversal: 6, yawTau: 12, twin: true },
   coaster: { stopL: 6, tacticalL: 3.8, reversal: 10, yawTau: 10, twin: false },
-  tug: { stopL: 3, tacticalL: 2.6, reversal: 3, yawTau: 4, twin: true }
+  tug: { stopL: 3, tacticalL: 2.6, reversal: 3, yawTau: 3, twin: true }
 });
 
 /** Extra hull drag in a turn at full rate: a hard-over turn bleeds speed to about 73 %. */
@@ -408,9 +408,10 @@ export function stepOwnShip(st, dt) {
   st.speed += ((thrustOf(st.engine) - dragOf(u, Math.min(1, (st.rot / rotMax) ** 2))) / hd.tau) * maxV * dt;
 
   // The rudder works on the water flowing past it: her way, or the screw race
-  // when the engine runs ahead (a kick ahead gives steerage from rest).
+  // when the engine runs ahead (a kick ahead gives steerage from rest). With
+  // sternway the race first has to overcome the water coming from astern.
   const wash = st.engine > 0 ? 0.5 * st.engine : 0;
-  const flow = clamp(st.engine > 0 ? Math.max(u, wash) : u, -0.5, 1);
+  const flow = clamp(u >= 0 ? Math.max(u, wash) : u + wash, -0.5, 1);
   let rotTarget = (clamp(st.rudder, -RUDDER_MAX, RUDDER_MAX) / RUDDER_MAX) * rotMax * flow * (flow < 0 ? 0.6 : 1);
   const thrusterGrip = clamp(1 - Math.abs(st.speed) / (4 * KN), 0, 1);
   rotTarget += st.thruster * clamp(110 / L, 0.2, 4) * thrusterGrip;
@@ -543,10 +544,13 @@ export function assessTarget(own, target, ctx = {}) {
   const range = Math.max(1, distance(own, target));
   const trueBearing = trueBearingTo(own, target);
   const relBearing = norm360(trueBearing - own.heading);
+  // Closing rate, CPA and TCPA from the signed velocities over the ground
+  // (sternway, set and leeway included); headings for aspect and lights.
   const verdict = classifyEncounter({
     relBearing, targetHeading: target.heading, range,
     targetSpeed: Math.max(0, target.speed / KN),
-    ownHeading: own.heading, ownSpeed: Math.max(0, own.speed / KN)
+    ownHeading: own.heading, ownSpeed: Math.max(0, own.speed / KN),
+    ownVelocity: groundVelocity(own), targetVelocity: groundVelocity(target)
   });
   const status = STATUSES[target.status] ?? STATUSES.underway;
   const out = { ...verdict, trueBearing, relBearing, range, status: target.status, statusLabel: status.label };
@@ -655,6 +659,20 @@ const HARBOUR = Object.freeze({
   fairway: { e: 0, n: -3600 },
   coastN: (e) => 420 - 900 * smooth(1500, 6500, Math.abs(e))
 });
+
+/**
+ * Harbour soundings in metres: the basin is dredged to 16 m alongside and
+ * throughout; outside the breakwaters the natural bottom shelves from 13 m
+ * to about 32 m at the fairway buoy and 40 m beyond, and the buoyed channel
+ * (480 m between the lateral buoys) is dredged to 18 m until the natural
+ * depth exceeds it.
+ */
+export function harbourDepth(e, n) {
+  if (n > HARBOUR.entrance.n - 35) return 16;
+  const natural = Math.min(40, 13 + (HARBOUR.entrance.n - 35 - n) * 0.0065);
+  const inChannel = 1 - smooth(230, 300, Math.abs(e));
+  return Math.max(natural, inChannel * 18 + (1 - inChannel) * natural);
+}
 
 const ISLET = Object.freeze({ e: 2600, n: 7400, r: 230 });
 
@@ -851,12 +869,12 @@ export const SCENARIOS = Object.freeze({
     },
     /** Slack inside the breakwaters; a 0.4 kn westerly set builds outside them. */
     current: (e, n) => [-0.4 * KN * smooth(-700, -1100, n), 0],
-    /** Water depth for the sea's colour and the keel: the port basin is dredged to 16 m. */
+    /** Charted depth for the sea's colour and the keel (seabed height, negative). */
     seabedAt(e, n) {
       const d = n - HARBOUR.coastN(e);
       if (d > 0) return this.heightAt(e, n);
       const port = 1 - smooth(1300, 1800, Math.abs(e));
-      return port * Math.min(-16, d * 0.1) + (1 - port) * Math.max(-25, d * 0.1);
+      return -(port * harbourDepth(e, n) + (1 - port) * Math.min(25, -d * 0.1));
     },
     terrain: { e0: -9000, e1: 9000, n0: -900, n1: 7000, step: 140 },
     progress(own) {

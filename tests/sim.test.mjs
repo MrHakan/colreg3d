@@ -245,15 +245,21 @@ test('own-ship model: crash stops, engine reversal and prop walk match trial fig
     const own = atFullSpeed(type, L);
     assert.equal(own.handling.reversal, reversal);
     own.telegraph = -3;
-    let t = 0, firstAstern = null;
+    let t = 0, firstAstern = null, firstIdle = null, reach = 0;
     while (own.speed > 0 && t < 3600) {
+      const e0 = own.e, n0 = own.n;
       stepOwnShip(own, 0.25); t += 0.25;
+      reach += Math.hypot(own.e - e0, own.n - n0);
+      if (firstIdle === null && own.engine === 0) firstIdle = t;
       if (firstAstern === null && own.engine < 0) firstAstern = t;
       if (firstAstern === null) assert.ok(engineReversing(own), `${type}: shows the engine reversing until it runs astern`);
     }
-    assert.ok(firstAstern >= reversal, `${type}: astern only after stopping and the ${reversal} s reversal (${firstAstern} s)`);
-    const crash = Math.hypot(own.e, own.n) / L;
-    assert.ok(Math.abs(crash - stopL) <= stopL * 0.2, `${type}: crash stop in ${crash.toFixed(1)} L (trial ${stopL} L)`);
+    assert.ok(own.speed <= 0 && t < 3600, `${type}: comes to a stop in the water`);
+    // The engine idles for the reversal time once it has run down, then goes astern.
+    const idle = firstAstern - firstIdle;
+    assert.ok(idle >= reversal && idle <= reversal + 0.5, `${type}: idles ${idle} s before astern (model ${reversal} s)`);
+    const crash = reach / L;    // track reach to the first zero speed through the water
+    assert.ok(Math.abs(crash - stopL) <= stopL * 0.2, `${type}: crash stop in ${crash.toFixed(1)} L (model ${stopL} L)`);
     const swing = own.heading > 180 ? own.heading - 360 : own.heading;
     if (own.handling.twin) assert.ok(Math.abs(swing) < 0.5, `${type}: twin screws stop straight (${swing.toFixed(1)}°)`);
     else assert.ok(swing > 1 && swing < 90, `${type}: a right-hand screw cants the bow to starboard going astern (${swing.toFixed(1)}°)`);
@@ -264,6 +270,7 @@ test('own-ship model: crash stops, engine reversal and prop walk match trial fig
     t = 0;
     while (free.speed > 0.5 * KN && t < 7200) { stepOwnShip(free, 0.25); t += 0.25; }
     assert.ok(Math.hypot(free.e, free.n) / L > crash * 1.5, `${type}: STOP carries her further than a crash stop`);
+    assert.ok(t < 7200, `${type}: a free stop also ends`);
   }
 
   // Back to ahead after a stop needs no reversal: the engine was never turned.
@@ -295,10 +302,78 @@ test('own-ship model: turning circles and speed loss match trial figures', () =>
       return { tactical, loss: slowest / v0 };
     };
     const stbd = turn(1), port = turn(-1);
-    assert.ok(Math.abs(stbd.tactical - tacticalL) <= tacticalL * 0.15, `${type}: tactical diameter ${stbd.tactical.toFixed(2)} L (trial ${tacticalL} L)`);
+    assert.ok(Math.abs(stbd.tactical - tacticalL) <= tacticalL * 0.15, `${type}: tactical diameter ${stbd.tactical.toFixed(2)} L (model ${tacticalL} L)`);
     assert.ok(Math.abs(stbd.tactical - port.tactical) <= stbd.tactical * 0.15, `${type}: turns alike to port and starboard`);
     assert.ok(stbd.loss > 0.65 && stbd.loss < 0.8, `${type}: keeps ${(stbd.loss * 100).toFixed(0)} % of her speed in a hard turn`);
   }
+
+  // Advance and transfer at 90°: hard over from 80 % of sea speed, both ways.
+  const at90 = { container: [220, 3.6, 1.8], ferry: [140, 3.0, 1.5], coaster: [95, 3.2, 1.6], tug: [32, 2.2, 1.1] };
+  for (const [type, [L, advanceL, transferL]] of Object.entries(at90)) {
+    for (const side of [1, -1]) {
+      const own = atFullSpeed(type, L);
+      own.speed *= 0.8;
+      own.helm = 35 * side;
+      let t = 0;
+      const turned = () => (side > 0 ? own.heading : (360 - own.heading) % 360);
+      while (t < 1800 && !(turned() >= 90 && turned() < 270)) { stepOwnShip(own, 0.25); t += 0.25; }
+      const advance = own.n / L, transfer = (own.e * side) / L;
+      const where = `${type} to ${side > 0 ? 'starboard' : 'port'}`;
+      assert.ok(Math.abs(advance - advanceL) <= advanceL * 0.15, `${where}: advance ${advance.toFixed(2)} L (model ${advanceL} L)`);
+      assert.ok(Math.abs(transfer - transferL) <= transferL * 0.15, `${where}: transfer ${transfer.toFixed(2)} L (model ${transferL} L)`);
+    }
+  }
+});
+
+test('own-ship model: the screw race steers from rest but not against sternway', () => {
+  const ship = () => {
+    const own = atFullSpeed('coaster', 95);
+    own.helm = 35; own.rudder = 35;
+    own.telegraph = 1; own.engine = 0.2; own.engineDir = 1;
+    return own;
+  };
+  // A kick ahead from rest: the race over the rudder swings the bow to starboard.
+  const kick = ship();
+  kick.speed = 0;
+  run(kick, 2);
+  assert.ok(kick.rot > 0, `kick ahead at rest turns her to starboard (${kick.rot.toFixed(3)}°/s)`);
+  // Backing at 3 kn, the same weak ahead power is beaten by the water from astern.
+  const backing = ship();
+  backing.speed = -3 * KN;
+  run(backing, 2);
+  assert.ok(backing.rot < 0, `with sternway starboard helm still swings her to port (${backing.rot.toFixed(3)}°/s)`);
+});
+
+test('assessment uses motion over the ground: a ship set onto a stopped vessel is closing', () => {
+  const spec = makeShipSpec('container', mulberry32(1), { L: 220 });
+  const own = createOwnShip(spec, { e: 0, n: 0, heading: 0, telegraph: 0 });
+  own.speed = 0;
+  own.drift = [0.5, 0];                            // set east at 0.5 m/s, no way on
+  const target = { e: 180, n: 0, heading: 0, speed: 0, status: 'underway', spec };
+  const a = assessTarget(own, target);
+  assert.equal(a.closing, true, `closing, not "${a.situation}"`);
+  assert.ok(a.cpa < 1, `CPA ${a.cpa.toFixed(1)} m`);
+  assert.ok(Math.abs(a.tcpa - 360) < 1, `TCPA ${a.tcpa.toFixed(0)} s`);
+  const ca = closestApproach(own, target);
+  assert.ok(Math.abs(ca.cpa - a.cpa) < 1 && Math.abs(ca.tcpa - a.tcpa) < 1, 'assessment and CPA agree');
+  // Going astern towards her: sternway closes the range too.
+  own.drift = [0, 0]; own.heading = 270; own.speed = -1;
+  const astern = assessTarget(own, target);
+  assert.equal(astern.closing, true);
+  assert.ok(Math.abs(astern.tcpa - 180) < 1, `TCPA with sternway ${astern.tcpa.toFixed(0)} s`);
+});
+
+test('harbour soundings: dredged basin and channel, shelving natural bottom', () => {
+  const depth = (e, n) => -SCENARIOS.harbour.seabedAt(e, n);
+  assert.equal(depth(-700, 405), 16, 'alongside the berth');
+  assert.equal(depth(0, -600), 16, 'in the basin inside the heads');
+  assert.equal(depth(0, -800), 18, 'dredged channel just outside the heads');
+  assert.ok(depth(600, -800) < 14.5, `outside the channel off the heads ${depth(600, -800).toFixed(1)} m`);
+  assert.ok(depth(265, -800) < 18 && depth(265, -800) > depth(600, -800), 'shoaling across the channel edge');
+  assert.ok(Math.abs(depth(0, -3600) - 32) < 1.5, `at the fairway buoy ${depth(0, -3600).toFixed(1)} m`);
+  assert.ok(depth(0, -6000) <= 40, 'deep water beyond');
+  // Along the buoyed channel the soundings never drop below the dredged depth.
+  for (let n = -700; n >= -3600; n -= 100) assert.ok(depth(0, n) >= 18 - 1e-9, `channel at n ${n}`);
 });
 
 test('own-ship model: current sets her, wind gives leeway, shallow water squats her', () => {

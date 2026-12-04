@@ -53,8 +53,11 @@ export function classifyEncounter(s) {
   /* Positions and velocities in the XZ plane: x = east, z = north. */
   const rad = (d) => (d * Math.PI) / 180;
   const pos = { x: Math.sin(rad(bearingToTarget)) * s.range, z: Math.cos(rad(bearingToTarget)) * s.range };
-  const ownVel = { x: Math.sin(rad(ownHeading)) * ownSpeed * KN_TO_MS, z: Math.cos(rad(ownHeading)) * ownSpeed * KN_TO_MS };
-  const tgtVel = { x: Math.sin(rad(targetHeading)) * s.targetSpeed * KN_TO_MS, z: Math.cos(rad(targetHeading)) * s.targetSpeed * KN_TO_MS };
+  // Velocities over the ground, when given ([east, north] in m/s), drive the
+  // CPA and closing rate; headings still decide aspect and lights.
+  const vec = (v) => (Array.isArray(v) && v.length === 2 && v.every(Number.isFinite) ? { x: v[0], z: v[1] } : null);
+  const ownVel = vec(s.ownVelocity) ?? { x: Math.sin(rad(ownHeading)) * ownSpeed * KN_TO_MS, z: Math.cos(rad(ownHeading)) * ownSpeed * KN_TO_MS };
+  const tgtVel = vec(s.targetVelocity) ?? { x: Math.sin(rad(targetHeading)) * s.targetSpeed * KN_TO_MS, z: Math.cos(rad(targetHeading)) * s.targetSpeed * KN_TO_MS };
   const relVel = { x: tgtVel.x - ownVel.x, z: tgtVel.z - ownVel.z };
 
   const relSpeed2 = relVel.x ** 2 + relVel.z ** 2;

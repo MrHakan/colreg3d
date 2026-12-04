@@ -19,7 +19,7 @@
 import {
   SCENARIOS, OWN_SHIPS, KN, NM, mulberry32, makeShipSpec, createOwnShip, stepOwnShip, createTraffic,
   assessTarget, closestApproach, shipsCollide, groundingPoints, mountLights, lightRangeNm, telegraphEntry,
-  underKeel, overGround, engineReversing, TELEGRAPH,
+  underKeel, overGround, engineReversing, groundVelocity, TELEGRAPH,
   colregEntryId, RUDDER_MAX, distance
 } from './sim-core.js';
 import { createShipMaterials, buildShip } from './ship-models.js';
@@ -317,7 +317,9 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     v.holder.position.set(-s.e, heave, s.n);
     v.holder.rotation.set(pitch, -s.heading * RAD, roll, 'YXZ');
     v.roll = roll;
-    // Wake from the stern, length and strength with speed.
+    // The water shader draws bow waves and wakes where it can (setWaterShips);
+    // otherwise a wake ribbon from the stern, length and strength with speed.
+    if (scene.setWaterShips) { v.wake.visible = false; return; }
     const h = s.heading * RAD;
     const sternE = s.e - Math.sin(h) * L * 0.48, sternN = s.n - Math.cos(h) * L * 0.48;
     v.wake.position.set(-sternE, 0.12 + chop * 0.28, sternN);
@@ -327,8 +329,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     const day = scene.dayMix ?? 0;
     v.wake.material.opacity = clamp(kn / 12, 0, 1) * lerp(0.22, 0.6, day);
     v.wake.material.color.setScalar(lerp(0.35, 1, day));
-    // The water shader draws bow waves and wakes where it can (setWaterShips).
-    v.wake.visible = kn > 0.4 && !scene.setWaterShips;
+    v.wake.visible = kn > 0.4;
   }
 
   /* ── Sessions ──────────────────────────────────────────────────────── */
@@ -819,7 +820,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     const kn = own.speed / KN;
     hudText('spd', `${kn < 0 ? '−' : ''}${Math.abs(kn).toFixed(1)}`);
     const rot = own.rot * 60;
-    hudText('rot', `${rot >= 0.5 ? 'S' : rot <= -0.5 ? 'P' : ''}${Math.abs(rot).toFixed(0)}°/min`);
+    hudText('rot', `${rot >= 0.5 ? 'S' : rot <= -0.5 ? 'P' : ''}${Math.abs(rot).toFixed(0)}`);
     const [cog, sog] = overGround(own);
     hudText('cog', sog < 0.05 * KN ? '—' : `${pad3(cog)}°`);
     hudText('sog', (sog / KN).toFixed(1));
@@ -1008,11 +1009,11 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       g.fillStyle = hot ? '#ff5d4d' : '#ffcf5a';
       const r = clamp(s.spec.L / 90, 1.4, 3.6);
       g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
-      if (s.speed > 0.3) {
-        const hs = s.heading * RAD;
-        const len = (s.speed * vecT / rangeM) * R;
+      const [tve, tvn] = groundVelocity(s);
+      if (Math.hypot(tve, tvn) > 0.3) {
+        const k = (vecT / rangeM) * R;
         g.strokeStyle = hot ? 'rgba(255, 93, 77, 0.9)' : 'rgba(255, 207, 90, 0.75)';
-        g.beginPath(); g.moveTo(x, y); g.lineTo(x + Math.sin(hs) * len, y - Math.cos(hs) * len); g.stroke();
+        g.beginPath(); g.moveTo(x, y); g.lineTo(x + tve * k, y - tvn * k); g.stroke();
       }
       if (s.id === selectedId) {
         g.strokeStyle = '#7fe7ff';
@@ -1022,10 +1023,12 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     // Own ship.
     g.fillStyle = '#e9fff4';
     g.beginPath(); g.arc(c, c, 2.4, 0, Math.PI * 2); g.fill();
-    if (own.speed > 0.3) {
-      const len = (own.speed * vecT / rangeM) * R;
+    // True vectors over the ground: sternway, set and leeway show as they are.
+    const [ove, ovn] = groundVelocity(own);
+    if (Math.hypot(ove, ovn) > 0.15) {
+      const k = (vecT / rangeM) * R;
       g.strokeStyle = '#e9fff4';
-      g.beginPath(); g.moveTo(c, c); g.lineTo(c + Math.sin(h) * len, c - Math.cos(h) * len); g.stroke();
+      g.beginPath(); g.moveTo(c, c); g.lineTo(c + ove * k, c - ovn * k); g.stroke();
     }
     g.restore();
     // Bearing ring.
@@ -1043,7 +1046,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       g.stroke();
       if (b % 90 === 0) g.fillText(String(b).padStart(3, '0'), c + Math.sin(a) * (R - 10), c - Math.cos(a) * (R - 10));
     }
-    hudText('radar-range', `${RADAR_RANGES[radarIndex]} NM · rings ${(RADAR_RANGES[radarIndex] / 3).toFixed(2).replace(/\.?0+$/, '')}`);
+    hudText('radar-range', `${RADAR_RANGES[radarIndex]} NM`);
+    hudText('radar-rings', ` · rings ${(RADAR_RANGES[radarIndex] / 3).toFixed(2).replace(/\.?0+$/, '')}`);
   }
 
   /* ── Side panel ────────────────────────────────────────────────────── */
@@ -1270,7 +1274,11 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     }
     const doc = document.documentElement;
     if (next && !document.fullscreenElement && doc.requestFullscreen) {
-      doc.requestFullscreen({ navigationUI: 'hide' }).then(() => { nativeFullscreen = true; }, () => {});
+      doc.requestFullscreen({ navigationUI: 'hide' }).then(() => {
+        nativeFullscreen = true;
+        // Switched off again while the request was pending.
+        if (!immersive) { nativeFullscreen = false; document.exitFullscreen?.().catch(() => {}); }
+      }, () => {});
     } else if (!next && document.fullscreenElement && nativeFullscreen) {
       nativeFullscreen = false;
       document.exitFullscreen?.().catch(() => {});
@@ -1326,21 +1334,24 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   };
   const notchAt = (y) => {
     const box = telScale.getBoundingClientRect();
+    if (!box.height) return session?.own.telegraph ?? 0;
     const i = clamp(Math.floor(((y - box.top) / box.height) * NOTCHES.length), 0, NOTCHES.length - 1);
     return NOTCHES[i].order;
   };
   let telDrag = null;
-  if (telScale) {
-    on(telScale, 'pointerdown', (ev) => {
-      if (ev.button !== 0) return;
+  const telBody = telScale?.parentElement;     // the notches and the lever slot
+  if (telScale && telBody) {
+    on(telBody, 'pointerdown', (ev) => {
+      if (ev.button !== 0 || telDrag !== null) return;   // one finger at a time
       telDrag = ev.pointerId;
-      telScale.setPointerCapture?.(ev.pointerId);
+      telBody.setPointerCapture?.(ev.pointerId);
       orderTelegraph(notchAt(ev.clientY));
     });
-    on(telScale, 'pointermove', (ev) => { if (telDrag === ev.pointerId) orderTelegraph(notchAt(ev.clientY)); });
+    on(telBody, 'pointermove', (ev) => { if (telDrag === ev.pointerId) orderTelegraph(notchAt(ev.clientY)); });
     const endTel = (ev) => { if (telDrag === ev.pointerId) telDrag = null; };
-    on(telScale, 'pointerup', endTel);
-    on(telScale, 'pointercancel', endTel);
+    on(telBody, 'pointerup', endTel);
+    on(telBody, 'pointercancel', endTel);
+    on(telBody, 'lostpointercapture', endTel);
     // Keyboard on the radio group (clicks from Enter/Space arrive as detail 0).
     on(telScale, 'click', (ev) => {
       const btn = ev.target.closest('[data-voy-tel]');
@@ -1354,33 +1365,41 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   const helmAt = (ev) => {
     const svg = rai.querySelector('svg').getBoundingClientRect();
     const px = svg.left + (svg.width * 80) / 160, py = svg.top + (svg.height * 84) / 92;
-    const deg = Math.atan2(ev.clientX - px, py - ev.clientY) * 180 / Math.PI / 2;
+    // Below the hub the angle would flip to hard over: treat it as level with it.
+    const deg = Math.atan2(ev.clientX - px, Math.max(1, py - ev.clientY)) * 180 / Math.PI / 2;
     return clamp(Math.round(deg), -RUDDER_MAX, RUDDER_MAX);
   };
-  if (rai) {
-    on(rai, 'pointerdown', (ev) => {
-      if (ev.button !== 0 || !session || session.result) return;
+  const dial = rai?.querySelector('svg');      // drags start on the dial only, not its readout
+  if (rai && dial) {
+    on(dial, 'pointerdown', (ev) => {
+      if (ev.button !== 0 || helmDrag !== null || !session || session.result) return;
       helmDrag = ev.pointerId;
-      rai.setPointerCapture?.(ev.pointerId);
+      dial.setPointerCapture?.(ev.pointerId);
       session.own.helm = helmAt(ev);
       updateHud();
     });
-    on(rai, 'pointermove', (ev) => {
+    on(dial, 'pointermove', (ev) => {
       if (helmDrag !== ev.pointerId || !session || session.result) return;
       session.own.helm = helmAt(ev);
       updateHud();
     });
     const endHelm = (ev) => { if (helmDrag === ev.pointerId) helmDrag = null; };
-    on(rai, 'pointerup', endHelm);
-    on(rai, 'pointercancel', endHelm);
+    on(dial, 'pointerup', endHelm);
+    on(dial, 'pointercancel', endHelm);
+    on(dial, 'lostpointercapture', endHelm);
+    // The focused slider keeps every arrow to itself: ← ↓ to port, → ↑ to
+    // starboard in 5° steps (Shift: hard over), PageUp/PageDown 1°, Home/End hard over.
     on(rai, 'keydown', (ev) => {
-      if (!session || session.result) return;
-      const keys = { Home: -RUDDER_MAX, End: RUDDER_MAX, PageUp: null, PageDown: null };
-      if (!(ev.key in keys)) return;
-      if (keys[ev.key] != null) session.own.helm = keys[ev.key];
-      else session.own.helm = clamp(Math.round(session.own.helm ?? session.own.rudder) + (ev.key === 'PageUp' ? 1 : -1), -RUDDER_MAX, RUDDER_MAX);
-      updateHud();
+      const step = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5, PageDown: -1, PageUp: 1, Home: -RUDDER_MAX, End: RUDDER_MAX }[ev.key];
+      if (step === undefined || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      ev.stopPropagation();
       ev.preventDefault();
+      if (!session || session.result) return;
+      const now = Math.round(session.own.helm ?? session.own.rudder);
+      const big = ev.shiftKey && Math.abs(step) === 5;
+      session.own.helm = Math.abs(step) === RUDDER_MAX ? step
+        : clamp(big ? Math.sign(step) * RUDDER_MAX : now + step, -RUDDER_MAX, RUDDER_MAX);
+      updateHud();
     });
   }
 

@@ -204,9 +204,9 @@ const WATER_FRAG = /* glsl */`
       if (i >= uShipCount) break;
       float spd = uShipB[i].z;
       if (spd < 0.5) continue;
-      float L = uShipB[i].x;
-      float B = uShipB[i].y;
-      float wakeLen = uShipB[i].w;
+      float L = max(1.0, uShipB[i].x);
+      float B = max(1.0, uShipB[i].y);
+      float wakeLen = max(1.0, uShipB[i].w);
       vec2 d = xz - uShipA[i].xy;
       float maxR = 0.55 * L + wakeLen;
       if (abs(d.x) > maxR || abs(d.y) > maxR) continue;
@@ -275,7 +275,7 @@ const WATER_FRAG = /* glsl */`
       // 4. Faint Kelvin-angle (19.47 deg) arms for faster ships (> ~8 kn).
       float kelvin = 0.0;
       float kelvinGain = smoothstep(7.5, 13.5, spd);
-      if (kelvinGain > 0.001 && aftBow > 0.0) {
+      if (uWaterLite < 0.5 && kelvinGain > 0.001 && aftBow > 0.0) {
         float armLat = halfB * 0.22 + aftBow * 0.353553;
         float armW = max(2.0, B * 0.2) + aftBow * 0.032;
         float armU = (lat - armLat) / armW;
@@ -413,9 +413,12 @@ const WATER_FRAG = /* glsl */`
                   * smoothstep(0.55, 0.8, vnoise(vWorld.xz * 0.12 + uTime * 0.05) * 0.5 + grain * 0.5);
       foam = max(surf * 0.85, crest * 0.75) * near;
     }
-    float wakeNear = 1.0 - smoothstep(700.0, 2600.0, vDist);
+    float wakeNear = uWaterLite > 0.5 ? 1.0 - smoothstep(400.0, 1400.0, vDist)
+                                      : 1.0 - smoothstep(700.0, 2600.0, vDist);
     if (uShipCount > 0 && wakeNear > 0.001) {
-      float sFoam = shipWakeFoam(vWorld.xz, uTime) * wakeNear * mix(0.65, 1.0, uDayMix);
+      // No wake on the banks; dimmer at night so it never greys out light reflections.
+      float sFoam = shipWakeFoam(vWorld.xz, uTime) * wakeNear * mix(0.32, 1.0, uDayMix)
+                  * smoothstep(0.0, 0.8, depth);
       foam = max(foam, sFoam);
     }
     if (foam > 0.001) col = mix(col, foamCol, clamp(foam, 0.0, 1.0));
@@ -986,6 +989,7 @@ export async function initScene(ctx) {
       for (let i = 0; i < list.length; i++) {
         const s = list[i];
         if (!s || !(s.speed >= 0.5) || !(s.length > 0) || !(s.beam > 0)) continue;
+        if (!Number.isFinite(s.x + s.z + s.heading + s.speed)) continue;
         const dx = s.x - cx, dz = s.z - cz;
         const slot = shipPool[count] ?? (shipPool[count] = { s: null, d2: 0 });
         slot.s = s;

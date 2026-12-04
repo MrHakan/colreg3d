@@ -643,7 +643,7 @@ function buildHarbour(THREE, b, H, scenario, rng, lamps, beacons, lite) {
   for (let e = e0 + 15; e < e1; e += 22) b.box(1.6, 2.3, 0.6, [X(e), 1.35, q - 0.45], 0x17191c);
   // Precast concrete coping and yellow safety edge line along the quay face.
   b.box(e1 - e0, 0.07, 1.0, [0, 3.535, q + 0.5], 0xbdb8ac);
-  b.box(e1 - e0, 0.08, 0.48, [0, 3.54, q + 1.35], 0xe5c22e);
+  b.box(e1 - e0, 0.08, 0.48, [0, 3.54, q + 2.3], 0xe5c22e);
   // Instanced bollards along the quay edge (kept in Lite FX too).
   const bollards = buildBollards(THREE, e0, e1, q);
   extras.push(bollards.mesh);

@@ -57,28 +57,29 @@ same. Large-ship designs keep the SOLAS V/22 bridge view: container stacks and
 LNG domes stay below the sightline to the sea surface two ship lengths (at most
 500 m) ahead.
 
-The ship is conned from a bridge console. The engine order telegraph is a
-lever with eight notches (click or drag it); a marker beside it shows what the
-engine is actually giving, so a reversal from full ahead to full astern takes
-its time — about 20 s on the container ship, a few seconds on the ferry and the
-tug. The rudder angle indicator's needle is the rudder and its rim marker the
-helm order (drag the dial to steer): the steering gear swings the rudder at its
-slew rate (35° to 30° the other side within the SOLAS 28 s). The bow thruster is
-a three-way switch that loses grip with headway, and the whistle gives a short
-blast on a tap and a prolonged one when held. The conning display adds course
-and speed over the ground, under-keel clearance (with squat) and the wind and
-set. Full screen (button or `F`) gives the view and its instruments the whole
-screen.
+The ship is conned from a bridge console. The engine order telegraph is a lever
+with eight notches (click or drag it); a marker beside it shows what the engine
+is actually giving. From full ahead to full astern the engine first runs down,
+idles while it is reversed (20 s on the container ship, a few seconds on the
+ferry and the tug) and only then builds up astern. The rudder angle indicator's
+needle is the rudder and its rim marker the helm order (drag the dial to
+steer): the steering gear swings the rudder at its slew rate (35° to 30° the
+other side within the SOLAS 28 s). The bow thruster is a three-way switch that
+loses grip with headway, and the whistle gives a short blast on a tap and a
+prolonged one when held. The conning display adds course and speed over the
+ground, under-keel clearance (with squat) and the wind and set. Full screen
+(button or `F`) gives the view and its instruments the whole screen.
 
-Each hull has her own handling, tuned to trial figures: crash-stop distances
-from about 8 ship lengths (container ship) down to 3 (tug), a single right-hand
-propeller that walks the stern to port when going astern, a turning circle that
-bleeds off speed, leeway in the wind and squat in shallow water. A turning ship
-pivots about a point a quarter of her length forward of amidships when making
-headway (aft of it with sternway), so her stern swings out of the turn — mind
-the quay when you let go. The strait runs a south-going current, strongest in
-mid-channel, and outside the harbour breakwater a weak set runs to the west:
-watch COG against heading.
+Each hull has her own handling, tuned to typical figures for her type (model
+targets, not one ship's sea trials): crash-stop reach from about 8 ship lengths
+(container ship) down to 3 (tug), advance and transfer in a hard-over turn, a
+single right-hand propeller that walks the stern to port when going astern, a
+turning circle that bleeds off speed, leeway in the wind and squat in shallow
+water. A turning ship pivots about a point a quarter of her length forward of
+amidships when making headway (aft of it with sternway), so her stern swings
+out of the turn — mind the quay when you let go. The strait runs a south-going
+current, strongest in mid-channel, and outside the harbour breakwater a weak
+set runs to the west: watch COG against heading.
 
 The world is drawn for the watch, not for show: a sky with sun and moon discs,
 drifting cloud by sea state and a dusk band while day turns to night; water
