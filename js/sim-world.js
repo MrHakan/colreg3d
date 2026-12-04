@@ -504,7 +504,115 @@ function buildBridge(b, br, scenario, lamps, beacons) {
 
 /* ── Harbour: breakwaters, quay, cranes, yard ──────────────────────────── */
 
-function buildHarbour(b, H, scenario, rng, lamps, beacons) {
+/**
+ * Procedural weathered concrete material for the quay apron: large-scale pour
+ * variation, precast expansion joints, darker asphalt service roads with wheel
+ * tracks, container-yard wear and dark tyre/oil stains. Skipped in Lite FX.
+ */
+function createApronMaterial(THREE, quayN) {
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0x9c978d, roughness: 0.94, metalness: 0.02, emissive: 0x0a0f16
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('void main() {', 'varying vec3 vApronWorld;\nvarying vec3 vApronN;\nvoid main() {')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n\tvApronWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;\n\tvApronN = normal;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('void main() {', `varying vec3 vApronWorld;
+varying vec3 vApronN;
+float apronHash(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+float apronNoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(apronHash(i), apronHash(i + vec2(1.0, 0.0)), u.x),
+             mix(apronHash(i + vec2(0.0, 1.0)), apronHash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+void main() {`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+\tif (vApronN.y > 0.5) {
+\t\tvec2 p = vApronWorld.xz;
+\t\tfloat zOff = p.y - ${quayN.toFixed(1)};
+\t\tfloat nLarge = apronNoise(p * 0.018);
+\t\tfloat nMed = apronNoise(p * 0.075 + vec2(13.7, 5.2));
+\t\tfloat nFine = apronNoise(p * 0.32 + vec2(4.1, 19.3));
+\t\tfloat camDist = length(vApronWorld - cameraPosition);
+\t\tfloat detailFade = 1.0 - smoothstep(180.0, 750.0, camDist);
+\t\t// Concrete tonal mottling and aggregate grain.
+\t\tfloat shade = 0.90 + 0.14 * nLarge + 0.07 * (nMed - 0.5) + 0.05 * (nFine - 0.5) * detailFade;
+\t\t// Precast slab expansion joints every 14 m, faded with range to avoid shimmer.
+\t\tvec2 j = abs(fract(p / 14.0 + 0.5) - 0.5) * 14.0;
+\t\tfloat joint = (1.0 - smoothstep(0.08, 0.24, min(j.x, j.y))) * (1.0 - smoothstep(120.0, 460.0, camDist));
+\t\tshade *= 1.0 - 0.09 * joint;
+\t\t// Darker asphalt service roads: quay road (q+40..q+56) and rear road (q+206..q+222).
+\t\tfloat quayRoad = smoothstep(39.2, 40.4, zOff) * (1.0 - smoothstep(55.6, 56.8, zOff)) * (1.0 - smoothstep(1098.0, 1106.0, p.x));
+\t\tfloat rearRoad = smoothstep(205.2, 206.4, zOff) * (1.0 - smoothstep(221.6, 222.8, zOff));
+\t\tfloat road = max(quayRoad, rearRoad);
+\t\tfloat rTrack = 0.0;
+\t\tfloat t0 = (zOff - 43.2) * 0.85, t1 = (zOff - 45.6) * 0.85, t2 = (zOff - 50.4) * 0.85, t3 = (zOff - 52.8) * 0.85;
+\t\tfloat t4 = (zOff - 209.2) * 0.85, t5 = (zOff - 211.6) * 0.85, t6 = (zOff - 216.4) * 0.85, t7 = (zOff - 218.8) * 0.85;
+\t\trTrack = exp(-t0 * t0) + exp(-t1 * t1) + exp(-t2 * t2) + exp(-t3 * t3)
+\t\t       + exp(-t4 * t4) + exp(-t5 * t5) + exp(-t6 * t6) + exp(-t7 * t7);
+\t\tshade *= mix(1.0, 0.76 - 0.05 * clamp(rTrack, 0.0, 1.0), road);
+\t\t// Ferry vehicle marshalling asphalt pad on the west (e < -1195 => x > 1195).
+\t\tfloat ferryPad = smoothstep(1193.0, 1199.0, p.x) * smoothstep(22.0, 26.0, zOff) * (1.0 - smoothstep(114.0, 120.0, zOff));
+\t\tshade *= mix(1.0, 0.80, ferryPad);
+\t\t// Heavy-duty worn concrete in the eastern container stacking yard (e > 145 => x < -145).
+\t\tfloat yard = (1.0 - smoothstep(-148.0, -142.0, p.x)) * smoothstep(79.0, 82.0, zOff) * (1.0 - smoothstep(156.0, 160.0, zOff));
+\t\tshade *= mix(1.0, 0.86, yard);
+\t\t// Lighter concrete coping along the berth face and damp salt darkening at the lip.
+\t\tfloat cope = 1.0 - smoothstep(2.4, 3.8, zOff);
+\t\tshade *= mix(1.0, 1.07, cope);
+\t\tshade *= 1.0 - 0.14 * (1.0 - smoothstep(0.0, 0.9, zOff));
+\t\t// Tyre scuffs and dark oil stains in working zones (apron, roads, yard, warehouse bays).
+\t\tfloat whForecourt = smoothstep(64.0, 68.0, zOff) * (1.0 - smoothstep(114.0, 122.0, zOff)) * smoothstep(280.0, 340.0, p.x);
+\t\tfloat workZone = clamp((1.0 - smoothstep(35.0, 40.0, zOff)) + road + ferryPad + yard + whForecourt, 0.0, 1.0);
+\t\tfloat stainN = apronNoise(p * 0.045 + vec2(31.2, 7.8)) * apronNoise(p * 0.14 + vec2(2.3, 41.5));
+\t\tfloat stain = smoothstep(0.40, 0.65, stainN) * workZone;
+\t\tvec3 concreteTint = mix(vec3(0.97, 0.97, 0.99), vec3(1.03, 1.01, 0.98), nLarge);
+\t\tdiffuseColor.rgb *= concreteTint * shade;
+\t\tdiffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.56, 0.54, 0.50), stain * 0.74);
+\t}`);
+  };
+  mat.customProgramCacheKey = () => `apron-v1-${quayN}`;
+  return mat;
+}
+
+/** Instanced marine bollards (cast-iron baseplate + safety-yellow T-head barrel). */
+function buildBollards(THREE, e0, e1, quayN) {
+  const positions = [];
+  for (let e = e0 + 15; e < e1; e += 22) positions.push([X(e), 3.5, quayN + 1.35]);
+  const base = new THREE.BoxGeometry(1.15, 0.16, 1.15);
+  base.translate(0, 0.08, 0);
+  const barrel = new THREE.CylinderGeometry(0.28, 0.32, 0.68, 8);
+  barrel.translate(0, 0.5, 0);
+  const head = new THREE.CylinderGeometry(0.42, 0.34, 0.2, 8);
+  head.translate(0, 0.9, 0);
+  const geo = mergeTinted(THREE, [[base, 0x22262a], [barrel, 0xd9b526], [head, 0xe5c22e]]);
+  const mat = new THREE.MeshStandardMaterial({
+    vertexColors: true, roughness: 0.72, metalness: 0.22, emissive: 0x0a0f16
+  });
+  const mesh = new THREE.InstancedMesh(geo, mat, positions.length);
+  mesh.name = 'bollards';
+  const m = new THREE.Matrix4();
+  positions.forEach(([x, y, z], i) => {
+    m.makeTranslation(x, y, z);
+    mesh.setMatrixAt(i, m);
+  });
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.computeBoundingSphere();
+  return {
+    mesh,
+    dispose() { geo.dispose(); mat.dispose(); mesh.dispose(); }
+  };
+}
+
+function buildHarbour(THREE, b, H, scenario, rng, lamps, beacons, lite) {
+  const extras = [];
+  const disposers = [];
   for (const r of H.breakwaters) {
     const w = r.e1 - r.e0, d = r.n1 - r.n0;
     const x = X((r.e0 + r.e1) / 2), z = (r.n0 + r.n1) / 2;
@@ -515,14 +623,54 @@ function buildHarbour(b, H, scenario, rng, lamps, beacons) {
     if (w > d) b.box(w, 1.6, 2.2, [x, 5.6, r.n0 + 1.1], 0xa9a397);
     else b.box(2.2, 1.6, d, [X(r.e0 < 0 ? r.e0 + 1.1 : r.e1 - 1.1), 5.6, z], 0xa9a397);
   }
-  // Quay apron and wall (the berth face runs along n = quayN).
+  // Quay wall and apron (the berth face runs along n = quayN; top surface at y = 3.5).
   const q = H.quayN;
   const e0 = -1290, e1 = 1290;
   b.box(e1 - e0, 12, 520, [0, -2.8, q + 260], 0x8f8b83);
-  b.box(e1 - e0, 0.3, 520, [0, 3.35, q + 260], 0x9c978d);
-  b.box(e1 - e0, 2.4, 0.8, [0, 1.3, q - 0.3], 0x1d1f21);            // fender line
-  b.box(e1 - e0, 0.12, 0.5, [0, 3.56, q + 1.2], 0xe5c22e);          // edge line
-  for (let e = e0 + 15; e < e1; e += 22) b.cyl(0.7, 0.9, 0.7, [X(e), 3.9, q + 1.4], 0x1a1c1e);
+  if (lite) {
+    b.box(e1 - e0, 0.3, 520, [0, 3.35, q + 260], 0x9c978d);
+  } else {
+    const apronGeo = new THREE.BoxGeometry(e1 - e0, 0.3, 520);
+    const apronMat = createApronMaterial(THREE, q);
+    const apronMesh = new THREE.Mesh(apronGeo, apronMat);
+    apronMesh.name = 'quay-apron';
+    apronMesh.position.set(0, 3.35, q + 260);
+    extras.push(apronMesh);
+    disposers.push({ dispose() { apronGeo.dispose(); apronMat.dispose(); } });
+  }
+  // Fender rub-rail and vertical rubber fender pads along the berth face.
+  b.box(e1 - e0, 2.2, 0.4, [0, 1.3, q - 0.15], 0x26292d);
+  for (let e = e0 + 15; e < e1; e += 22) b.box(1.6, 2.3, 0.6, [X(e), 1.35, q - 0.45], 0x17191c);
+  // Precast concrete coping and yellow safety edge line along the quay face.
+  b.box(e1 - e0, 0.07, 1.0, [0, 3.535, q + 0.5], 0xbdb8ac);
+  b.box(e1 - e0, 0.08, 0.48, [0, 3.54, q + 2.3], 0xe5c22e);
+  // Instanced bollards along the quay edge (kept in Lite FX too).
+  const bollards = buildBollards(THREE, e0, e1, q);
+  extras.push(bollards.mesh);
+  disposers.push(bollards);
+  // Berth section dividers and rear apron safety line (e = -1100..1260).
+  b.box(2360, 0.08, 0.45, [X(80), 3.54, q + 38.5], 0xe5c22e);
+  for (const e of [-1060, -840, -580, -260, 160, 620, 1020]) {
+    b.box(0.55, 0.08, 36.6, [X(e), 3.54, q + 19.9], 0xe5c22e);
+  }
+  // Quay service road lane markings (z = q+40..q+56, clear of floodlights at q+60).
+  for (const dz of [40.6, 55.4]) b.box(2360, 0.08, 0.42, [X(80), 3.54, q + dz], 0xd8d5cc);
+  for (let e = -1090; e < 1250; e += 24) b.box(10, 0.08, 0.36, [X(e), 3.54, q + 48], 0xe5c22e);
+  // Rear port service road lane markings (z = q+206..q+222).
+  for (const dz of [206.6, 221.4]) b.box(2520, 0.08, 0.42, [0, 3.54, q + dz], 0xd8d5cc);
+  for (let e = -1245; e < 1245; e += 28) b.box(10, 0.08, 0.36, [X(e), 3.54, q + 214], 0xe5c22e);
+  // Ferry vehicle marshalling lanes on the western terminal apron.
+  for (let e = -1268; e <= -1208; e += 15) b.box(0.4, 0.08, 88, [X(e), 3.54, q + 70], 0xe5c22e);
+  b.box(64, 0.08, 0.7, [X(-1238), 3.54, q + 26], 0xd8d5cc);
+  // Steel gantry crane rails and yellow clearance stripes along the eastern berths.
+  for (const dz of [4, 34]) {
+    b.box(1044, 0.06, 1.5, [X(700), 3.53, q + dz], 0x52565a);
+    b.box(1040, 0.16, 0.34, [X(700), 3.6, q + dz], 0x2b2e33);
+    b.box(1040, 0.04, 0.18, [X(700), 3.7, q + dz], 0x8d9399);
+    b.box(1044, 0.08, 0.26, [X(700), 3.54, q + dz - 1.15], 0xdcb829);
+    b.box(1044, 0.08, 0.26, [X(700), 3.54, q + dz + 1.15], 0xdcb829);
+    for (const endE of [179, 1221]) b.box(1.4, 1, 1.2, [X(endE), 4, q + dz], 0xdcb829);
+  }
   // Ship-to-shore gantry cranes on the eastern container berths.
   for (const e of [300, 470, 760, 930, 1100]) crane(X(e));
   function crane(x) {
@@ -537,7 +685,9 @@ function buildHarbour(b, H, scenario, rng, lamps, beacons) {
     beacons.push({ kind: 'obstruction', character: parseCharacter('F R'), phase: 0, pos: [x, 56, q + 28], colour: 'red', size: 1.6 });
     lamps.push([x, 47, q - 70, 'white'], [x, 47, q - 20, 'white']);
   }
-  // Container yard: stacks of 40 ft boxes behind the eastern berths.
+  // Container yard: stacks of 40 ft boxes behind the eastern berths, with bay guide lines.
+  for (const dz of [82, 156]) b.box(1100, 0.08, 0.45, [X(700), 3.54, q + dz], 0xe5c22e);
+  for (const e of [150, 520, 885, 1250]) b.box(0.45, 0.08, 74, [X(e), 3.54, q + 119], 0xe5c22e);
   const boxColours = [0xb5432f, 0x2d5f9a, 0x3f8a4a, 0xd98c2b, 0x8c8c8c, 0x6b3a7a, 0xc9b23a, 0x245a5a, 0xe2e0d8];
   for (let row = 0; row < 7; row++) {
     for (let e = 160; e < 1240; e += 14.5) {
@@ -546,10 +696,12 @@ function buildHarbour(b, H, scenario, rng, lamps, beacons) {
       for (let t = 0; t < tiers; t++) b.cargo(12.2, 2.55, 2.44, [X(e), 3.5 + 1.3 + t * 2.6, q + 90 + row * 9], pick(rng, boxColours));
     }
   }
-  // Warehouses and the ferry terminal on the western quay.
+  // Warehouses and the ferry terminal on the western quay, with loading-bay markings.
   for (const [e, w, d, h] of [[-1000, 140, 60, 14], [-760, 110, 60, 12], [-420, 150, 70, 16]]) {
     b.box(w, h, d, [X(e), 3.5 + h / 2, q + 150], 0xc8c3b6);
     b.box(w + 2, 1.2, d + 2, [X(e), 3.5 + h + 0.6, q + 150], 0x6f7a80);
+    b.box(w + 16, 0.08, 0.45, [X(e), 3.54, q + 68], 0xe5c22e);
+    for (const s of [-1, 1]) b.box(0.45, 0.08, 44, [X(e + s * (w / 2 + 8)), 3.54, q + 90], 0xe5c22e);
   }
   b.box(48, 10, 26, [X(-1165), 8.5, q + 40], 0xe9e6dc);
   b.box(50, 1, 28, [X(-1165), 14, q + 40], 0x3b6e8f);
@@ -566,6 +718,10 @@ function buildHarbour(b, H, scenario, rng, lamps, beacons) {
     if (r.e1 - r.e0 < r.n1 - r.n0) continue;
     for (let e = r.e0 + 40; e < r.e1 - 40; e += 90) lamps.push([X(e), 7.5, (r.n0 + r.n1) / 2, 'sodium']);
   }
+  return {
+    extras,
+    dispose() { for (const d of disposers) d.dispose(); }
+  };
 }
 
 /* ── World ─────────────────────────────────────────────────────────────── */
@@ -606,7 +762,11 @@ export function buildWorld(THREE, scenario, { lite = false, glowTexture, materia
   const lamps = [];
   const beacons = [];
   if (scenario.bridge) buildBridge(b, scenario.bridge(), scenario, lamps, beacons);
-  if (scenario.harbour) buildHarbour(b, scenario.harbour, scenario, rng, lamps, beacons);
+  if (scenario.harbour) {
+    const harbour = buildHarbour(THREE, b, scenario.harbour, scenario, rng, lamps, beacons, lite);
+    for (const obj of harbour.extras) group.add(obj);
+    disposers.push(harbour);
+  }
 
   // Street lights along the shore in front of the towns.
   if (scenario.id === 'strait') {

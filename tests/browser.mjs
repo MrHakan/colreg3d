@@ -5,14 +5,14 @@ import { readFile, mkdir } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright');
 const root = resolve(new URL('..', import.meta.url).pathname);
-let revision = '1.5.0';
+let revision = '1.6.0';
 const server = createServer(async (request, response) => {
   try {
     const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).replace(/^\/colreg3d/, '') || '/';
     const path = resolve(root, `.${pathname === '/' ? '/index.html' : pathname}`);
     if (!path.startsWith(`${root}/`)) { response.writeHead(403).end(); return; }
     let content = await readFile(path);
-    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.5.0'", `APP_VERSION = '${revision}'`));
+    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.6.0'", `APP_VERSION = '${revision}'`));
     response.setHeader('Content-Type', ({ '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' })[extname(path)] || 'application/octet-stream');
     response.setHeader('Cache-Control', 'no-store'); response.end(content);
   } catch { response.writeHead(404).end(); }
@@ -104,6 +104,69 @@ try {
   assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.rudder), 10);
   assert.ok(await page.evaluate((h) => __COLREG__.voyage.session.own.heading - h, heading) > 5);
   await page.waitForFunction(() => document.getElementById('voy-rudder').textContent.includes('10'));
+  // The console: telegraph notches, the thruster switch, readouts over the ground, full screen.
+  await page.click('[data-voy-tel="-1"]');
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.telegraph), -1);
+  assert.equal(await page.locator('[data-voy-tel="-1"]').getAttribute('aria-checked'), 'true');
+  await page.waitForFunction(() => /reversing|stopping/.test(document.getElementById('voy-engine').textContent));
+  await page.click('[data-voy-tel="4"]');
+  await page.click('[data-voy-thr="1"]');
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.thruster), 1);
+  await page.click('[data-voy-thr="0"]');
+  await page.waitForFunction(() => /^\d{3}°$/.test(document.getElementById('voy-cog').textContent) && /^\d/.test(document.getElementById('voy-ukc').textContent));
+  // Drag the telegraph lever itself (the slot, not a notch) from Full ahead down to Half astern.
+  const slot = await page.locator('.voy-tel__slot').boundingBox();
+  const notchY = async (order) => { const b = await page.locator(`[data-voy-tel="${order}"]`).boundingBox(); return b.y + b.height / 2; };
+  await page.mouse.move(slot.x + slot.width / 2, await notchY(4));
+  await page.mouse.down();
+  await page.mouse.move(slot.x + slot.width / 2, await notchY(1), { steps: 4 });
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.telegraph), 1, 'dragging the lever moves the order');
+  await page.mouse.move(slot.x + slot.width / 2, await notchY(-2), { steps: 4 });
+  await page.mouse.up();
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.telegraph), -2);
+  await page.click('[data-voy-tel="4"]');
+  // Rudder dial: tapping the readout under it gives no order; arrows on the focused slider steer, not the engine.
+  await page.evaluate(() => { __COLREG__.voyage.session.own.helm = 0; });
+  await page.click('#voy-rudder');
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.helm), 0, 'the readout is not part of the dial');
+  await page.focus('#voy-rai');
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.helm), 10);
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.telegraph), 4, 'arrows on the dial leave the telegraph alone');
+  await page.waitForFunction(() => document.getElementById('voy-rai').getAttribute('aria-valuenow') === '10');
+  await page.keyboard.press('Shift+ArrowLeft');
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.helm), -35, 'Shift puts the helm hard over');
+  await page.evaluate(() => { __COLREG__.voyage.session.own.helm = 0; document.activeElement.blur(); });
+
+  await page.keyboard.press('f');
+  await page.waitForFunction(() => document.documentElement.dataset.immersive === 'true' && getComputedStyle(document.querySelector('.topbar')).display === 'none');
+  assert.ok(await page.evaluate(() => Math.abs(document.getElementById('viewport').getBoundingClientRect().height - innerHeight) < 2), 'the view fills the screen');
+  await page.click('#voy-fullscreen');
+  await page.waitForFunction(() => document.documentElement.dataset.immersive === 'false' && getComputedStyle(document.querySelector('.topbar')).display !== 'none');
+  // Browser full screen, stubbed: a grant that arrives after the user switched
+  // off again is handed back, and leaving it natively (Esc) leaves ours too.
+  const fs = await page.evaluate(async () => {
+    const root = document.documentElement;
+    const log = { exits: 0 };
+    let element = null, grant = null;
+    Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => element });
+    root.requestFullscreen = () => new Promise((resolve) => { grant = () => { element = root; resolve(); }; });
+    document.exitFullscreen = () => { log.exits++; element = null; return Promise.resolve(); };
+    const press = (key) => document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    press('f'); press('f');                       // on, then off before the grant
+    grant(); await new Promise((r) => setTimeout(r, 0));
+    log.lateGrant = { immersive: root.dataset.immersive, native: !!document.fullscreenElement };
+    press('f'); grant(); await new Promise((r) => setTimeout(r, 0));
+    log.entered = root.dataset.immersive;
+    element = null; document.dispatchEvent(new Event('fullscreenchange'));   // the browser's own Esc
+    log.nativeExit = root.dataset.immersive;
+    delete document.fullscreenElement; delete root.requestFullscreen; delete document.exitFullscreen;
+    return log;
+  });
+  assert.deepEqual(fs.lateGrant, { immersive: 'false', native: false }, 'a late grant is handed back');
+  assert.equal(fs.entered, 'true');
+  assert.equal(fs.nativeExit, 'false', 'leaving browser full screen leaves the layout too');
   assert.equal(await page.evaluate(() => __COLREG__.voyage.assess().every((t) => /^Rule \d/.test(t.a.rule))), true);
   await page.locator('#voy-targets .voy-target').first().click();
   await page.waitForFunction(() => document.getElementById('voy-rule').textContent.startsWith('Rule'));
@@ -167,7 +230,7 @@ try {
   console.log('PASS: all modes at 1440, 768, and 390 pixels');
 
   // The running worker must serve its installed snapshot even after a new install.
-  revision = '1.5.1';
+  revision = '1.6.1';
   await page.evaluate(async () => { const reg = await navigator.serviceWorker.getRegistration(); await reg.update(); });
   await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.getRegistration()).waiting));
   await page.waitForFunction(() => [...document.querySelectorAll('.toast__action')].some((button) => button.textContent === 'Reload'));
@@ -175,7 +238,7 @@ try {
     const channel = new MessageChannel();
     const status = new Promise((done) => { channel.port1.onmessage = (event) => done(event.data.appVersion); });
     navigator.serviceWorker.controller.postMessage({ type: 'GET_STATUS' }, [channel.port2]); return status;
-  }), '1.5.0');
+  }), '1.6.0');
   await Promise.all([page.waitForEvent('load'), page.getByRole('button', { name: 'Reload', exact: true }).click()]);
   await ready(page);
   assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).waiting), null);

@@ -161,6 +161,10 @@ const WATER_FRAG = /* glsl */`
   uniform vec4  uLamp[8];     // nearest visible lights: xyz, w = brightness
   uniform vec3  uLampCol[8];
   uniform int   uLampCount;
+  uniform float uWaterLite;   // 1.0 in Lite FX, 0.0 in Full FX
+  uniform vec4  uShipA[8];    // xy = world (x, z), zw = bow unit dir (-sin h, cos h)
+  uniform vec4  uShipB[8];    // x = length (m), y = beam (m), z = speed (kn), w = wakeLen (m)
+  uniform int   uShipCount;
 
   varying vec3  vWorld;
   varying vec3  vNormal;
@@ -177,6 +181,114 @@ const WATER_FRAG = /* glsl */`
     vec2 u = f * f * (3.0 - 2.0 * f);
     return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x),
                mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x), u.y);
+  }
+  // Analytic value-noise gradient (df/dx, df/dy) from a single 4-tap lattice lookup.
+  vec2 vnoiseGrad(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 du = 6.0 * f * (1.0 - f);
+    float a = hash12(i);
+    float b = hash12(i + vec2(1.0, 0.0));
+    float c = hash12(i + vec2(0.0, 1.0));
+    float d = hash12(i + vec2(1.0, 1.0));
+    float k1 = b - a, k2 = c - a, k3 = a - b - c + d;
+    return vec2(du.x * (k1 + k3 * u.y), du.y * (k2 + k3 * u.x));
+  }
+
+  /* Bow-wave cushion, hull-side foam, turbulent stern wake (3–6 L) and faint
+     Kelvin-angle (19.47 deg, tan = 1/sqrt(8)) divergent arms for moving ships.
+     Early-outs per ship on a world/local bounding wedge before any noise. */
+  float shipWakeFoam(vec2 xz, float t) {
+    float foam = 0.0;
+    for (int i = 0; i < 8; i++) {
+      if (i >= uShipCount) break;
+      float spd = uShipB[i].z;
+      if (spd < 0.5) continue;
+      float L = max(1.0, uShipB[i].x);
+      float B = max(1.0, uShipB[i].y);
+      float wakeLen = max(1.0, uShipB[i].w);
+      vec2 d = xz - uShipA[i].xy;
+      float maxR = 0.55 * L + wakeLen;
+      if (abs(d.x) > maxR || abs(d.y) > maxR) continue;
+
+      vec2 fwd = uShipA[i].zw;
+      float halfL = 0.5 * L;
+      float halfB = 0.5 * B;
+      float along = dot(d, fwd);
+      if (along > halfL + max(8.0, B * 0.8) || along < -(halfL + wakeLen)) continue;
+
+      float lat = abs(dot(d, vec2(-fwd.y, fwd.x)));
+      float aftBow = max(0.0, halfL - along);
+      if (lat > halfB + aftBow * 0.42 + max(10.0, B * 0.6)) continue;
+
+      // World-space foam turbulence stays in the water as the vessel moves through it.
+      float n1 = vnoise(xz * 0.14 + vec2(t * 0.11, -t * 0.08));
+      float n2 = uWaterLite < 0.5 ? vnoise(xz * 0.42 - vec2(t * 0.16, t * 0.12)) : n1;
+      float foamN = n1 * 0.55 + n2 * 0.45;
+
+      float spdOn = smoothstep(0.5, 4.5, spd);
+      float spdFast = smoothstep(0.5, 14.0, spd);
+
+      // Approximate waterline half-breadth along the hull.
+      float bowU = clamp((halfL - along) / max(1.0, 0.22 * L), 0.0, 1.0);
+      float sternU = clamp((along + halfL) / max(1.0, 0.16 * L), 0.0, 1.0);
+      float wHull = halfB * mix(0.68, 1.0, sternU) * pow(max(0.0001, bowU), 0.55);
+
+      // 1. White bow-wave cushion at the stem and sweeping back off the forebody.
+      vec2 stemRel = vec2((along - halfL) / max(1.8, B * 0.24), lat / max(1.6, B * 0.28));
+      float bowTip = (1.0 - smoothstep(0.3, 1.35, length(stemRel))) * (0.65 + 0.35 * n2);
+      float shU = (lat - (wHull + aftBow * 0.14)) / max(1.5, B * 0.22);
+      float shEnv = smoothstep(-1.5, max(1.5, 0.03 * L), aftBow)
+                  * (1.0 - smoothstep(0.08 * L, 0.28 * L, aftBow));
+      float bowWave = max(bowTip, exp(-shU * shU) * shEnv * (0.58 + 0.42 * foamN))
+                    * (0.55 + 0.45 * spdFast) * spdOn;
+
+      // 2. Foam ribbon along both hull sides, fading aft toward the stern.
+      float hullMask = smoothstep(-halfL - 2.0, -halfL + 3.0, along)
+                     * (1.0 - smoothstep(halfL - 1.0, halfL + 2.0, along));
+      float sideOut = lat - wHull;
+      float sideW = max(1.6, B * 0.24) * (0.75 + 0.55 * clamp(0.5 - along / max(1.0, L), 0.0, 1.0))
+                  * (0.5 + 0.5 * spdFast);
+      float sideBand = smoothstep(-max(1.0, halfB * 0.22), 0.25, sideOut)
+                     * (1.0 - smoothstep(0.0, sideW, sideOut));
+      float sideFade = mix(0.45, 0.95, smoothstep(-halfL, halfL * 0.65, along));
+      float sideFoam = hullMask * sideBand * sideFade
+                     * smoothstep(0.18, 0.72, foamN + 0.28 * (1.0 - clamp(sideOut / sideW, 0.0, 1.0)))
+                     * spdOn;
+
+      // 3. Turbulent wake strip behind the stern, widening and breaking up over 3–6 L.
+      float behind = -halfL - along;
+      float tWake = clamp(behind / max(1.0, wakeLen), 0.0, 1.0);
+      float wakeHalfW = halfB * (0.88 + 1.45 * pow(max(0.0001, tWake), 0.75));
+      float crossN = lat / max(1.0, wakeHalfW);
+      float wakeEdge = 1.0 - smoothstep(0.42, 1.06, crossN + (n1 - 0.5) * 0.28);
+      float propCore = 0.65 + 0.35 * (1.0 - smoothstep(0.0, 0.48, crossN));
+      float edgeU = (crossN - 0.68) * 4.8;
+      float edgeRibbon = 0.24 * exp(-edgeU * edgeU) * (1.0 - tWake);
+      float rem = max(0.0, 1.0 - tWake);
+      float wakeEnv = smoothstep(-max(1.5, L * 0.03), max(1.5, L * 0.03), behind) * rem * sqrt(rem);
+      float turb = smoothstep(0.16 + 0.44 * tWake, 0.76 + 0.16 * tWake, foamN + 0.32 * (1.0 - tWake));
+      // White only close astern; further back it is aerated water, not foam.
+      float sternWake = wakeEnv * wakeEdge * (propCore + edgeRibbon) * turb
+                      * (0.55 + 0.45 * spdFast) * spdOn * mix(1.0, 0.4, sqrt(tWake));
+
+      // 4. Faint Kelvin-angle (19.47 deg) arms for faster ships (> ~8 kn).
+      float kelvin = 0.0;
+      float kelvinGain = smoothstep(7.5, 13.5, spd);
+      if (uWaterLite < 0.5 && kelvinGain > 0.001 && aftBow > 0.0) {
+        float armLat = halfB * 0.22 + aftBow * 0.353553;
+        float armW = max(2.0, B * 0.2) + aftBow * 0.032;
+        float armU = (lat - armLat) / armW;
+        float armEnv = smoothstep(0.02 * L, 0.18 * L, aftBow)
+                     * (1.0 - smoothstep(0.15 * wakeLen, 0.6 * wakeLen, aftBow));
+        float cusp = 0.72 + 0.28 * sin(aftBow * (6.2831853 / max(10.0, L * 0.18)) - lat * 0.22);
+        // Divergent waves are crests, not foam: keep the arms a faint sheen.
+        kelvin = kelvinGain * armEnv * exp(-armU * armU) * cusp * (0.55 + 0.45 * n1) * 0.14;
+      }
+
+      foam = max(foam, max(max(bowWave * 0.92, sideFoam * 0.72), max(sternWake * 0.66, kelvin)));
+    }
+    return clamp(foam, 0.0, 1.0);
   }
 
   /* Water depth under this point, from the scenario's terrain. Open water
@@ -222,7 +334,33 @@ const WATER_FRAG = /* glsl */`
     float dz = 0.0;
     if (fade > 0.001) addDetail(vWorld.xz, uTime, dx, dz);
 
-    vec3 N = normalize(vec3(vNormal.x - dx * fade, vNormal.y, vNormal.z - dz * fade));
+    // Daytime fine wind-ripple normal perturbation: two crossed scrolling noise
+    // octaves (~1/28 m and ~1/11 m; one octave in Lite FX), scaled by sea state
+    // and faded with distance and dayMix so night reflections stay crisp.
+    vec2 windN = vec2(0.0);
+    float windFar = 1.0 - smoothstep(260.0, 1450.0, vDist);
+    float windDay = smoothstep(0.08, 0.65, uDayMix);
+    if (windFar > 0.001 && windDay > 0.001) {
+      float windAmp = windDay * (0.045 + 0.095 * clamp(uChop, 0.0, 2.5));
+      vec2 d1 = vec2(0.82, 0.57), p1 = vec2(-0.57, 0.82);
+      vec2 uv1 = vec2(dot(vWorld.xz, d1), dot(vWorld.xz, p1) * 0.78) * (1.0 / 28.0)
+               + vec2(uTime * 0.055, uTime * 0.012);
+      vec2 g1 = vnoiseGrad(uv1);
+      windN += (g1.x * d1 + g1.y * p1 * 0.78) * windFar * 0.65;
+      if (uWaterLite < 0.5) {
+        float windNear = 1.0 - smoothstep(90.0, 560.0, vDist);
+        if (windNear > 0.001) {
+          vec2 d2 = vec2(-0.48, 0.88), p2 = vec2(-0.88, -0.48);
+          vec2 uv2 = vec2(dot(vWorld.xz, d2), dot(vWorld.xz, p2) * 0.82) * (1.0 / 11.0)
+                   + vec2(uTime * 0.11, -uTime * 0.025);
+          vec2 g2 = vnoiseGrad(uv2);
+          windN += (g2.x * d2 + g2.y * p2 * 0.82) * windNear * 0.55;
+        }
+      }
+      windN *= windAmp;
+    }
+
+    vec3 N = normalize(vec3(vNormal.x - dx * fade - windN.x, vNormal.y, vNormal.z - dz * fade - windN.y));
     vec3 V = normalize(cameraPosition - vWorld);
     vec3 L = normalize(uSunDir);
 
@@ -263,8 +401,9 @@ const WATER_FRAG = /* glsl */`
     float lambert = max(dot(N, L), 0.0);
     col += uHorizon * lambert * 0.06 * uDayMix;
 
-    // Surf along the shore and white horses on the crests in a rough sea,
-    // evaluated only near the eye and where either can appear.
+    // Surf along the shore, white horses in a rough sea, and vessel bow waves / wakes.
+    vec3 foamCol = mix(vec3(0.07, 0.09, 0.12), vec3(0.92, 0.95, 0.96), uDayMix);
+    float foam = 0.0;
     float near = 1.0 - smoothstep(250.0, 1400.0, vDist);
     if (near > 0.001 && (depth < 2.8 || uChop > 0.7)) {
       float grain = vnoise(vWorld.xz * 0.35 + vec2(uTime * 0.21, -uTime * 0.13));
@@ -272,9 +411,17 @@ const WATER_FRAG = /* glsl */`
                    grain * 0.6 + 0.4 * (0.5 + 0.5 * sin(uTime * 1.3 - depth * 2.4)));
       float crest = smoothstep(0.72, 0.97, vCrest) * smoothstep(0.7, 2.0, uChop)
                   * smoothstep(0.55, 0.8, vnoise(vWorld.xz * 0.12 + uTime * 0.05) * 0.5 + grain * 0.5);
-      vec3 foamCol = mix(vec3(0.07, 0.09, 0.12), vec3(0.92, 0.95, 0.96), uDayMix);
-      col = mix(col, foamCol, clamp(max(surf * 0.85, crest * 0.75) * near, 0.0, 1.0));
+      foam = max(surf * 0.85, crest * 0.75) * near;
     }
+    float wakeNear = uWaterLite > 0.5 ? 1.0 - smoothstep(400.0, 1400.0, vDist)
+                                      : 1.0 - smoothstep(700.0, 2600.0, vDist);
+    if (uShipCount > 0 && wakeNear > 0.001) {
+      // No wake on the banks; dimmer at night so it never greys out light reflections.
+      float sFoam = shipWakeFoam(vWorld.xz, uTime) * wakeNear * mix(0.32, 1.0, uDayMix)
+                  * smoothstep(0.0, 0.8, depth);
+      foam = max(foam, sFoam);
+    }
+    if (foam > 0.001) col = mix(col, foamCol, clamp(foam, 0.0, 1.0));
 
     float fog = smoothstep(uFogNear, uFogFar, vDist);
     col = mix(col, uFogColor, fog);
@@ -543,7 +690,11 @@ export async function initScene(ctx) {
     uSeabedBox: { value: new THREE.Vector4(1, 0, 0, 0) },
     uLamp: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) },
     uLampCol: { value: Array.from({ length: 8 }, () => new THREE.Color()) },
-    uLampCount: { value: 0 }
+    uLampCount: { value: 0 },
+    uWaterLite: { value: lite ? 1 : 0 },
+    uShipA: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) },
+    uShipB: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) },
+    uShipCount: { value: 0 }
   };
   // A 1×1 "deep everywhere" stand-in until a world supplies its seabed.
   const noSeabed = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
@@ -789,7 +940,7 @@ export async function initScene(ctx) {
     controls.minDistance = profile.minDistance;
     controls.maxDistance = profile.maxDistance;
     setFog(profile.fogNear, profile.fogFar);
-    if (profile === PROFILES.default) { setHaze(0); setClouds(0); setSeabed(null); setWaterLamps([]); }
+    if (profile === PROFILES.default) { setHaze(0); setClouds(0); setSeabed(null); setWaterLamps([]); setWaterShips([]); }
   }
 
   /** 0 = clear air … 1 = thick fog: hides stars and clouds, greys the sky. */
@@ -811,6 +962,54 @@ export async function initScene(ctx) {
       waterUniforms.uLampCol.value[i].copy(l.color);
     }
     waterUniforms.uLampCount.value = n;
+  }
+
+  /**
+   * Moving vessels whose bow waves, side foam, stern wakes and Kelvin arms are
+   * drawn in the water shader (max 8 Full FX, 3 Lite FX; vessels under 0.5 kn
+   * are ignored). Nearest vessels to the camera take priority.
+   *
+   * Coordinate convention (matches voyage.js place() and sim-world.js X()):
+   *   x = -e, z = n   Three.js world metres (+Z = north, -X = east / starboard)
+   *   heading         true compass heading in radians clockwise from north
+   *                   (s.heading * Math.PI / 180); bow points along
+   *                   (-sin(heading), 0, cos(heading)) in Three.js world space
+   *   speed           forward speed in knots (< 0.5 produces no wake)
+   *   length, beam    hull overall length and beam in metres
+   *
+   * @param {Array<{x:number, z:number, heading:number, speed:number, length:number, beam:number}>} list
+   */
+  const shipPool = [];
+  const shipActive = [];
+  function setWaterShips(list) {
+    const cap = waterUniforms.uWaterLite.value > 0.5 ? 3 : 8;
+    let count = 0;
+    if (list?.length) {
+      const cx = camera.position.x, cz = camera.position.z;
+      for (let i = 0; i < list.length; i++) {
+        const s = list[i];
+        if (!s || !(s.speed >= 0.5) || !(s.length > 0) || !(s.beam > 0)) continue;
+        if (!Number.isFinite(s.x + s.z + s.heading + s.speed)) continue;
+        const dx = s.x - cx, dz = s.z - cz;
+        const slot = shipPool[count] ?? (shipPool[count] = { s: null, d2: 0 });
+        slot.s = s;
+        slot.d2 = dx * dx + dz * dz;
+        count++;
+      }
+    }
+    shipActive.length = count;
+    for (let i = 0; i < count; i++) shipActive[i] = shipPool[i];
+    if (count > cap) shipActive.sort((a, b) => a.d2 - b.d2);
+    const n = Math.min(cap, count);
+    for (let i = 0; i < n; i++) {
+      const s = shipActive[i].s;
+      const fx = -Math.sin(s.heading);
+      const fz = Math.cos(s.heading);
+      const wakeLen = s.length * clamp(3 + (s.speed - 1) * 0.2, 3, 6);
+      waterUniforms.uShipA.value[i].set(s.x, s.z, fx, fz);
+      waterUniforms.uShipB.value[i].set(s.length, s.beam, s.speed, wakeLen);
+    }
+    waterUniforms.uShipCount.value = n;
   }
 
   /** Cloud cover for the sky dome, 0 … 1. */
@@ -845,6 +1044,8 @@ export async function initScene(ctx) {
     const isLite = mode === 'lite';
     renderer.setPixelRatio(isLite ? 1 : Math.min(devicePixelRatio, 2));
     skyUniforms.uOctaves.value = isLite ? 3 : 5;
+    waterUniforms.uWaterLite.value = isLite ? 1 : 0;
+    if (isLite && waterUniforms.uShipCount.value > 3) waterUniforms.uShipCount.value = 3;
     starUniforms.uSize.value = 2.3 * renderer.getPixelRatio();
 
     const segments = isLite ? SEA_SEGMENTS.lite : SEA_SEGMENTS.full;
@@ -895,9 +1096,10 @@ export async function initScene(ctx) {
     THREE, renderer, scene, camera, controls,
     vesselAnchor, targetAnchor,
     onFrame, resetCamera, lookFromBearing, frameArea, getBearing, getRange,
-    setDaylight, setPerf, setControlsDriven, setRangeProfile, setFog, setSeaState, setHaze, setClouds, setSeabed, setWaterLamps, dispose,
+    setDaylight, setPerf, setControlsDriven, setRangeProfile, setFog, setSeaState, setHaze, setClouds, setSeabed, setWaterLamps, setWaterShips, dispose,
     get haze() { return haze; },
     get waterLamps() { return waterUniforms.uLampCount.value; },
+    get waterShips() { return waterUniforms.uShipCount.value; },
     get starOpacity() { return stars.visible ? starUniforms.uOpacity.value : 0; },
     get fps() { return fps; },
     /** 0 = night … 1 = day, including the transition. */

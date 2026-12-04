@@ -19,6 +19,7 @@
 import {
   SCENARIOS, OWN_SHIPS, KN, NM, mulberry32, makeShipSpec, createOwnShip, stepOwnShip, createTraffic,
   assessTarget, closestApproach, shipsCollide, groundingPoints, mountLights, lightRangeNm, telegraphEntry,
+  underKeel, overGround, engineReversing, groundVelocity, TELEGRAPH,
   colregEntryId, RUDDER_MAX, distance
 } from './sim-core.js';
 import { createShipMaterials, buildShip } from './ship-models.js';
@@ -47,9 +48,9 @@ export const VISIBILITY = Object.freeze({
   fog: { label: 'Fog — about 0.3 nm', fogNear: 30, fogFar: 750, visual: 560, restricted: true, haze: 1 }
 });
 export const SEA_STATES = Object.freeze({
-  calm: { label: 'Calm', chop: 0.35, clouds: 0.2 },
-  moderate: { label: 'Moderate', chop: 1, clouds: 0.45 },
-  rough: { label: 'Rough', chop: 2, clouds: 0.8 }
+  calm: { label: 'Calm', chop: 0.35, clouds: 0.2, windKn: 6 },
+  moderate: { label: 'Moderate', chop: 1, clouds: 0.45, windKn: 16 },
+  rough: { label: 'Rough', chop: 2, clouds: 0.8, windKn: 28 }
 });
 export const DENSITIES = Object.freeze(['light', 'moderate', 'heavy']);
 export const VOYAGE_DEFAULTS = Object.freeze({ scenario: 'strait', ship: 'container', density: 'moderate', visibility: 'clear', sea: 'moderate' });
@@ -316,7 +317,9 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     v.holder.position.set(-s.e, heave, s.n);
     v.holder.rotation.set(pitch, -s.heading * RAD, roll, 'YXZ');
     v.roll = roll;
-    // Wake from the stern, length and strength with speed.
+    // The water shader draws bow waves and wakes where it can (setWaterShips);
+    // otherwise a wake ribbon from the stern, length and strength with speed.
+    if (scene.setWaterShips) { v.wake.visible = false; return; }
     const h = s.heading * RAD;
     const sternE = s.e - Math.sin(h) * L * 0.48, sternN = s.n - Math.cos(h) * L * 0.48;
     v.wake.position.set(-sternE, 0.12 + chop * 0.28, sternN);
@@ -364,8 +367,12 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       vis: VISIBILITY[settings.visibility], sea: SEA_STATES[settings.sea],
       stats: { distance: 0, closest: Infinity, closestName: '', alerts: new Map() },
       active: new Map(), log: [], alerts: [], warnClock: 0, panelClock: 0, radarClock: 0, landClock: 0, hudClock: 0,
-      label: `${scenario.label} · ${shipDef.label}`, ownKey: settings.ship, density: settings.density
+      label: `${scenario.label} · ${shipDef.label}`, ownKey: settings.ship, density: settings.density,
+      depthAt: (e, n) => (scenario.seabedAt ?? scenario.heightAt).call(scenario, e, n), ukc: null
     };
+    session.stats.minUkc = Infinity;
+    // The wind keeps one direction for the voyage (to the nearest 10°); the sea state sets its strength.
+    own.env = { current: scenario.current ?? null, windFrom: Math.round(mulberry32(seed ^ 0x3d1)() * 36) * 10 % 360, windKn: 0 };
     session.ownVisual = createVisual(own, true);
     look.yaw = 0; look.pitch = -1.5;
     applyConditions();
@@ -384,6 +391,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     if (!session) return;
     session.vis = VISIBILITY[settings.visibility];
     session.sea = SEA_STATES[settings.sea];
+    if (session.own.env) session.own.env.windKn = session.sea.windKn ?? 0;
     if (active) {
       scene.setFog(session.vis.fogNear, session.vis.fogFar);
       scene.setSeaState(session.sea.chop);
@@ -426,6 +434,13 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     const aground = groundingPoints(own, scenario.isLand);
     if (aground.length) {
       finish('grounding', `Aground — ${aground.join(' and ')} on the ${scenario.id === 'harbour' ? 'shore or breakwater' : 'shore'}.`);
+      return;
+    }
+    const keel = underKeel(own, session.depthAt);
+    session.ukc = keel;
+    stats.minUkc = Math.min(stats.minUkc, keel.ukc);
+    if (keel.ukc <= 0) {
+      finish('grounding', `Touched bottom in ${keel.depth.toFixed(1)} m of water: draught ${own.spec.T} m${keel.squat >= 0.1 ? `, squat ${keel.squat.toFixed(1)} m` : ''}.`);
       return;
     }
     if (!session.completed && scenario.done(own)) {
@@ -653,6 +668,32 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   const reflections = [];
   const reflectPool = [];
   const lookDir = new THREE.Vector3();
+  /* Moving hulls for the water shader's bow waves and wakes, in Three.js
+     world space (x = −east, z = north), heading in radians, speed in knots. */
+  const wakeShips = [];
+  const wakePool = [];
+  function updateWaterShips() {
+    if (!scene.setWaterShips || !session) return;
+    let n = 0;
+    const take = (s) => {
+      const kn = s.speed / KN;
+      if (kn < 0.5 || s.status === 'moored') return;
+      const item = wakePool[n] ?? (wakePool[n] = { x: 0, z: 0, heading: 0, speed: 0, length: 0, beam: 0 });
+      item.x = -s.e;
+      item.z = s.n;
+      item.heading = s.heading * RAD;
+      item.speed = kn;
+      item.length = s.spec.L;
+      item.beam = s.spec.B;
+      n++;
+    };
+    take(session.own);
+    for (const s of session.traffic.ships) if (s.alive !== false) take(s);
+    wakeShips.length = n;
+    for (let i = 0; i < n; i++) wakeShips[i] = wakePool[i];
+    scene.setWaterShips(wakeShips);
+  }
+
   function reflectLights() {
     if (!scene.setWaterLamps) return;
     // From the bridge your own lights are behind the eye or masked by the ship.
@@ -730,6 +771,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       chop: session.sea.chop, lineOfSight, glowScale, frameDt: f.dt
     });
     reflectLights();
+    updateWaterShips();
     updateMarker();
     session.hudClock += f.dt;
     if (session.hudClock > 0.1) { session.hudClock = 0; updateHud(); }
@@ -744,6 +786,11 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   function scenarioWarnings() {
     const list = session.scenario.warnings(session.own) ?? [];
     session.scenarioAlerts = list.map((w) => ({ id: `sc:${w.id}`, level: 1, rule: w.rule, text: w.text }));
+    const keel = session.ukc;
+    if (keel && keel.ukc < 1) {
+      const squat = keel.squat >= 0.1 ? ` (squat ${keel.squat.toFixed(1)} m)` : '';
+      session.scenarioAlerts.push({ id: 'ukc', level: 2, rule: 'Rule 6(a)(vi)', text: `Shallow water: ${Math.max(0, keel.ukc).toFixed(1)} m under the keel${squat} — slow down or stand off.` });
+    }
   }
 
   /* ── HUD ───────────────────────────────────────────────────────────── */
@@ -753,31 +800,87 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     if (el && el.textContent !== value) el.textContent = value;
   };
 
+  const pad3 = (deg) => String(Math.round(norm360(deg)) % 360).padStart(3, '0');
+  const setAttr = (el, name, value) => { if (el && el.getAttribute(name) !== value) el.setAttribute(name, value); };
+  const setVar = (el, name, value) => { if (el && el.style.getPropertyValue(name) !== value) el.style.setProperty(name, value); };
+  const helmText = (a) => { const r = Math.round(a); return r === 0 ? 'Midships' : `${r > 0 ? 'Starboard' : 'Port'} ${Math.abs(r)}°`; };
+  // Telegraph notches from the top of the lever: Full ahead (0) to Full astern (7).
+  const NOTCHES = [...TELEGRAPH].reverse();
+  const notchOf = (frac) => {
+    for (let i = 0; i < NOTCHES.length - 1; i++) {
+      const a = NOTCHES[i].frac, b = NOTCHES[i + 1].frac;
+      if (frac <= a && frac >= b) return i + (a - frac) / (a - b || 1);
+    }
+    return frac > 0 ? 0 : NOTCHES.length - 1;
+  };
+
   function updateHud() {
     const { own } = session;
     hudText('hdg', `${(norm360(own.heading)).toFixed(1).padStart(5, '0')}°`);
     const kn = own.speed / KN;
     hudText('spd', `${kn < 0 ? '−' : ''}${Math.abs(kn).toFixed(1)}`);
     const rot = own.rot * 60;
-    hudText('rot', `${rot >= 0.5 ? 'S' : rot <= -0.5 ? 'P' : ''}${Math.abs(rot).toFixed(0)}°/min`);
-    // The text gives the helm order; the bar shows the rudder angle indicator,
-    // with a tick at the order while the steering gear is still moving.
+    hudText('rot', `${rot >= 0.5 ? 'S' : rot <= -0.5 ? 'P' : ''}${Math.abs(rot).toFixed(0)}`);
+    const [cog, sog] = overGround(own);
+    hudText('cog', sog < 0.05 * KN ? '—' : `${pad3(cog)}°`);
+    hudText('sog', (sog / KN).toFixed(1));
+    const keel = session.ukc;
+    hudText('ukc', !keel ? '—' : keel.ukc > 99 ? '>99' : Math.max(0, keel.ukc).toFixed(1));
+    setAttr($('ukc-cell'), 'data-warn', !keel ? 'false' : keel.ukc < 1 ? 'danger' : keel.ukc < 2.5 ? 'caution' : 'false');
+    const env = own.env;
+    hudText('wind', env?.windKn ? `${pad3(env.windFrom)}° ${env.windKn} kn` : 'Calm');
+    const set = env?.current?.(own.e, own.n);
+    const drift = set ? Math.hypot(set[0], set[1]) / KN : 0;
+    hudText('set', drift < 0.05 ? 'Slack' : `${pad3(Math.atan2(set[0], set[1]) * 180 / Math.PI)}° ${drift.toFixed(1)} kn`);
+
+    // Rudder angle indicator: the needle is the rudder, the rim marker the helm order.
     const helm = own.helm ?? own.rudder;
-    const angle = (a) => { const r = Math.round(a); return r === 0 ? 'Midships' : `${r > 0 ? 'Stbd' : 'Port'} ${Math.abs(r)}°`; };
     const moving = Math.abs(helm - own.rudder) > 0.5;
     const actual = Math.round(own.rudder);
-    hudText('rudder', moving ? `${angle(helm)} · ${actual > 0 ? 'S' : actual < 0 ? 'P' : ''}${Math.abs(actual)}°` : angle(helm));
-    const bar = $('rudder-bar');
-    if (bar) {
-      bar.style.setProperty('--rudder', String(own.rudder / RUDDER_MAX));
-      bar.style.setProperty('--helm', String(helm / RUDDER_MAX));
-      bar.dataset.moving = String(moving);
-    }
+    hudText('rudder', moving ? `${helmText(helm)} · ${actual > 0 ? 'S' : actual < 0 ? 'P' : ''}${Math.abs(actual)}°` : helmText(helm));
+    const helmBox = $('helm');
+    setVar(helmBox, '--rudder', `${(own.rudder * 2).toFixed(2)}deg`);
+    setVar(helmBox, '--helm', `${(helm * 2).toFixed(2)}deg`);
+    setAttr(helmBox, 'data-moving', String(moving));
+    const rai = $('rai');
+    setAttr(rai, 'aria-valuenow', String(Math.round(helm)));
+    setAttr(rai, 'aria-valuetext', helmText(helm));
+
+    // Engine telegraph: the lever is the order, the pip beside it the engine.
     const tel = telegraphEntry(own.telegraph);
+    const reversing = engineReversing(own);
     hudText('telegraph', tel.label);
+    const engine = own.engine ?? tel.frac;
+    hudText('engine', reversing ? (engine === 0 ? 'Engine reversing' : 'Engine stopping')
+      : engine === 0 ? 'Engine stopped' : `Engine ${engine > 0 ? 'ahead' : 'astern'} ${Math.round(Math.abs(engine) * 100)} %`);
     const telEl = $('telegraph');
     if (telEl) telEl.dataset.order = String(own.telegraph);
-    hudText('thruster', own.thruster ? `Bow thruster ${own.thruster > 0 ? 'stbd' : 'port'}` : '');
+    const telBox = $('tel');
+    setAttr(telBox, 'data-order', String(own.telegraph));
+    setAttr(telBox, 'data-reversing', String(reversing));
+    setVar(telBox, '--lever', String(4 - own.telegraph));
+    setVar(telBox, '--rpm', notchOf(own.engine ?? tel.frac).toFixed(3));
+    for (const btn of telNotches) {
+      const on = Number(btn.dataset.voyTel) === own.telegraph;
+      setAttr(btn, 'aria-checked', String(on));
+      btn.tabIndex = on ? 0 : -1;
+    }
+
+    // Bow thruster: loses its grip as she gathers way (none above 4 kn).
+    const grip = Math.abs(kn) >= 4 ? 'none' : Math.abs(kn) >= 2 ? 'part' : 'full';
+    setAttr($('thr'), 'data-grip', grip);
+    for (const btn of thrButtons) {
+      if (btn.dataset.voyThr === '0') continue;
+      if (grip === 'none') setAttr(btn, 'aria-description', 'Ineffective above 4 knots');
+      else if (btn.hasAttribute('aria-description')) btn.removeAttribute('aria-description');
+    }
+    setAttr($('thr'), 'data-on', String(!!own.thruster));
+    for (const btn of thrButtons) {
+      const on = Number(btn.dataset.voyThr) === own.thruster;
+      setAttr(btn, 'aria-checked', String(on));
+      btn.tabIndex = on ? 0 : -1;
+    }
+    hudText('thruster', !own.thruster ? 'Off' : `${own.thruster > 0 ? 'Stbd' : 'Port'}${grip === 'none' ? ' · no grip' : ''}`);
     hudText('clock', formatClock(session.time));
     hudText('warp', session.paused ? 'Paused' : `×${WARPS[session.warpIndex]}`);
     hud.dataset.paused = String(session.paused);
@@ -906,11 +1009,11 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       g.fillStyle = hot ? '#ff5d4d' : '#ffcf5a';
       const r = clamp(s.spec.L / 90, 1.4, 3.6);
       g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
-      if (s.speed > 0.3) {
-        const hs = s.heading * RAD;
-        const len = (s.speed * vecT / rangeM) * R;
+      const [tve, tvn] = groundVelocity(s);
+      if (Math.hypot(tve, tvn) > 0.3) {
+        const k = (vecT / rangeM) * R;
         g.strokeStyle = hot ? 'rgba(255, 93, 77, 0.9)' : 'rgba(255, 207, 90, 0.75)';
-        g.beginPath(); g.moveTo(x, y); g.lineTo(x + Math.sin(hs) * len, y - Math.cos(hs) * len); g.stroke();
+        g.beginPath(); g.moveTo(x, y); g.lineTo(x + tve * k, y - tvn * k); g.stroke();
       }
       if (s.id === selectedId) {
         g.strokeStyle = '#7fe7ff';
@@ -920,10 +1023,12 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     // Own ship.
     g.fillStyle = '#e9fff4';
     g.beginPath(); g.arc(c, c, 2.4, 0, Math.PI * 2); g.fill();
-    if (own.speed > 0.3) {
-      const len = (own.speed * vecT / rangeM) * R;
+    // True vectors over the ground: sternway, set and leeway show as they are.
+    const [ove, ovn] = groundVelocity(own);
+    if (Math.hypot(ove, ovn) > 0.15) {
+      const k = (vecT / rangeM) * R;
       g.strokeStyle = '#e9fff4';
-      g.beginPath(); g.moveTo(c, c); g.lineTo(c + Math.sin(h) * len, c - Math.cos(h) * len); g.stroke();
+      g.beginPath(); g.moveTo(c, c); g.lineTo(c + ove * k, c - ovn * k); g.stroke();
     }
     g.restore();
     // Bearing ring.
@@ -941,7 +1046,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       g.stroke();
       if (b % 90 === 0) g.fillText(String(b).padStart(3, '0'), c + Math.sin(a) * (R - 10), c - Math.cos(a) * (R - 10));
     }
-    hudText('radar-range', `${RADAR_RANGES[radarIndex]} NM · rings ${(RADAR_RANGES[radarIndex] / 3).toFixed(2).replace(/\.?0+$/, '')}`);
+    hudText('radar-range', `${RADAR_RANGES[radarIndex]} NM`);
+    hudText('radar-rings', ` · rings ${(RADAR_RANGES[radarIndex] / 3).toFixed(2).replace(/\.?0+$/, '')}`);
   }
 
   /* ── Side panel ────────────────────────────────────────────────────── */
@@ -1098,6 +1204,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
         ['Time on passage', formatClock(session.time)],
         ['Distance run', `${fmtNm(stats.distance)} nm`],
         ['Closest approach', Number.isFinite(stats.closest) ? `${Math.round(stats.closest)} m (centres) — ${stats.closestName}` : '—'],
+        ['Least under-keel clearance', Number.isFinite(stats.minUkc) ? `${Math.max(0, stats.minUkc).toFixed(1)} m` : '—'],
         ['Rule prompts', stats.alerts.size ? [...stats.alerts].map(([rule, n]) => `${rule} ×${n}`).join(', ') : 'none']
       ];
       dl.replaceChildren(...rows.map(([k, val]) => {
@@ -1144,10 +1251,46 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     'range-in': () => { radarIndex = Math.max(0, radarIndex - 1); },
     'range-out': () => { radarIndex = Math.min(RADAR_RANGES.length - 1, radarIndex + 1); },
     short: () => soundHorn(1),
-    long: () => soundHorn(4.5)
+    long: () => soundHorn(4.5),
+    fullscreen: () => setImmersive(!immersive)
   };
 
+  /* Full screen: the 3D view and its HUD fill the screen. The browser's own
+     full screen is asked for where it exists (not on iPhone); the layout
+     change alone works everywhere. */
+  let immersive = false;
+  let nativeFullscreen = false;
+  function setImmersive(next) {
+    next = !!next && active;
+    if (next !== immersive) {
+      immersive = next;
+      document.documentElement.dataset.immersive = String(next);
+      const btn = $('fullscreen');
+      if (btn) {
+        btn.setAttribute('aria-pressed', String(next));
+        btn.setAttribute('aria-label', next ? 'Exit full screen' : 'Full screen');
+        btn.title = next ? 'Exit full screen (F or Esc)' : 'Full screen (F)';
+      }
+    }
+    const doc = document.documentElement;
+    if (next && !document.fullscreenElement && doc.requestFullscreen) {
+      doc.requestFullscreen({ navigationUI: 'hide' }).then(() => {
+        nativeFullscreen = true;
+        // Switched off again while the request was pending.
+        if (!immersive) { nativeFullscreen = false; document.exitFullscreen?.().catch(() => {}); }
+      }, () => {});
+    } else if (!next && document.fullscreenElement && nativeFullscreen) {
+      nativeFullscreen = false;
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }
+  on(document, 'fullscreenchange', () => {
+    // Leaving the browser's full screen (Esc, system gesture) leaves ours too.
+    if (!document.fullscreenElement && nativeFullscreen) { nativeFullscreen = false; setImmersive(false); }
+  });
+
   function run(name, big = false) {
+    if (name === 'fullscreen') { setImmersive(!immersive); return true; }
     if (!session || !commands[name]) return false;
     commands[name](big);
     updateHud();
@@ -1160,6 +1303,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (TYPING.has(ev.target?.tagName) || ev.target?.isContentEditable) return;
     if (ev.target?.closest?.('.modes__list, dialog')) return;
+    if (ev.key === 'Escape' && immersive) { setImmersive(false); ev.preventDefault(); return; }
+    if ((ev.key === 'f' || ev.key === 'F') && !ev.repeat) { setImmersive(!immersive); ev.preventDefault(); return; }
     const map = {
       ArrowLeft: 'port', ArrowRight: 'stbd', ArrowUp: 'ahead', ArrowDown: 'astern', x: 'mid', X: 'mid',
       q: 'thr-port', Q: 'thr-port', e: 'thr-stbd', E: 'thr-stbd', ' ': 'pause', '[': 'slower', ']': 'faster',
@@ -1177,6 +1322,124 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
 
   for (const btn of document.querySelectorAll('[data-voy-cmd]')) {
     on(btn, 'click', (ev) => run(btn.dataset.voyCmd, ev.shiftKey));
+  }
+
+  // Engine telegraph: click a notch, or drag the lever along the scale.
+  const telNotches = [...document.querySelectorAll('[data-voy-tel]')];
+  const telScale = $('tel-scale');
+  const orderTelegraph = (order) => {
+    if (!session || session.result) return;
+    session.own.telegraph = clamp(order, -3, 4);
+    updateHud();
+  };
+  const notchAt = (y) => {
+    const box = telScale.getBoundingClientRect();
+    if (!box.height) return session?.own.telegraph ?? 0;
+    const i = clamp(Math.floor(((y - box.top) / box.height) * NOTCHES.length), 0, NOTCHES.length - 1);
+    return NOTCHES[i].order;
+  };
+  let telDrag = null;
+  const telBody = telScale?.parentElement;     // the notches and the lever slot
+  if (telScale && telBody) {
+    on(telBody, 'pointerdown', (ev) => {
+      if (ev.button !== 0 || telDrag !== null) return;   // one finger at a time
+      telDrag = ev.pointerId;
+      telBody.setPointerCapture?.(ev.pointerId);
+      orderTelegraph(notchAt(ev.clientY));
+    });
+    on(telBody, 'pointermove', (ev) => { if (telDrag === ev.pointerId) orderTelegraph(notchAt(ev.clientY)); });
+    const endTel = (ev) => { if (telDrag === ev.pointerId) telDrag = null; };
+    on(telBody, 'pointerup', endTel);
+    on(telBody, 'pointercancel', endTel);
+    on(telBody, 'lostpointercapture', endTel);
+    // Keyboard on the radio group (clicks from Enter/Space arrive as detail 0).
+    on(telScale, 'click', (ev) => {
+      const btn = ev.target.closest('[data-voy-tel]');
+      if (btn && ev.detail === 0) orderTelegraph(Number(btn.dataset.voyTel));
+    });
+  }
+
+  // Helm: drag across the rudder angle indicator to give a helm order.
+  const rai = $('rai');
+  let helmDrag = null;
+  const helmAt = (ev) => {
+    const svg = rai.querySelector('svg').getBoundingClientRect();
+    const px = svg.left + (svg.width * 80) / 160, py = svg.top + (svg.height * 84) / 92;
+    // Below the hub the angle would flip to hard over: treat it as level with it.
+    const deg = Math.atan2(ev.clientX - px, Math.max(1, py - ev.clientY)) * 180 / Math.PI / 2;
+    return clamp(Math.round(deg), -RUDDER_MAX, RUDDER_MAX);
+  };
+  const dial = rai?.querySelector('svg');      // drags start on the dial only, not its readout
+  if (rai && dial) {
+    on(dial, 'pointerdown', (ev) => {
+      if (ev.button !== 0 || helmDrag !== null || !session || session.result) return;
+      helmDrag = ev.pointerId;
+      dial.setPointerCapture?.(ev.pointerId);
+      session.own.helm = helmAt(ev);
+      updateHud();
+    });
+    on(dial, 'pointermove', (ev) => {
+      if (helmDrag !== ev.pointerId || !session || session.result) return;
+      session.own.helm = helmAt(ev);
+      updateHud();
+    });
+    const endHelm = (ev) => { if (helmDrag === ev.pointerId) helmDrag = null; };
+    on(dial, 'pointerup', endHelm);
+    on(dial, 'pointercancel', endHelm);
+    on(dial, 'lostpointercapture', endHelm);
+    // The focused slider keeps every arrow to itself: ← ↓ to port, → ↑ to
+    // starboard in 5° steps (Shift: hard over), PageUp/PageDown 1°, Home/End hard over.
+    on(rai, 'keydown', (ev) => {
+      const step = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5, PageDown: -1, PageUp: 1, Home: -RUDDER_MAX, End: RUDDER_MAX }[ev.key];
+      if (step === undefined || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      ev.stopPropagation();
+      ev.preventDefault();
+      if (!session || session.result) return;
+      const now = Math.round(session.own.helm ?? session.own.rudder);
+      const big = ev.shiftKey && Math.abs(step) === 5;
+      session.own.helm = Math.abs(step) === RUDDER_MAX ? step
+        : clamp(big ? Math.sign(step) * RUDDER_MAX : now + step, -RUDDER_MAX, RUDDER_MAX);
+      updateHud();
+    });
+  }
+
+  // Bow thruster: a three-way switch.
+  const thrButtons = [...document.querySelectorAll('[data-voy-thr]')];
+  for (const btn of thrButtons) {
+    on(btn, 'click', () => {
+      if (!session || session.result) return;
+      session.own.thruster = Number(btn.dataset.voyThr);
+      updateHud();
+    });
+  }
+  // Arrow keys move along the radio groups; the global handler then ignores them.
+  for (const group of [telScale, $('thr')]) {
+    if (!group) continue;
+    on(group, 'keydown', (ev) => {
+      const btn = ev.target.closest('[role="radio"]');
+      if (!btn || !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(ev.key)) return;
+      const items = [...group.querySelectorAll('[role="radio"]')];
+      const forward = group === telScale ? ev.key === 'ArrowDown' || ev.key === 'ArrowRight' : ev.key === 'ArrowRight' || ev.key === 'ArrowDown';
+      const next = items[clamp(items.indexOf(btn) + (forward ? 1 : -1), 0, items.length - 1)];
+      next.focus();
+      next.click();
+      if (group === telScale) orderTelegraph(Number(next.dataset.voyTel));
+      ev.stopPropagation();
+      ev.preventDefault();
+    }, { capture: true });
+  }
+
+  // Whistle: a tap is a short blast; holding it 0.4 s or more a prolonged one.
+  const horn = $('horn');
+  let hornDown = 0;
+  if (horn) {
+    on(horn, 'pointerdown', (ev) => { if (ev.button === 0) hornDown = performance.now(); });
+    on(horn, 'pointerleave', () => { hornDown = 0; });
+    on(horn, 'click', (ev) => {
+      const held = hornDown ? performance.now() - hornDown : 0;
+      hornDown = 0;
+      run(ev.shiftKey || held >= 400 ? 'long' : 'short');
+    });
   }
 
   // Bridge view: drag to look around, wheel or pinch to zoom (binoculars).
@@ -1275,6 +1538,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       else { applyConditions(); applyView(); }
     } else {
       drag = null;
+      setImmersive(false);
       scene.vesselAnchor.visible = true;
       scene.targetAnchor.visible = savedTargetVisible;
       scene.setControlsDriven(true);
