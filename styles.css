@@ -1603,13 +1603,16 @@ kbd {
 
 /* Debrief */
 .voy-debrief {
+  --debrief-bar: color-mix(in srgb, var(--bg-1) 50%, var(--bg-2));
   position: absolute;
   top: 50%;
   left: 50%;
-  width: min(460px, calc(100% - 32px));
+  width: min(520px, calc(100% - 32px));
   max-height: calc(100% - 32px);
+  overflow-x: hidden;
   overflow-y: auto;
-  padding: var(--s-5);
+  overscroll-behavior: contain;
+  padding: var(--s-5) var(--s-5) 0;
   background: rgba(13, 17, 25, 0.94);
   transform: translate(-50%, -50%);
 }
@@ -1619,7 +1622,192 @@ kbd {
 .voy-debrief[data-kind="grounding"] .voy-debrief__title { color: var(--err); }
 .voy-debrief__text { margin-top: var(--s-2); font-size: 14px; line-height: 21px; color: var(--text-1); }
 .voy-debrief .kv__row dd { text-align: right; }
-.voy-debrief .panel__actions { flex-wrap: wrap; }
+.voy-debrief .panel__actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  flex-wrap: wrap;
+  margin: var(--s-4) calc(var(--s-5) * -1) 0;
+  padding: var(--s-3) var(--s-5) var(--s-5);
+  border-top: 1px solid var(--line);
+  background: var(--debrief-bar);
+}
+
+/* Debrief encounter log cards */
+.voy-debrief__encounters { margin-top: var(--s-4); }
+.voy-debrief__subtitle {
+  margin: 0 0 var(--s-2);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+.voy-debrief__none { font-size: 13px; line-height: 19px; color: var(--text-2); }
+.voy-debrief__none[hidden] { display: none; }
+.voy-debrief__more { margin-top: var(--s-2); font-size: 12px; line-height: 17px; color: var(--text-3); }
+.voy-debrief__more[hidden] { display: none; }
+.voy-encs { display: flex; flex-direction: column; gap: var(--s-2); }
+.voy-enc {
+  --enc-edge: var(--line-3);
+  --cpa-color: var(--accent);
+  padding: var(--s-3);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--enc-edge);
+  border-radius: var(--r-md);
+  background: var(--bg-0);
+}
+.voy-enc[data-role="standon"] { --enc-edge: var(--ok); --cpa-color: var(--ok); }
+.voy-enc[data-role="giveway"] { --enc-edge: var(--accent); }
+.voy-enc[data-timing="early"]  { --enc-edge: var(--ok);     --cpa-color: var(--ok); }
+.voy-enc[data-timing="timely"] { --enc-edge: var(--accent); --cpa-color: var(--accent); }
+.voy-enc[data-timing="late"]   { --enc-edge: var(--warn);   --cpa-color: var(--warn); }
+.voy-enc[data-close="true"] {
+  --cpa-color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--line));
+  border-left-color: var(--enc-edge);
+  background: color-mix(in srgb, var(--warn) 6%, var(--bg-0));
+}
+.voy-enc[data-role="radar"] { --enc-edge: var(--line-3); --cpa-color: var(--text-2); }
+.voy-enc[data-role="giveway"][data-timing="none"],
+.voy-enc[data-outcome="collision"] {
+  --enc-edge: var(--err);
+  --cpa-color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 42%, var(--line));
+  border-left-color: var(--err);
+  background: color-mix(in srgb, var(--err) 7%, var(--bg-0));
+}
+
+.voy-enc__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s-1) var(--s-2);
+}
+.voy-enc__name {
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.voy-enc__rule {
+  flex: none;
+  max-width: 100%;
+  padding: 1px 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-xs);
+  background: var(--bg-3);
+  font-family: var(--f-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.voy-enc[data-role="giveway"] .voy-enc__rule {
+  border-color: color-mix(in srgb, var(--warn) 34%, transparent);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
+}
+.voy-enc[data-role="standon"] .voy-enc__rule {
+  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+}
+.voy-enc__situation {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--text-2);
+}
+
+.voy-enc__facts {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: var(--s-2);
+  padding-top: var(--s-2);
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 17px;
+  font-variant-numeric: tabular-nums;
+}
+.voy-enc__fact {
+  display: grid;
+  grid-template-columns: 98px minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--s-2);
+}
+.voy-enc__fact dt { color: var(--text-2); }
+.voy-enc__fact dd { min-width: 0; color: var(--text-1); overflow-wrap: anywhere; }
+
+/* Predicted (hollow) vs achieved (solid) CPA on a shared 0..1 track */
+.voy-enc__cpa {
+  position: relative;
+  height: 16px;
+  margin: var(--s-2) 7px 0;
+}
+.voy-enc__cpa::before {
+  content: "";
+  position: absolute;
+  inset: 50% 0 auto;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line-2);
+  transform: translateY(-50%);
+}
+.voy-enc__cpa::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: min(calc(var(--pred, 0) * 100%), calc(var(--ach, 0) * 100%));
+  right: calc(100% - max(calc(var(--pred, 0) * 100%), calc(var(--ach, 0) * 100%)));
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--cpa-color) 45%, transparent);
+  transform: translateY(-50%);
+}
+.voy-enc__pred,
+.voy-enc__ach {
+  position: absolute;
+  top: 50%;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+.voy-enc__pred {
+  left: calc(var(--pred, 0) * 100%);
+  z-index: 1;
+  width: 13px;
+  height: 13px;
+  border: 2px solid var(--text-2);
+  background: var(--bg-0);
+}
+.voy-enc__ach {
+  left: calc(var(--ach, 0) * 100%);
+  z-index: 2;
+  width: 9px;
+  height: 9px;
+  background: var(--cpa-color);
+}
+
+.voy-enc__notes {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: var(--s-2);
+  padding: var(--s-2) 0 0 var(--s-4);
+  border-top: 1px solid var(--line);
+  list-style: disc;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--text-2);
+}
+.voy-enc__notes li::marker { color: var(--text-3); }
 
 /* Setup panel */
 .voy-scenarios { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s-2); }
@@ -1739,6 +1927,19 @@ button.voy-target[aria-pressed="true"] { background: var(--accent-soft); box-sha
   .voy-alerts { top: auto; left: var(--s-2); right: var(--s-2); bottom: 150px; width: auto; min-width: 0; transform: none; }
   .voy-alert:nth-child(n + 2) { display: none; }
   .voy-scenarios { grid-template-columns: minmax(0, 1fr); }
+  .voy-debrief {
+    width: min(520px, calc(100% - 16px));
+    max-height: calc(100% - 16px);
+    padding: var(--s-4) var(--s-4) 0;
+  }
+  .voy-debrief .panel__actions {
+    margin: var(--s-3) calc(var(--s-4) * -1) 0;
+    padding: var(--s-2) var(--s-4) var(--s-3);
+  }
+  .voy-debrief .panel__actions .btn { padding: 0 var(--s-3); font-size: 13px; }
+  .voy-enc { padding: var(--s-2) var(--s-3); }
+  .voy-enc__facts { font-size: 11.5px; line-height: 16px; }
+  .voy-enc__fact { grid-template-columns: 88px minmax(0, 1fr); }
 }
 
 @media (pointer: coarse) {
@@ -1814,6 +2015,14 @@ button.voy-target[aria-pressed="true"] { background: var(--accent-soft); box-sha
   .voy-console { left: auto; right: var(--s-2); width: min(420px, calc(100% - 16px)); }
   .voy-alerts { top: auto; bottom: var(--s-2); left: var(--s-2); right: auto; width: calc(100% - 448px); min-width: 0; transform: none; }
   .voy-alert:nth-child(n + 2) { display: none; }
+  .voy-debrief {
+    max-height: calc(100% - 16px);
+    padding: var(--s-3) var(--s-4) 0;
+  }
+  .voy-debrief .panel__actions {
+    margin: var(--s-3) calc(var(--s-4) * -1) 0;
+    padding: var(--s-2) var(--s-4) var(--s-3);
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .voy-tel__lever, .voy-rai__needle, .voy-rai__order { transition: none; }
@@ -2105,6 +2314,7 @@ button.voy-target[aria-pressed="true"] { background: var(--accent-soft); box-sha
   background: var(--bg-2);
   box-shadow: none;
 }
+:root[data-perf="lite"] .voy-debrief { --debrief-bar: var(--bg-2); }
 :root[data-perf="lite"] .boot__mark { animation: none; }
 
 @media (prefers-reduced-motion: reduce) {

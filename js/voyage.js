@@ -23,6 +23,7 @@ import {
   colregEntryId, RUDDER_MAX, distance
 } from './sim-core.js';
 import { createShipMaterials, buildShip } from './ship-models.js';
+import { createEncounterLog, noteOrders, trackEncounters, summariseEncounters, recordCollision, overtakingView } from './debrief.js';
 import { buildWorld } from './sim-world.js';
 import { makeGlowTexture, LIGHT_COLOURS } from './lights.js';
 import { visibilityAt, bearingOfLocal, norm360, angleDelta } from './navigation.js';
@@ -408,11 +409,15 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       stats: { distance: 0, closest: Infinity, closestName: '', alerts: new Map() },
       active: new Map(), log: [], alerts: [], warnClock: 0, panelClock: 0, radarClock: 0, landClock: 0, hudClock: 0,
       label: `${scenario.label} · ${shipDef.label}`, ownKey: settings.ship, density: settings.density,
-      depthAt: (e, n) => (scenario.seabedAt ?? scenario.heightAt).call(scenario, e, n), ukc: null
+      depthAt: (e, n) => (scenario.seabedAt ?? scenario.heightAt).call(scenario, e, n), ukc: null,
+      encounters: createEncounterLog(), encounterClock: 0, bankClock: -Infinity
     };
     session.stats.minUkc = Infinity;
     // The wind keeps one direction for the voyage (to the nearest 10°); the sea state sets its strength.
-    own.env = { current: scenario.current ?? null, windFrom: Math.round(mulberry32(seed ^ 0x3d1)() * 36) * 10 % 360, windKn: 0 };
+    own.env = {
+      current: scenario.current ?? null, windFrom: Math.round(mulberry32(seed ^ 0x3d1)() * 36) * 10 % 360, windKn: 0,
+      depthAt: session.depthAt, isLand: (e, n) => scenario.isLand(e, n)
+    };
     session.ownVisual = createVisual(own, true);
     look.yaw = 0; look.pitch = -1.5;
     applyConditions();
@@ -460,9 +465,16 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     rememberPoses();
     const { own, traffic, scenario, stats } = session;
     const e0 = own.e, n0 = own.n;
+    noteOrders(session.encounters, own, session.time);
     stepOwnShip(own, dt);
-    traffic.step(dt, own);
+    traffic.step(dt, own, overtakingView(session.encounters));
     session.time += dt;
+    session.encounterClock += dt;
+    if (session.encounterClock >= 1) {
+      session.encounterClock = 0;
+      trackEncounters(session.encounters, own, traffic.ships, session.time, assessContext());
+    }
+    noteBankEffect(own);
     stats.distance += Math.hypot(own.e - e0, own.n - n0);
     for (const s of traffic.ships) {
       const d = distance(own, s);
@@ -500,6 +512,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   };
 
   function finish(kind, text, other = null) {
+    if (kind === 'collision' && other) recordCollision(session.encounters, session.own, other, session.time, assessContext());
     session.result = { kind, text, other: other?.spec.name ?? null, time: session.time };
     if (kind !== 'success') {
       session.own.speed = 0; session.own.rot = 0;
@@ -511,10 +524,29 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
 
   /* ── Assessment, alerts and warnings ───────────────────────────────── */
 
-  function assessAll() {
-    const { own, traffic, scenario, vis } = session;
+  function assessContext() {
+    const { own, scenario, vis } = session;
     const narrow = scenario.narrowAt(own.e, own.n);
-    const ctx = { narrow, visualRange: vis.restricted ? vis.visual : 0, riskCpa: narrow ? 250 : 926 };
+    return {
+      narrow, visualRange: vis.restricted ? vis.visual : 0, riskCpa: narrow ? 250 : 926,
+      overtaking: overtakingView(session.encounters)
+    };
+  }
+
+  /* Tells the officer once in a while when the bank effect takes hold. */
+  function noteBankEffect(own) {
+    const strong = Math.abs(own.bank ?? 0) >= 0.4 && own.speed > 5 * KN;
+    if (!strong || session.time - session.bankClock < 90) return;
+    session.bankClock = session.time;
+    const side = own.bank > 0 ? 'starboard' : 'port';
+    const away = own.bank > 0 ? 'port' : 'starboard';
+    log(`Bank effect: the stern is drawn towards the ${side} bank and the bow sheers to ${away}. Ease the speed and hold a little ${side} helm.`, 'warn');
+  }
+
+  function assessAll() {
+    const { own, traffic } = session;
+    const ctx = assessContext();
+    const narrow = ctx.narrow;
     const out = [];
     for (const s of traffic.ships) {
       const range = distance(own, s);
@@ -1276,9 +1308,86 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
         return row;
       }));
     }
+    renderEncounters(summariseEncounters(session.encounters));
     const resume = $('resume');
     if (resume) resume.hidden = result.kind !== 'success';
     (result.kind === 'success' ? resume : $('again'))?.focus({ preventScroll: true });
+  }
+
+  const ROLE_WORDS = { giveway: 'give-way', standon: 'stand-on', none: 'no set role', radar: 'radar only, no stand-on vessel' };
+  const TIMING_WORDS = { early: 'early', timely: 'in time', late: 'late' };
+  const OUTCOME_WORDS = { passed: 'Passed', open: 'Closest so far', lost: 'Track lost', collision: 'Collision' };
+  const DEBRIEF_CARDS = 8;
+  const minutes = (s) => `${(s / 60).toFixed(s < 600 ? 1 : 0)} min`;
+  const swing = (turn, slow) => {
+    const parts = [];
+    if (Math.abs(turn) >= 1) parts.push(`${Math.abs(Math.round(turn))}° to ${turn > 0 ? 'starboard' : 'port'}`);
+    if (slow >= 0.05) parts.push(`speed down ${Math.round(slow * 100)} %`);
+    return parts.join(', ');
+  };
+
+  /* One card per encounter: risk, your order, the ship's answer and the passing distance. */
+  function renderEncounters(rows) {
+    const list = $('debrief-encounters');
+    const none = $('debrief-none');
+    const more = $('debrief-more');
+    if (!list) return;
+    if (none) none.hidden = rows.length > 0;
+    if (more) {
+      more.hidden = rows.length <= DEBRIEF_CARDS;
+      more.textContent = `Showing the closest ${DEBRIEF_CARDS} of ${rows.length} encounters.`;
+    }
+    const el = (tag, cls, text) => {
+      const n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text != null) n.textContent = text;
+      return n;
+    };
+    list.replaceChildren(...rows.slice(0, DEBRIEF_CARDS).map((r) => {
+      const li = el('li', 'voy-enc');
+      li.dataset.role = r.role;
+      li.dataset.timing = r.timing;
+      li.dataset.close = String(r.closePass);
+      li.dataset.outcome = r.outcome;
+      const head = el('div', 'voy-enc__head');
+      head.append(el('span', 'voy-enc__name', r.name), el('span', 'voy-enc__rule', `${r.rule} · ${ROLE_WORDS[r.role] ?? r.role}`));
+      const facts = el('dl', 'voy-enc__facts');
+      const fact = (k, val) => {
+        const row = el('div', 'voy-enc__fact');
+        row.append(el('dt', null, k), el('dd', null, val));
+        facts.append(row);
+      };
+      fact('Risk seen', r.unseen ? 'not tracked before the impact'
+        : `${formatClock(r.firstRisk)} · CPA ${fmtNm(r.cpa0)} nm${Number.isFinite(r.tcpa0) && r.tcpa0 > 0 ? ` in ${minutes(r.tcpa0)}` : ''}`);
+      const a = r.action;
+      fact(a?.preRisk ? 'Order before risk' : 'Your order', a
+        ? `${formatClock(a.time)} · ${a.text}${a.more ? ` (+${a.more} more)` : ''} · ${minutes(a.tcpa)} before CPA`
+          + `${r.timing !== 'none' ? ` (${TIMING_WORDS[r.timing]})` : ''}${a.shared ? ` · also for ${a.shared} other${a.shared > 1 ? 's' : ''}` : ''}`
+        : 'none');
+      fact('Ship answered', r.response
+        ? `${r.response.after != null && r.response.after >= 0 ? `${Math.round(r.response.after)} s after the order · ` : ''}${swing(r.response.turn, r.response.slow)}`
+        : 'no clear change');
+      fact('Largest change', swing(r.turned, r.slowed / 100) || 'under 1°');
+      const pass = r.passing != null ? `${fmtNm(r.passing)} nm` : '—';
+      fact(OUTCOME_WORDS[r.outcome] ?? 'Passed', r.outcome === 'collision'
+        ? 'hulls touched'
+        : `${pass}${r.clearance != null ? ` · ${Math.round(r.clearance)} m between hulls` : ''}`);
+      // Predicted CPA at first risk against the distance actually achieved, on a shared scale.
+      const scale = Math.max(NM, r.passing ?? 0, r.cpa0);
+      const bar = el('div', 'voy-enc__cpa');
+      bar.setAttribute('role', 'img');
+      bar.setAttribute('aria-label', `CPA predicted ${fmtNm(r.cpa0)} nm, achieved ${r.passing != null ? fmtNm(r.passing) : 'unknown'} nm`);
+      bar.style.setProperty('--pred', (r.cpa0 / scale).toFixed(3));
+      bar.style.setProperty('--ach', ((r.passing ?? 0) / scale).toFixed(3));
+      bar.append(el('span', 'voy-enc__pred'), el('span', 'voy-enc__ach'));
+      li.append(head, el('p', 'voy-enc__situation', r.situation), facts, bar);
+      if (r.notes.length) {
+        const notes = el('ul', 'voy-enc__notes');
+        notes.append(...r.notes.map((t) => el('li', null, t)));
+        li.append(notes);
+      }
+      return li;
+    }));
   }
 
   function hideDebrief() {
@@ -1634,6 +1743,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     setView(name) { if (VIEWS.includes(name)) { view = name; applyView(); } },
     select(id) { selectedId = id; updatePanel(true); },
     assess: () => (session ? assessAll().list : []),
+    /** Encounter debrief rows so far, closest passing first. */
+    encounters: () => (session ? summariseEncounters(session.encounters) : []),
     /** Advances the simulation by `seconds` at once (tests). */
     advance(seconds) {
       if (!session) return;

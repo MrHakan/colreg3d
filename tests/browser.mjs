@@ -5,14 +5,14 @@ import { readFile, mkdir } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright');
 const root = resolve(new URL('..', import.meta.url).pathname);
-let revision = '1.6.2';
+let revision = '1.7.0';
 const server = createServer(async (request, response) => {
   try {
     const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).replace(/^\/colreg3d/, '') || '/';
     const path = resolve(root, `.${pathname === '/' ? '/index.html' : pathname}`);
     if (!path.startsWith(`${root}/`)) { response.writeHead(403).end(); return; }
     let content = await readFile(path);
-    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.6.2'", `APP_VERSION = '${revision}'`));
+    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.7.0'", `APP_VERSION = '${revision}'`));
     response.setHeader('Content-Type', ({ '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' })[extname(path)] || 'application/octet-stream');
     response.setHeader('Cache-Control', 'no-store'); response.end(content);
   } catch { response.writeHead(404).end(); }
@@ -197,6 +197,40 @@ try {
     for (let i = 1; i < pixels.length; i += 4) if (pixels[i] > 60) lit++;
     return lit;
   }) > 500, 'radar draws');
+  // Encounter debrief: one card per contact that posed a risk of collision.
+  // Put a ship on a collision course (she reaches the same point in 5 minutes),
+  // let the risk register, then let them touch: her card leads the debrief.
+  const debrief = await page.evaluate(() => {
+    const v = __COLREG__.voyage, s = v.session, own = s.own;
+    const other = s.traffic.ships.find((ship) => ship.alive !== false && !ship.towedBy && ship.status === 'underway');
+    const h = own.heading * Math.PI / 180, T = 300;
+    const meet = [own.e + Math.sin(h) * Math.max(own.speed, 3) * T, own.n + Math.cos(h) * Math.max(own.speed, 3) * T];
+    const run = Math.max(other.speed, 3) * T;
+    Object.assign(other, { e: meet[0] + Math.cos(h) * run, n: meet[1] - Math.sin(h) * run, heading: (own.heading + 270) % 360 });
+    v.advance(3);
+    const before = v.encounters().map((row) => row.name);
+    Object.assign(own, { e: other.e, n: other.n });
+    v.advance(1);
+    const box = document.getElementById('voy-debrief');
+    const first = document.querySelector('#voy-debrief-encounters .voy-enc');
+    return {
+      result: s.result?.kind ?? null, shown: !box.hidden, name: other.spec.name, before, rows: v.encounters(),
+      cards: document.querySelectorAll('#voy-debrief-encounters .voy-enc').length,
+      none: document.getElementById('voy-debrief-none').hidden,
+      outcome: first?.dataset.outcome ?? null,
+      facts: [...(first?.querySelectorAll('.voy-enc__fact dt') ?? [])].map((dt) => dt.textContent)
+    };
+  });
+  assert.equal(debrief.result, 'collision');
+  assert.ok(debrief.shown, 'debrief shown');
+  assert.ok(debrief.before.includes(debrief.name), `risk registered before the collision ${JSON.stringify(debrief.before)}`);
+  assert.equal(debrief.rows[0].name, debrief.name);
+  assert.equal(debrief.rows[0].outcome, 'collision');
+  assert.equal(debrief.rows[0].clearance, 0);
+  assert.equal(debrief.cards, Math.min(8, debrief.rows.length));
+  assert.equal(debrief.none, true);
+  assert.equal(debrief.outcome, 'collision');
+  assert.deepEqual(debrief.facts, ['Risk seen', 'Your order', 'Ship answered', 'Largest change', 'Collision']);
   await page.evaluate(() => __COLREG__.voyage.start({ scenario: 'strait', ship: 'container', visibility: 'fog', seed: 5 }));
   assert.equal(await page.evaluate(() => __COLREG__.voyage.settings.visibility), 'fog');
   await page.waitForFunction(() => [...document.querySelectorAll('.voy-alert')].some((alert) => /Rule (6|19)/.test(alert.textContent)));
@@ -246,7 +280,7 @@ try {
   console.log('PASS: all modes at 1440, 768, and 390 pixels');
 
   // The running worker must serve its installed snapshot even after a new install.
-  revision = '1.6.3';
+  revision = '1.7.1';
   await page.evaluate(async () => { const reg = await navigator.serviceWorker.getRegistration(); await reg.update(); });
   await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.getRegistration()).waiting));
   await page.waitForFunction(() => [...document.querySelectorAll('.toast__action')].some((button) => button.textContent === 'Reload'));
@@ -254,8 +288,10 @@ try {
     const channel = new MessageChannel();
     const status = new Promise((done) => { channel.port1.onmessage = (event) => done(event.data.appVersion); });
     navigator.serviceWorker.controller.postMessage({ type: 'GET_STATUS' }, [channel.port2]); return status;
-  }), '1.6.2');
-  await Promise.all([page.waitForEvent('load'), page.getByRole('button', { name: 'Reload', exact: true }).click()]);
+  }), '1.7.0');
+  // The reload boots straight back into the simulation. On 2-vCPU CI runners with software
+  // WebGL this whole update step has taken 17-32 s, so the load gets more than the 30 s default.
+  await Promise.all([page.waitForEvent('load', { timeout: 90_000 }), page.getByRole('button', { name: 'Reload', exact: true }).click()]);
   await ready(page);
   assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).waiting), null);
   console.log('PASS: real service-worker update waits for explicit Reload');
