@@ -109,7 +109,8 @@ function creditOrder(c, o, preRisk) {
   c.orders++;
   if (c.action) return;
   const t = c.track;
-  // The widest CPA predicted over the last TREND seconds: it is only opening if not below that.
+  // The widest CPA predicted over the last TREND seconds: it is only opening if not below that
+  // and her action has already taken it clear of a close-quarters pass.
   let cpaPeak = t.cpa;
   for (const [at, cpa] of c.cpaLog) if (at >= o.time - TREND) cpaPeak = Math.max(cpaPeak, cpa);
   c.action = {
@@ -288,7 +289,7 @@ export function summariseEncounters(log) {
         } else if (crossingFromPort && dir < 0) {
           notes.push('Altered to port for a vessel on your port side: Rule 17(c) says avoid this if the circumstances allow.');
         } else if ((Math.abs(action.targetTurn) >= 10 || action.targetSlow >= 0.2)
-          && action.cpa > c.cpa0 + 0.1 * NM && action.cpa >= action.cpaPeak - 0.02 * NM) {
+          && action.cpa > c.cpa0 + 0.1 * NM && action.cpa >= action.cpaPeak && action.cpa >= c.riskCpa / 2) {
           notes.push('She was already acting and the CPA was opening when you acted; as the stand-on vessel keep course and speed (Rule 17(a)(i)).');
         } else if (Math.abs(action.targetTurn) >= 10 || action.targetSlow >= 0.2) {
           notes.push('She had altered course or speed but the CPA was not opening: Rule 17(a)(ii) allows you to act. If in doubt, give the Rule 34(d) signal.');
