@@ -77,11 +77,11 @@ const PROFILES = {
 const PALETTE = {
   night: {
     zenith: 0x030711, horizon: 0x0a1c2e, deep: 0x020509,
-    fog: 0x060d18, sun: 0xaec6e8, sunIntensity: 0.22, ambient: 0.17, stars: 1
+    fog: 0x060d18, sun: 0xaec6e8, sunIntensity: 0.22, ambient: 0.17, stars: 1, shallow: 0x0b2a2e
   },
   day: {
     zenith: 0x2f7fc4, horizon: 0xa9cbe4, deep: 0x0d3550,
-    fog: 0x9dc0dc, sun: 0xfff3dd, sunIntensity: 1.55, ambient: 0.55, stars: 0
+    fog: 0x9dc0dc, sun: 0xfff3dd, sunIntensity: 1.55, ambient: 0.55, stars: 0, shallow: 0x2f8f8a
   }
 };
 
@@ -100,6 +100,7 @@ const WATER_VERT = /* glsl */`
   varying vec3  vWorld;
   varying vec3  vNormal;
   varying float vDist;
+  varying float vCrest;      // 0 in a trough … 1 on the highest crest
 
   const float G = 9.81;
 
@@ -113,6 +114,7 @@ const WATER_VERT = /* glsl */`
     float h = 0.0;
     float dhdx = 0.0;
     float dhdz = 0.0;
+    float total = 0.0;
 
     for (int i = 0; i < 4; i++) {
       vec2  dir = normalize(uWaves[i].xy);
@@ -123,12 +125,14 @@ const WATER_VERT = /* glsl */`
       float phase = k * dot(dir, world.xz) + uTime * w;
 
       h    += amp * sin(phase);
+      total += amp;
       float c = amp * k * cos(phase);
       dhdx += c * dir.x;
       dhdz += c * dir.y;
     }
 
     world.y += h;
+    vCrest  = total > 0.001 ? clamp(0.5 + 0.5 * h / total, 0.0, 1.0) : 0.0;
     vWorld  = world.xyz;
     vNormal = normalize(vec3(-dhdx, 1.0, -dhdz));
     vDist   = length(world.xyz - cameraPosition);
@@ -150,10 +154,39 @@ const WATER_FRAG = /* glsl */`
   uniform float uFogFar;
   uniform float uSpecular;
   uniform float uDayMix;
+  uniform float uChop;
+  uniform vec3  uShallow;
+  uniform sampler2D uSeabed;  // R: (height + 30 m) / 40 m over uSeabedBox
+  uniform vec4  uSeabedBox;   // x0, z0, x1, z1 in world metres; x0 > x1 means none
+  uniform vec4  uLamp[8];     // nearest visible lights: xyz, w = brightness
+  uniform vec3  uLampCol[8];
+  uniform int   uLampCount;
 
   varying vec3  vWorld;
   varying vec3  vNormal;
   varying float vDist;
+  varying float vCrest;
+
+  float hash12(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+  }
+  float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x),
+               mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x), u.y);
+  }
+
+  /* Water depth under this point, from the scenario's terrain. Open water
+     (or no terrain at all) reads as deep. */
+  float depthAt(vec2 xz) {
+    if (uSeabedBox.x > uSeabedBox.z) return 60.0;
+    vec2 uv = (xz - uSeabedBox.xy) / (uSeabedBox.zw - uSeabedBox.xy);
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return 60.0;
+    return 30.0 - texture2D(uSeabed, uv).r * 40.0;
+  }
 
   const float G = 9.81;
 
@@ -197,16 +230,51 @@ const WATER_FRAG = /* glsl */`
     float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 4.0);
     fres = mix(0.04, 1.0, fres);
 
-    vec3 col = mix(uDeep, uHorizon, fres);
+    /* Shoaling water turns from deep blue to a lighter green-blue over the
+       last ~12 m of depth, mostly where we look down into it; a breaking
+       band of foam marks the last metre or two before the beach. */
+    float depth = depthAt(vWorld.xz);
+    float shoal = (1.0 - smoothstep(1.0, 12.0, depth)) * (1.0 - fres);
+    vec3 deep = mix(uDeep, uShallow, shoal * mix(0.25, 0.7, uDayMix));
+
+    vec3 col = mix(deep, uHorizon, fres);
 
     // Sun/moon glitter path.
     vec3  H    = normalize(L + V);
     float spec = pow(max(dot(N, H), 0.0), mix(420.0, 150.0, uDayMix));
     col += uSunColor * spec * uSpecular;
 
+    /* Navigation lights and beacons laid on the water: the same glossy
+       reflection as the moon's path, so the wavelets stretch each into a
+       wavering column towards the eye, in the light's own colour. */
+    vec3 glow = vec3(0.0);
+    for (int i = 0; i < 8; i++) {
+      if (i >= uLampCount) break;
+      vec3 toLamp = uLamp[i].xyz - vWorld;
+      vec3 Lp = normalize(toLamp);
+      float s = pow(max(dot(N, normalize(Lp + V)), 0.0), 220.0);
+      // Dimmer with distance from the light, so far lights leave a thread, not a beam.
+      glow += uLampCol[i] * s * uLamp[i].w / (1.0 + length(toLamp) / 400.0);
+    }
+    // Soft cap: stacked lights must not wash out to white and lose their colour.
+    col += glow / (1.0 + max(max(glow.r, glow.g), glow.b)) * (1.0 - uDayMix * 0.8);
+
     // Subtle sub-surface lift on wave backs, daytime only.
     float lambert = max(dot(N, L), 0.0);
     col += uHorizon * lambert * 0.06 * uDayMix;
+
+    // Surf along the shore and white horses on the crests in a rough sea,
+    // evaluated only near the eye and where either can appear.
+    float near = 1.0 - smoothstep(250.0, 1400.0, vDist);
+    if (near > 0.001 && (depth < 2.8 || uChop > 0.7)) {
+      float grain = vnoise(vWorld.xz * 0.35 + vec2(uTime * 0.21, -uTime * 0.13));
+      float surf = (1.0 - smoothstep(0.2, 2.6, depth)) * smoothstep(0.35, 0.75,
+                   grain * 0.6 + 0.4 * (0.5 + 0.5 * sin(uTime * 1.3 - depth * 2.4)));
+      float crest = smoothstep(0.72, 0.97, vCrest) * smoothstep(0.7, 2.0, uChop)
+                  * smoothstep(0.55, 0.8, vnoise(vWorld.xz * 0.12 + uTime * 0.05) * 0.5 + grain * 0.5);
+      vec3 foamCol = mix(vec3(0.07, 0.09, 0.12), vec3(0.92, 0.95, 0.96), uDayMix);
+      col = mix(col, foamCol, clamp(max(surf * 0.85, crest * 0.75) * near, 0.0, 1.0));
+    }
 
     float fog = smoothstep(uFogNear, uFogFar, vDist);
     col = mix(col, uFogColor, fog);
@@ -224,29 +292,113 @@ const SKY_VERT = /* glsl */`
   }
 `;
 
+/* Cloud layer shared by the sky dome and the stars (so clouds hide them):
+   fair-weather cumulus on a plane above the eye, thinning to the horizon.
+   Returns (cover, density). */
+const CLOUD_GLSL = /* glsl */`
+  uniform float uTime;
+  uniform float uCloud;    // 0 clear … 1 overcast
+  uniform float uOctaves;  // cloud noise octaves: 5, or 3 in Lite FX
+
+  float hash12(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+  }
+  float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x),
+               mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x), u.y);
+  }
+  float fbm(vec2 p) {
+    float s = 0.0, a = 0.5;
+    for (int i = 0; i < 5; i++) {
+      if (float(i) >= uOctaves) break;
+      s += a * vnoise(p); p = p * 2.03 + vec2(17.1, 9.2); a *= 0.5;
+    }
+    return s;
+  }
+  vec2 clouds(vec3 dir) {
+    if (dir.y <= 0.0 || uCloud <= 0.0) return vec2(0.0);
+    vec2 uv = dir.xz / (dir.y + 0.1) * 1.15 + vec2(uTime * 0.006, uTime * 0.002);
+    float n = fbm(uv);
+    return vec2(smoothstep(0.62 - uCloud * 0.3, 0.86 - uCloud * 0.2, n) * smoothstep(0.0, 0.18, dir.y), n);
+  }
+`;
+
 const SKY_FRAG = /* glsl */`
-  precision mediump float;
+  precision highp float;
   uniform vec3  uZenith;
   uniform vec3  uHorizon;
   uniform vec3  uFogColor;
   uniform vec3  uSunColor;
   uniform vec3  uSunDir;
   uniform float uDayMix;
+  uniform float uHaze;     // 0 clear air … 1 the sky is lost in fog
   varying vec3  vDir;
+  ${CLOUD_GLSL}
 
   void main() {
-    float h = clamp(vDir.y * 1.6 + 0.08, 0.0, 1.0);
+    vec3 dir = normalize(vDir);
+    vec3 L = normalize(uSunDir);
+    float h = clamp(dir.y * 1.6 + 0.08, 0.0, 1.0);
     vec3 col = mix(uHorizon, uZenith, pow(h, 0.7));
+
+    /* While day and night blend, the horizon on the sun's side warms
+       through orange: the toggle passes through a dusk instead of a fade. */
+    float dusk = smoothstep(0.04, 0.35, uDayMix) * (1.0 - smoothstep(0.45, 0.92, uDayMix));
+    float side = length(dir.xz) > 1e-3 && length(L.xz) > 1e-3
+      ? pow(max(dot(normalize(dir.xz), normalize(L.xz)), 0.0), 2.0) : 0.0;
+    col = mix(col, vec3(0.98, 0.46, 0.2), dusk * (0.35 + 0.65 * side) * (1.0 - smoothstep(-0.02, 0.32, dir.y)) * 0.8);
+
+    float d = max(dot(dir, L), 0.0);
+
+    vec2 cl = clouds(dir);
+    float cover = cl.x;
+    if (cover > 0.0) {
+      float n = cl.y;
+      vec3 lit = mix(vec3(0.075, 0.09, 0.125), vec3(0.97, 0.97, 0.96), uDayMix);
+      lit = mix(lit, vec3(1.0, 0.66, 0.46), dusk * 0.65);
+      float under = smoothstep(0.66, 1.0, n);            // darker cloud bases
+      vec3 cloud = lit * (1.0 - 0.32 * under) + uSunColor * pow(d, 6.0) * 0.35;
+      col = mix(col, cloud, cover * 0.92);
+    }
 
     /* The sea fades to fog colour at its far edge, so the sky has to meet it
        in the same colour or a hard band appears along the horizon. */
-    col = mix(uFogColor, col, smoothstep(-0.02, 0.16, vDir.y));
+    col = mix(uFogColor, col, smoothstep(-0.02, 0.16, dir.y));
 
-    // Glow around the sun/moon, tighter at night.
-    float d = max(dot(normalize(vDir), normalize(uSunDir)), 0.0);
-    col += uSunColor * pow(d, mix(160.0, 24.0, uDayMix)) * mix(0.5, 0.9, uDayMix);
+    // Glow around the sun/moon, tighter at night, and the disc itself.
+    col += uSunColor * pow(d, mix(160.0, 24.0, uDayMix)) * mix(0.5, 0.9, uDayMix) * (1.0 - cover * 0.6);
+    float r0 = mix(0.99993, 0.99990, uDayMix), r1 = mix(0.99997, 0.99994, uDayMix);
+    col += uSunColor * smoothstep(r0, r1, d) * mix(1.4, 5.0, uDayMix) * (1.0 - cover * 0.85);
 
+    col = mix(col, uFogColor, uHaze);
     gl_FragColor = vec4(col, 1.0);
+    #include <colorspace_fragment>
+  }
+`;
+
+const STAR_VERT = /* glsl */`
+  uniform float uSize;
+  uniform float uOpacity;
+  varying float vAlpha;
+  ${CLOUD_GLSL}
+  void main() {
+    // Stars sit behind the clouds: fade each one by the cover in its direction.
+    vAlpha = uOpacity * (1.0 - clouds(normalize(position)).x);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    gl_PointSize = uSize;
+  }
+`;
+
+const STAR_FRAG = /* glsl */`
+  precision mediump float;
+  uniform vec3 uColor;
+  varying float vAlpha;
+  void main() {
+    gl_FragColor = vec4(uColor, vAlpha);
     #include <colorspace_fragment>
   }
 `;
@@ -254,6 +406,7 @@ const SKY_FRAG = /* glsl */`
 /* ── Helpers ───────────────────────────────────────────────────────────── */
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const smoothstep01 = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const lerp = (a, b, t) => a + (b - a) * t;
 const norm360 = (deg) => ((deg % 360) + 360) % 360;
 
@@ -317,7 +470,11 @@ export async function initScene(ctx) {
     uFogColor: { value: new THREE.Color(PALETTE.night.fog) },
     uSunColor: { value: new THREE.Color(PALETTE.night.sun) },
     uSunDir: { value: sunDir.clone() },
-    uDayMix: { value: 0 }
+    uDayMix: { value: 0 },
+    uTime: { value: 0 },
+    uCloud: { value: 0 },
+    uHaze: { value: 0 },
+    uOctaves: { value: lite ? 3 : 5 }
   };
   const skyGeo = new THREE.SphereGeometry(2600, 24, 16);
   const skyMat = new THREE.ShaderMaterial({
@@ -345,9 +502,15 @@ export async function initScene(ctx) {
   }
   const starGeo = new THREE.BufferGeometry();
   starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
-  const starMat = new THREE.PointsMaterial({
-    color: 0xdfe9ff, size: 2.3, sizeAttenuation: false,
-    transparent: true, opacity: 1, depthWrite: false, fog: false
+  const starUniforms = {
+    uTime: skyUniforms.uTime, uCloud: skyUniforms.uCloud, uOctaves: skyUniforms.uOctaves,
+    uSize: { value: 2.3 * renderer.getPixelRatio() },
+    uOpacity: { value: 1 },
+    uColor: { value: new THREE.Color(0xdfe9ff) }
+  };
+  const starMat = new THREE.ShaderMaterial({
+    uniforms: starUniforms, vertexShader: STAR_VERT, fragmentShader: STAR_FRAG,
+    transparent: true, depthWrite: false, fog: false
   });
   const stars = new THREE.Points(starGeo, starMat);
   scene.add(stars);
@@ -374,8 +537,18 @@ export async function initScene(ctx) {
     uFogFar: { value: FOG_FAR },
     uSpecular: { value: 0.95 },
     uDayMix: { value: 0 },
-    uWaveFade: { value: WAVE_FADE }
+    uWaveFade: { value: WAVE_FADE },
+    uShallow: { value: new THREE.Color(PALETTE.night.shallow) },
+    uSeabed: { value: null },
+    uSeabedBox: { value: new THREE.Vector4(1, 0, 0, 0) },
+    uLamp: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) },
+    uLampCol: { value: Array.from({ length: 8 }, () => new THREE.Color()) },
+    uLampCount: { value: 0 }
   };
+  // A 1×1 "deep everywhere" stand-in until a world supplies its seabed.
+  const noSeabed = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
+  noSeabed.needsUpdate = true;
+  waterUniforms.uSeabed.value = noSeabed;
 
   let waterGeo = makeWaterGeometry(THREE, lite ? SEA_SEGMENTS.lite : SEA_SEGMENTS.full);
   const waterMat = new THREE.ShaderMaterial({
@@ -422,15 +595,18 @@ export async function initScene(ctx) {
     horizon: new THREE.Color(PALETTE.night.horizon),
     deep: new THREE.Color(PALETTE.night.deep),
     fog: new THREE.Color(PALETTE.night.fog),
-    sun: new THREE.Color(PALETTE.night.sun)
+    sun: new THREE.Color(PALETTE.night.sun),
+    shallow: new THREE.Color(PALETTE.night.shallow)
   };
   const cDay = {
     zenith: new THREE.Color(PALETTE.day.zenith),
     horizon: new THREE.Color(PALETTE.day.horizon),
     deep: new THREE.Color(PALETTE.day.deep),
     fog: new THREE.Color(PALETTE.day.fog),
-    sun: new THREE.Color(PALETTE.day.sun)
+    sun: new THREE.Color(PALETTE.day.sun),
+    shallow: new THREE.Color(PALETTE.day.shallow)
   };
+  let haze = 0;
 
   function applyDayMix(t) {
     skyUniforms.uZenith.value.copy(cNight.zenith).lerp(cDay.zenith, t);
@@ -443,7 +619,8 @@ export async function initScene(ctx) {
     waterUniforms.uHorizon.value.copy(cNight.horizon).lerp(cDay.horizon, t);
     waterUniforms.uSunColor.value.copy(cNight.sun).lerp(cDay.sun, t);
     waterUniforms.uFogColor.value.copy(cNight.fog).lerp(cDay.fog, t);
-    waterUniforms.uSpecular.value = lerp(0.95, 0.45, t);
+    waterUniforms.uShallow.value.copy(cNight.shallow).lerp(cDay.shallow, t);
+    waterUniforms.uSpecular.value = lerp(0.95, 0.45, t) * (1 - haze * 0.85);
     waterUniforms.uDayMix.value = t;
 
     scene.fog.color.copy(cNight.fog).lerp(cDay.fog, t);
@@ -451,8 +628,9 @@ export async function initScene(ctx) {
 
     sun.intensity = lerp(PALETTE.night.sunIntensity, PALETTE.day.sunIntensity, t);
     hemi.intensity = lerp(PALETTE.night.ambient, PALETTE.day.ambient, t);
-    starMat.opacity = 1 - t;
-    stars.visible = t < 0.98;
+    // Stars are lost in haze long before the horizon is, and gone in fog.
+    starUniforms.uOpacity.value = (1 - t) * (1 - smoothstep01(0.05, 0.6, haze));
+    stars.visible = starUniforms.uOpacity.value > 0.02;
   }
   applyDayMix(dayMix);
 
@@ -547,6 +725,7 @@ export async function initScene(ctx) {
     const elapsed = clock.elapsedTime;
 
     waterUniforms.uTime.value = elapsed;
+    skyUniforms.uTime.value = elapsed;
 
     if (dayMix !== dayTarget) {
       const step = dt / 1.1;
@@ -610,6 +789,45 @@ export async function initScene(ctx) {
     controls.minDistance = profile.minDistance;
     controls.maxDistance = profile.maxDistance;
     setFog(profile.fogNear, profile.fogFar);
+    if (profile === PROFILES.default) { setHaze(0); setClouds(0); setSeabed(null); setWaterLamps([]); }
+  }
+
+  /** 0 = clear air … 1 = thick fog: hides stars and clouds, greys the sky. */
+  function setHaze(h) {
+    haze = clamp(h, 0, 1);
+    skyUniforms.uHaze.value = haze * 0.92;
+    applyDayMix(dayMix);
+  }
+
+  /**
+   * Lights to reflect in the water this frame, nearest first (max 8):
+   * [{x, y, z, color: THREE.Color, level: 0…1}].
+   */
+  function setWaterLamps(list) {
+    const n = Math.min(8, list.length);
+    for (let i = 0; i < n; i++) {
+      const l = list[i];
+      waterUniforms.uLamp.value[i].set(l.x, l.y, l.z, l.level);
+      waterUniforms.uLampCol.value[i].copy(l.color);
+    }
+    waterUniforms.uLampCount.value = n;
+  }
+
+  /** Cloud cover for the sky dome, 0 … 1. */
+  function setClouds(c) { skyUniforms.uCloud.value = clamp(c, 0, 1); }
+
+  /**
+   * Depth under the sea for shoal colour and surf: an R8 texture of
+   * (height + 30) / 40 over a world-space box {x0, z0, x1, z1}, or null.
+   */
+  function setSeabed(seabed) {
+    if (!seabed) {
+      waterUniforms.uSeabed.value = noSeabed;
+      waterUniforms.uSeabedBox.value.set(1, 0, 0, 0);
+      return;
+    }
+    waterUniforms.uSeabed.value = seabed.texture;
+    waterUniforms.uSeabedBox.value.set(seabed.x0, seabed.z0, seabed.x1, seabed.z1);
   }
 
   /** Linear fog for objects and sea alike (metres). */
@@ -626,6 +844,8 @@ export async function initScene(ctx) {
   function setPerf(mode) {
     const isLite = mode === 'lite';
     renderer.setPixelRatio(isLite ? 1 : Math.min(devicePixelRatio, 2));
+    skyUniforms.uOctaves.value = isLite ? 3 : 5;
+    starUniforms.uSize.value = 2.3 * renderer.getPixelRatio();
 
     const segments = isLite ? SEA_SEGMENTS.lite : SEA_SEGMENTS.full;
     seaCell = SEA_SIZE / segments;
@@ -664,6 +884,7 @@ export async function initScene(ctx) {
       }
     });
 
+    noSeabed.dispose();
     renderer.dispose();
     renderer.forceContextLoss?.();
     renderer.domElement.remove();
@@ -674,7 +895,10 @@ export async function initScene(ctx) {
     THREE, renderer, scene, camera, controls,
     vesselAnchor, targetAnchor,
     onFrame, resetCamera, lookFromBearing, frameArea, getBearing, getRange,
-    setDaylight, setPerf, setControlsDriven, setRangeProfile, setFog, setSeaState, dispose,
+    setDaylight, setPerf, setControlsDriven, setRangeProfile, setFog, setSeaState, setHaze, setClouds, setSeabed, setWaterLamps, dispose,
+    get haze() { return haze; },
+    get waterLamps() { return waterUniforms.uLampCount.value; },
+    get starOpacity() { return stars.visible ? starUniforms.uOpacity.value : 0; },
     get fps() { return fps; },
     /** 0 = night … 1 = day, including the transition. */
     get dayMix() { return dayMix; },

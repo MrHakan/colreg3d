@@ -3,6 +3,9 @@ name: Deploy to GitHub Pages
 on:
   push:
     branches: [main]
+  # Pull requests run the same checks; only pushes to main deploy.
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 # Least privilege: read the repo, publish Pages, and mint the OIDC token
@@ -15,7 +18,7 @@ permissions:
 # One deployment at a time. Not cancel-in-progress: cancelling a half-finished
 # Pages deploy can leave the live site on a partial upload.
 concurrency:
-  group: pages
+  group: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || 'pages' }}
   cancel-in-progress: false
 
 jobs:
@@ -50,6 +53,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Enable GitHub Pages
+        if: github.event_name != 'pull_request'
         # This deliberately lives in `verify`, not in `deploy`. A job that
         # declares `environment: github-pages` has its environment gate
         # evaluated BEFORE any of its steps run, so if Pages has never been
@@ -65,6 +69,7 @@ jobs:
   deploy:
     name: Deploy
     needs: verify
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

@@ -6,6 +6,7 @@ import { STARBOARD_X } from '../js/navigation.js';
 import {
   KN, SHIP_TYPES, OWN_SHIPS, STATUSES, SCENARIOS, SCENARIO_IDS, mulberry32, makeShipSpec, colregEntryId,
   mountLights, lightRangeNm, parseCharacter, characterOn, createOwnShip, stepOwnShip, assessTarget,
+  rudderRate, PIVOT_AHEAD,
   createTraffic, shipsCollide, groundingPoints, closestApproach, distance
 } from '../js/sim-core.js';
 import { buildShip, createShipMaterials, DESIGN_TYPES } from '../js/ship-models.js';
@@ -168,6 +169,65 @@ test('own-ship model: big ships carry their way, rudder needs flow, thrusters wo
   tug.thruster = -1;
   for (let t = 0; t < 20; t += 0.25) stepOwnShip(tug, 0.25);
   assert.ok(tug.heading < 85, 'bow thruster to port swings her head to port at rest');
+});
+
+test('own-ship model: the steering gear slews to the helm order within the SOLAS time', () => {
+  for (const [type, L] of [['container', 220], ['ferry', 140], ['coaster', 90], ['tug', 32]]) {
+    const own = createOwnShip(makeShipSpec(type, mulberry32(3), { L }), { e: 0, n: 0, heading: 0, telegraph: 3 });
+    own.helm = 35;
+    for (let t = 0; t < 2; t += 0.25) stepOwnShip(own, 0.25);
+    assert.ok(own.rudder > 0 && own.rudder < 35, `${type}: the rudder is still moving after 2 s (${own.rudder.toFixed(1)}°)`);
+    assert.ok(Math.abs(own.rudder - rudderRate(L) * 2) < 1e-9, `${type}: moves at the gear's slew rate`);
+    for (let t = 0; t < 30; t += 0.25) stepOwnShip(own, 0.25);
+    assert.equal(own.rudder, 35, `${type}: reaches hard over and stops there`);
+    own.helm = -30;
+    let t = 0;
+    while (own.rudder > -30 && t < 60) { stepOwnShip(own, 0.25); t += 0.25; }
+    assert.ok(t <= 28, `${type}: 35° to 30° the other side in ${t} s (SOLAS: 28 s)`);
+  }
+  // Without a helm order, the rudder angle is set directly (tests, AI).
+  const free = createOwnShip(makeShipSpec('container', mulberry32(1), { L: 220 }), { e: 0, n: 0, heading: 0, telegraph: 4 });
+  free.rudder = 20;
+  stepOwnShip(free, 0.25);
+  assert.equal(free.rudder, 20);
+});
+
+test('own-ship model: a turning ship pivots forward of amidships and her stern swings out', () => {
+  const RAD = Math.PI / 180;
+  const spec = makeShipSpec('container', mulberry32(1), { L: 220 });
+  const own = createOwnShip(spec, { e: 0, n: 0, heading: 0, telegraph: 4 });
+  own.speed = spec.maxSpeedKn * KN;
+  own.helm = 35;
+  for (let t = 0; t < 60; t += 0.25) stepOwnShip(own, 0.25);
+  assert.ok(own.rot > 0.3, `established in a starboard turn (${own.rot.toFixed(2)}°/s)`);
+  // Transverse velocity (to starboard) of points along the centreline.
+  const at = (s, x) => {
+    const h = s.heading * RAD;
+    return [s.e + Math.sin(h) * x, s.n + Math.cos(h) * x];
+  };
+  const transverse = (x) => {
+    const a = { ...own };
+    const p0 = at(a, x);
+    stepOwnShip(a, 0.25);
+    const p1 = at(a, x);
+    const h = ((own.heading + a.heading) / 2) * RAD;
+    return ((p1[0] - p0[0]) * Math.cos(h) - (p1[1] - p0[1]) * Math.sin(h)) / 0.25;
+  };
+  const pivot = transverse(PIVOT_AHEAD * spec.L);
+  const stern = transverse(-0.46 * spec.L);
+  const bow = transverse(0.46 * spec.L);
+  assert.ok(Math.abs(pivot) < 0.05, `the pivot point barely moves sideways (${pivot.toFixed(3)} m/s)`);
+  assert.ok(stern < -1, `the stern swings to port in a starboard turn (${stern.toFixed(2)} m/s)`);
+  assert.ok(bow > 0 && bow < -stern, 'the bow swings in, less than the stern swings out');
+
+  // Going astern the pivot moves aft; stopped, a thruster turn has no sway.
+  const tug = createOwnShip(makeShipSpec('tug', mulberry32(2), { L: 32 }), { e: 0, n: 0, heading: 90, telegraph: 0 });
+  tug.thruster = 1;
+  for (let t = 0; t < 10; t += 0.25) stepOwnShip(tug, 0.25);
+  tug.thruster = 0;
+  const e0 = tug.e, n0 = tug.n;
+  stepOwnShip(tug, 0.25);
+  assert.ok(Math.hypot(tug.e - e0, tug.n - n0) < 1e-6, 'no sway without way on');
 });
 
 test('target assessment applies Rules 13–19 and the Rule 18 hierarchy', () => {

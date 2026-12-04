@@ -1310,6 +1310,19 @@ kbd {
   transform-origin: left center;
   transition: transform var(--t-fast) linear;
 }
+/* Helm order tick: shown while the steering gear is still moving. */
+.voy-rudder em {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  left: calc(50% + var(--helm, 0) * 50% - 1px);
+  width: 2px;
+  border-radius: 1px;
+  background: var(--accent, #4fd1c5);
+  opacity: 0;
+  transition: opacity var(--t-fast) linear;
+}
+.voy-rudder[data-moving="true"] em { opacity: 1; }
 .voy-telegraph { color: var(--text-1); }
 .voy-telegraph[data-order^="-"] { color: var(--lamp-red); }
 .voy-telegraph[data-order="0"] { color: var(--text-2); }

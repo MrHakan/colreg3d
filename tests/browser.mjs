@@ -5,14 +5,14 @@ import { readFile, mkdir } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright');
 const root = resolve(new URL('..', import.meta.url).pathname);
-let revision = '1.4.0';
+let revision = '1.5.0';
 const server = createServer(async (request, response) => {
   try {
     const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).replace(/^\/colreg3d/, '') || '/';
     const path = resolve(root, `.${pathname === '/' ? '/index.html' : pathname}`);
     if (!path.startsWith(`${root}/`)) { response.writeHead(403).end(); return; }
     let content = await readFile(path);
-    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.4.0'", `APP_VERSION = '${revision}'`));
+    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.5.0'", `APP_VERSION = '${revision}'`));
     response.setHeader('Content-Type', ({ '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' })[extname(path)] || 'application/octet-stream');
     response.setHeader('Cache-Control', 'no-store'); response.end(content);
   } catch { response.writeHead(404).end(); }
@@ -97,8 +97,11 @@ try {
   const heading = await page.evaluate(() => __COLREG__.voyage.session.own.heading);
   await page.click('[data-voy-cmd="stbd"]'); await page.click('[data-voy-cmd="stbd"]');
   await page.keyboard.press('ArrowUp');
-  assert.deepEqual(await page.evaluate(() => [__COLREG__.voyage.session.own.rudder, __COLREG__.voyage.session.own.telegraph]), [10, 4]);
+  // The buttons give helm orders; the steering gear then moves the rudder.
+  assert.deepEqual(await page.evaluate(() => [__COLREG__.voyage.session.own.helm, __COLREG__.voyage.session.own.telegraph]), [10, 4]);
+  assert.ok(await page.evaluate(() => __COLREG__.voyage.session.own.rudder) < 10, 'the rudder lags the helm order');
   await page.evaluate(() => __COLREG__.voyage.advance(60));
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.rudder), 10);
   assert.ok(await page.evaluate((h) => __COLREG__.voyage.session.own.heading - h, heading) > 5);
   await page.waitForFunction(() => document.getElementById('voy-rudder').textContent.includes('10'));
   assert.equal(await page.evaluate(() => __COLREG__.voyage.assess().every((t) => /^Rule \d/.test(t.a.rule))), true);
@@ -118,12 +121,22 @@ try {
   await page.evaluate(() => __COLREG__.voyage.start({ scenario: 'strait', ship: 'container', visibility: 'fog', seed: 5 }));
   assert.equal(await page.evaluate(() => __COLREG__.voyage.settings.visibility), 'fog');
   await page.waitForFunction(() => [...document.querySelectorAll('.voy-alert')].some((alert) => /Rule (6|19)/.test(alert.textContent)));
+  // Fog hides the stars and greys out the sky.
+  assert.deepEqual(await page.evaluate(() => [__COLREG__.scene.haze, __COLREG__.scene.starOpacity]), [1, 0]);
+  // At night in the harbour, lit lights are laid on the water as reflections.
+  await page.evaluate(() => __COLREG__.voyage.start({ scenario: 'harbour', ship: 'container', visibility: 'clear', seed: 2 }));
+  const daylight = await page.evaluate(() => document.documentElement.dataset.daylight);
+  if (daylight === 'day') await page.click('#btn-daylight');
+  await page.waitForFunction(() => __COLREG__.scene.dayMix < 0.05 && __COLREG__.scene.waterLamps > 0, null, { timeout: 15000 });
+  assert.equal(await page.evaluate(() => __COLREG__.scene.haze), 0);
+  if (daylight === 'day') await page.click('#btn-daylight');
+  await page.evaluate(() => __COLREG__.voyage.start({ scenario: 'strait', ship: 'container', visibility: 'fog', seed: 5 }));
   await page.reload(); await ready(page);
   assert.equal(await page.evaluate(() => [document.documentElement.dataset.mode, __COLREG__.voyage.settings.scenario]).then((v) => v.join()), 'voyage,strait');
   await page.waitForFunction(() => __COLREG__.voyage.session && !document.getElementById('voy-hud').hidden);
   await page.click('#tab-learn');
   assert.equal(await page.evaluate(() => [__COLREG__.scene.vesselAnchor.visible, document.getElementById('voy-hud').hidden].join()), 'true,true');
-  console.log('PASS: simulation session, conning controls, rule assessment, views, radar, fog alerts, persistence');
+  console.log('PASS: simulation session, conning controls, steering gear lag, rule assessment, views, radar, fog alerts and haze, night reflections, persistence');
 
   for (const width of [1440, 768, 390]) {
     await page.setViewportSize({ width, height: 844 });
@@ -154,7 +167,7 @@ try {
   console.log('PASS: all modes at 1440, 768, and 390 pixels');
 
   // The running worker must serve its installed snapshot even after a new install.
-  revision = '1.4.1';
+  revision = '1.5.1';
   await page.evaluate(async () => { const reg = await navigator.serviceWorker.getRegistration(); await reg.update(); });
   await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.getRegistration()).waiting));
   await page.waitForFunction(() => [...document.querySelectorAll('.toast__action')].some((button) => button.textContent === 'Reload'));
@@ -162,7 +175,7 @@ try {
     const channel = new MessageChannel();
     const status = new Promise((done) => { channel.port1.onmessage = (event) => done(event.data.appVersion); });
     navigator.serviceWorker.controller.postMessage({ type: 'GET_STATUS' }, [channel.port2]); return status;
-  }), '1.4.0');
+  }), '1.5.0');
   await Promise.all([page.waitForEvent('load'), page.getByRole('button', { name: 'Reload', exact: true }).click()]);
   await ready(page);
   assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).waiting), null);

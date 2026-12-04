@@ -42,14 +42,14 @@ const RADAR_RANGES = [0.75, 1.5, 3, 6, 12];
 const DEFAULT_FOV = 42;
 
 export const VISIBILITY = Object.freeze({
-  clear: { label: 'Clear', fogNear: 1500, fogFar: 14000, visual: Infinity, restricted: false },
-  haze: { label: 'Haze — about 2 nm', fogNear: 500, fogFar: 4800, visual: 3700, restricted: true },
-  fog: { label: 'Fog — about 0.3 nm', fogNear: 30, fogFar: 750, visual: 560, restricted: true }
+  clear: { label: 'Clear', fogNear: 1500, fogFar: 14000, visual: Infinity, restricted: false, haze: 0 },
+  haze: { label: 'Haze — about 2 nm', fogNear: 500, fogFar: 4800, visual: 3700, restricted: true, haze: 0.6 },
+  fog: { label: 'Fog — about 0.3 nm', fogNear: 30, fogFar: 750, visual: 560, restricted: true, haze: 1 }
 });
 export const SEA_STATES = Object.freeze({
-  calm: { label: 'Calm', chop: 0.35 },
-  moderate: { label: 'Moderate', chop: 1 },
-  rough: { label: 'Rough', chop: 2 }
+  calm: { label: 'Calm', chop: 0.35, clouds: 0.2 },
+  moderate: { label: 'Moderate', chop: 1, clouds: 0.45 },
+  rough: { label: 'Rough', chop: 2, clouds: 0.8 }
 });
 export const DENSITIES = Object.freeze(['light', 'moderate', 'heavy']);
 export const VOYAGE_DEFAULTS = Object.freeze({ scenario: 'strait', ship: 'container', density: 'moderate', visibility: 'clear', sea: 'moderate' });
@@ -387,6 +387,9 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     if (active) {
       scene.setFog(session.vis.fogNear, session.vis.fogFar);
       scene.setSeaState(session.sea.chop);
+      scene.setHaze?.(session.vis.haze ?? 0);
+      scene.setClouds?.(session.sea.clouds ?? 0.4);
+      scene.setSeabed?.(world?.seabed ?? null);
     }
   }
 
@@ -645,6 +648,39 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     }
   }
 
+  /* The nearest lit lights (vessels and aids) go to the water shader as
+     reflections. A light under the horizon of fog is already at zero. */
+  const reflections = [];
+  const reflectPool = [];
+  const lookDir = new THREE.Vector3();
+  function reflectLights() {
+    if (!scene.setWaterLamps) return;
+    // From the bridge your own lights are behind the eye or masked by the ship.
+    const all = view === 'bridge' ? [...visuals.values()] : [session.ownVisual, ...visuals.values()];
+    camera.getWorldDirection(lookDir);
+    let n = 0;
+    const take = (sprite) => {
+      if (!sprite.visible || sprite.material.opacity < 0.05) return;
+      sprite.getWorldPosition(tmp);
+      if (tmp.y < 0.5) return;
+      // Its reflection lies between us and the light: skip lights well behind.
+      const ahead = (tmp.x - camera.position.x) * lookDir.x + (tmp.z - camera.position.z) * lookDir.z;
+      if (ahead < -50) return;
+      const r = reflectPool[n] ?? (reflectPool[n] = { x: 0, y: 0, z: 0, d: 0, level: 0, color: null });
+      n++;
+      r.x = tmp.x; r.y = tmp.y; r.z = tmp.z;
+      r.d = tmp.distanceTo(camera.position);
+      r.level = sprite.material.opacity;
+      r.color = sprite.material.color;
+    };
+    for (const v of all) for (const l of v.lights) take(l.sprite);
+    if (world?.beacons) for (const b of world.beacons) take(b.sprite);
+    reflections.length = 0;
+    for (let i = 0; i < n; i++) reflections.push(reflectPool[i]);
+    reflections.sort((a, b) => a.d - b.d);
+    scene.setWaterLamps(reflections.slice(0, scene.lite ? 4 : 8));
+  }
+
   function updateTowLines() {
     const pos = towLines.geometry.attributes.position;
     let k = 0;
@@ -693,6 +729,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       camera, dayMix: scene.dayMix ?? 0, fogFar: session.vis.fogFar, restricted: session.vis.restricted,
       chop: session.sea.chop, lineOfSight, glowScale, frameDt: f.dt
     });
+    reflectLights();
     updateMarker();
     session.hudClock += f.dt;
     if (session.hudClock > 0.1) { session.hudClock = 0; updateHud(); }
@@ -723,10 +760,19 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     hudText('spd', `${kn < 0 ? '−' : ''}${Math.abs(kn).toFixed(1)}`);
     const rot = own.rot * 60;
     hudText('rot', `${rot >= 0.5 ? 'S' : rot <= -0.5 ? 'P' : ''}${Math.abs(rot).toFixed(0)}°/min`);
-    const r = Math.round(own.rudder);
-    hudText('rudder', r === 0 ? 'Midships' : `${r > 0 ? 'Stbd' : 'Port'} ${Math.abs(r)}°`);
+    // The text gives the helm order; the bar shows the rudder angle indicator,
+    // with a tick at the order while the steering gear is still moving.
+    const helm = own.helm ?? own.rudder;
+    const angle = (a) => { const r = Math.round(a); return r === 0 ? 'Midships' : `${r > 0 ? 'Stbd' : 'Port'} ${Math.abs(r)}°`; };
+    const moving = Math.abs(helm - own.rudder) > 0.5;
+    const actual = Math.round(own.rudder);
+    hudText('rudder', moving ? `${angle(helm)} · ${actual > 0 ? 'S' : actual < 0 ? 'P' : ''}${Math.abs(actual)}°` : angle(helm));
     const bar = $('rudder-bar');
-    if (bar) bar.style.setProperty('--rudder', String(own.rudder / RUDDER_MAX));
+    if (bar) {
+      bar.style.setProperty('--rudder', String(own.rudder / RUDDER_MAX));
+      bar.style.setProperty('--helm', String(helm / RUDDER_MAX));
+      bar.dataset.moving = String(moving);
+    }
     const tel = telegraphEntry(own.telegraph);
     hudText('telegraph', tel.label);
     const telEl = $('telegraph');
@@ -1076,9 +1122,9 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   /* ── Controls ──────────────────────────────────────────────────────── */
 
   const commands = {
-    port: (big) => { session.own.rudder = big ? -RUDDER_MAX : clamp(Math.round(session.own.rudder) - 5, -RUDDER_MAX, RUDDER_MAX); },
-    stbd: (big) => { session.own.rudder = big ? RUDDER_MAX : clamp(Math.round(session.own.rudder) + 5, -RUDDER_MAX, RUDDER_MAX); },
-    mid: () => { session.own.rudder = 0; },
+    port: (big) => { session.own.helm = big ? -RUDDER_MAX : clamp(Math.round(session.own.helm ?? session.own.rudder) - 5, -RUDDER_MAX, RUDDER_MAX); },
+    stbd: (big) => { session.own.helm = big ? RUDDER_MAX : clamp(Math.round(session.own.helm ?? session.own.rudder) + 5, -RUDDER_MAX, RUDDER_MAX); },
+    mid: () => { session.own.helm = 0; },
     ahead: () => { session.own.telegraph = clamp(session.own.telegraph + 1, -3, 4); },
     astern: () => { session.own.telegraph = clamp(session.own.telegraph - 1, -3, 4); },
     stop: () => { session.own.telegraph = 0; },

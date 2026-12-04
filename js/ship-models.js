@@ -43,16 +43,82 @@ export function createShipMaterials(THREE, { emissive = 0x0a0f16 } = {}) {
   const sail = new THREE.MeshStandardMaterial({
     vertexColors: true, roughness: 0.95, side: THREE.DoubleSide, emissive
   });
+  const cargo = createCargoMaterial(THREE, emissive);
   const night = new THREE.Color(1.0, 0.8, 0.52);
   const day = new THREE.Color(0.1, 0.13, 0.17);
   const api = {
-    paint, glow, sail,
+    paint, glow, sail, cargo,
     /** @param {number} t 0 = night, 1 = day */
     setDaylight(t) { glow.color.copy(night).lerp(day, clamp(t, 0, 1)); },
-    dispose() { paint.dispose(); glow.dispose(); sail.dispose(); }
+    dispose() { paint.dispose(); glow.dispose(); sail.dispose(); cargo.dispose(); }
   };
   api.setDaylight(0);
   return api;
+}
+
+/**
+ * Freight containers drawn as merged stacks: one box per run of rows and
+ * tiers. The shader puts back what the merge loses: the seams between
+ * boxes (2.44 m rows, 2.59 m tiers), corrugated side and end walls, and a
+ * darker band along the bottom rail. Pattern detail fades out once a rib
+ * is smaller than a pixel, so distant stacks do not shimmer.
+ */
+function createCargoMaterial(THREE, emissive) {
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.7, metalness: 0.15, emissive });
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('void main() {', `attribute vec3 aBoxMin;
+attribute vec3 aBoxSize;
+varying vec3 vCargo;
+varying vec3 vCargoSize;
+varying vec3 vCargoN;
+void main() {`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+\tvCargo = position - aBoxMin;
+\tvCargoSize = aBoxSize;
+\tvCargoN = normal;`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('void main() {', `varying vec3 vCargo;
+varying vec3 vCargoSize;
+varying vec3 vCargoN;
+float cargoSeam(float c, float pitch) {
+  float d = abs(fract(c / pitch + 0.5) - 0.5) * pitch;
+  float w = fwidth(c);
+  // Fades out once a box is only a few pixels across, so stacks keep their colour.
+  return (1.0 - smoothstep(0.04, 0.08 + w, d)) * (1.0 - smoothstep(pitch * 0.15, pitch * 0.5, w));
+}
+float cargoRibs(float c, float pitch) {
+  float aa = 1.0 - smoothstep(pitch * 0.25, pitch * 0.6, fwidth(c));
+  return mix(1.0, 0.8 + 0.2 * (0.5 + 0.5 * sin(c * 6.2831853 / pitch)), aa);
+}
+void main() {`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+\t{
+\t\tvec3 n = abs(normalize(vCargoN));
+\t\tvec3 c = vCargo;
+\t\tvec3 size = max(vCargoSize, vec3(0.5));
+\t\t// Boxes lying along x (yard stacks) swap axes so z is always the long one.
+\t\tif (size.x > size.z) { n = n.zyx; c = c.zyx; size = size.zyx; }
+\t\tfloat colW = size.x / max(1.0, floor(size.x / 2.4 + 0.5));
+\t\tfloat tierH = size.y / max(1.0, floor(size.y / 2.55 + 0.5));
+\t\tfloat shade = 1.0;
+\t\tif (n.x > 0.5) {
+\t\t\tshade *= cargoRibs(c.z, 0.3);
+\t\t\tshade *= 1.0 - 0.6 * cargoSeam(c.y, tierH);
+\t\t\tshade *= 1.0 - 0.25 * (1.0 - smoothstep(0.0, 0.25, fract(c.y / tierH) * tierH));
+\t\t} else if (n.z > 0.5) {
+\t\t\tshade *= cargoRibs(c.x, 0.32);
+\t\t\tshade *= 1.0 - 0.6 * max(cargoSeam(c.y, tierH), cargoSeam(c.x, colW));
+\t\t} else if (n.y > 0.5) {
+\t\t\tshade *= mix(1.0, cargoRibs(c.z, 0.55), 0.6);
+\t\t\tshade *= 1.0 - 0.55 * cargoSeam(c.x, colW);
+\t\t\tshade *= 1.06;
+\t\t}
+\t\tdiffuseColor.rgb *= shade;
+\t}`);
+  };
+  mat.customProgramCacheKey = () => 'cargo-v2';
+  return mat;
 }
 
 /* ── Part builder: merges transformed primitives per material ──────────── */
@@ -81,7 +147,9 @@ export function createPartBuilder(THREE) {
   function add(geo, o = {}) {
     const name = o.bucket ?? 'paint';
     let b = buckets.get(name);
-    if (!b) buckets.set(name, b = { pos: [], nor: [], col: [], idx: [], count: 0 });
+    if (!b) buckets.set(name, b = { pos: [], nor: [], col: [], idx: [], count: 0, bmin: null, bsize: null });
+    // Cargo boxes carry their own corner and size for the container shader.
+    if (o.boxMin && !b.bmin) { b.bmin = new Array(b.count * 3).fill(0); b.bsize = new Array(b.count * 3).fill(1); }
     const r = o.rot ?? [0, 0, 0];
     euler.set(r[0], r[1], r[2], 'YXZ');
     q.setFromEuler(euler);
@@ -99,6 +167,10 @@ export function createPartBuilder(THREE) {
       else b.nor.push(0, 1, 0);
       if (C) b.col.push(C.getX(i), C.getY(i), C.getZ(i));
       else b.col.push(c.r, c.g, c.b);
+      if (b.bmin) {
+        b.bmin.push(...(o.boxMin ?? [0, 0, 0]));
+        b.bsize.push(...(o.boxSize ?? [1, 1, 1]));
+      }
     }
     if (geo.index) for (let i = 0; i < geo.index.count; i++) b.idx.push(base + geo.index.getX(i));
     else for (let i = 0; i < P.count; i++) b.idx.push(base + i);
@@ -109,6 +181,13 @@ export function createPartBuilder(THREE) {
     THREE,
     add,
     box(w, h, d, at, color, o = {}) { add(unit.box, { ...o, at, scale: [w, h, d], color }); },
+    /** A run of freight containers (one or more rows × tiers) as one box. */
+    cargo(w, h, d, at, color, o = {}) {
+      add(unit.box, {
+        ...o, bucket: 'cargo', at, scale: [w, h, d], color,
+        boxMin: [at[0] - w / 2, at[1] - h / 2, at[2] - d / 2], boxSize: [w, h, d]
+      });
+    },
     /** Elliptic cylinder, axis vertical unless `rot` is given. */
     cyl(w, h, d, at, color, o = {}) { add(o.seg === 6 ? unit.cyl6 : unit.cyl, { ...o, at, scale: [w, h, d], color }); },
     rod(r, h, at, color, o = {}) { add(unit.cyl6, { ...o, at, scale: [r * 2, h, r * 2], color }); },
@@ -127,6 +206,10 @@ export function createPartBuilder(THREE) {
         g.setAttribute('position', new THREE.Float32BufferAttribute(b.pos, 3));
         g.setAttribute('normal', new THREE.Float32BufferAttribute(b.nor, 3));
         g.setAttribute('color', new THREE.Float32BufferAttribute(b.col, 3));
+        if (b.bmin) {
+          g.setAttribute('aBoxMin', new THREE.Float32BufferAttribute(b.bmin, 3));
+          g.setAttribute('aBoxSize', new THREE.Float32BufferAttribute(b.bsize, 3));
+        }
         g.setIndex(b.idx);
         g.computeBoundingSphere();
         out[name] = g;
@@ -445,7 +528,7 @@ function addHull(b, h) {
   };
 }
 
-const HULL_COLOURS = [0x1f3a5f, 0x8b1e23, 0x1d4b3a, 0x3c4247, 0x2c6c9a, 0x16181b, 0x4b2a5e, 0x9a4a1c];
+const HULL_COLOURS = [0x1f3a5f, 0x8b1e23, 0x1d4b3a, 0x3c4247, 0x2c6c9a, 0x262c34, 0x4b2a5e, 0x9a4a1c];
 const CONTAINER_COLOURS = [0xb23a2f, 0x2d6fa8, 0x2a7a4b, 0xd9a521, 0xc9692a, 0x6c3b8a, 0x9aa6a8,
   0x2f3f52, 0xe6e6e2, 0x8e2a24, 0x1f5f8b, 0x7a7f39, 0x3c8d93];
 
@@ -551,9 +634,9 @@ const DESIGNS = {
           const x = -width / 2 + (row + take / 2) * (width / n);
           const w = take * (width / n) - 0.12;
           const lower = Math.ceil(tiers / 2);
-          b.box(w, lower * 2.6, 12.2, [x, yd + 1.2 + lower * 1.3, zc], pick(rng, CONTAINER_COLOURS));
+          b.cargo(w, lower * 2.6, 12.2, [x, yd + 1.2 + lower * 1.3, zc], pick(rng, CONTAINER_COLOURS));
           if (tiers > lower) {
-            b.box(w, (tiers - lower) * 2.6, 12.2, [x, yd + 1.2 + lower * 2.6 + (tiers - lower) * 1.3, zc],
+            b.cargo(w, (tiers - lower) * 2.6, 12.2, [x, yd + 1.2 + lower * 2.6 + (tiers - lower) * 1.3, zc],
               pick(rng, CONTAINER_COLOURS));
           }
           row += take;
@@ -571,7 +654,7 @@ const DESIGNS = {
     const { L, B } = s;
     const deckColour = pick(rng, [0x3d5a3c, 0x7a3b2e, 0x5a5f61]);
     return aftHouseShip(b, s, rng, {
-      houseAt: 0.18, deckColour, hullColour: pick(rng, [0x16181b, 0x7d1f1f, 0x1d3f2e, 0x23324a, 0x5a1d1d]),
+      houseAt: 0.18, deckColour, hullColour: pick(rng, [0x262c34, 0x7d1f1f, 0x1d3f2e, 0x23324a, 0x5a1d1d]),
       hull: { bow: 0.15, stern: 0.09, transom: 0.8, fine: 2.4, flare: 1.1 },
       cargo: (_, H, z0, z1) => {
         const yd = H.deckAt((z0 + z1) / 2);
@@ -1137,7 +1220,7 @@ export function buildTrainerVessel(THREE, V) {
   }
   return {
     group,
-    materials: [materials.paint, materials.glow, materials.sail],
+    materials: [materials.paint, materials.glow, materials.sail, materials.cargo],
     setDaylight: materials.setDaylight,
     dispose() { Object.values(geometries).forEach((g) => g.dispose()); materials.dispose(); }
   };
