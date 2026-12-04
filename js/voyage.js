@@ -327,7 +327,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     const day = scene.dayMix ?? 0;
     v.wake.material.opacity = clamp(kn / 12, 0, 1) * lerp(0.22, 0.6, day);
     v.wake.material.color.setScalar(lerp(0.35, 1, day));
-    v.wake.visible = kn > 0.4;
+    // The water shader draws bow waves and wakes where it can (setWaterShips).
+    v.wake.visible = kn > 0.4 && !scene.setWaterShips;
   }
 
   /* ── Sessions ──────────────────────────────────────────────────────── */
@@ -666,6 +667,32 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   const reflections = [];
   const reflectPool = [];
   const lookDir = new THREE.Vector3();
+  /* Moving hulls for the water shader's bow waves and wakes, in Three.js
+     world space (x = −east, z = north), heading in radians, speed in knots. */
+  const wakeShips = [];
+  const wakePool = [];
+  function updateWaterShips() {
+    if (!scene.setWaterShips || !session) return;
+    let n = 0;
+    const take = (s) => {
+      const kn = s.speed / KN;
+      if (kn < 0.5 || s.status === 'moored') return;
+      const item = wakePool[n] ?? (wakePool[n] = { x: 0, z: 0, heading: 0, speed: 0, length: 0, beam: 0 });
+      item.x = -s.e;
+      item.z = s.n;
+      item.heading = s.heading * RAD;
+      item.speed = kn;
+      item.length = s.spec.L;
+      item.beam = s.spec.B;
+      n++;
+    };
+    take(session.own);
+    for (const s of session.traffic.ships) if (s.alive !== false) take(s);
+    wakeShips.length = n;
+    for (let i = 0; i < n; i++) wakeShips[i] = wakePool[i];
+    scene.setWaterShips(wakeShips);
+  }
+
   function reflectLights() {
     if (!scene.setWaterLamps) return;
     // From the bridge your own lights are behind the eye or masked by the ship.
@@ -743,6 +770,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       chop: session.sea.chop, lineOfSight, glowScale, frameDt: f.dt
     });
     reflectLights();
+    updateWaterShips();
     updateMarker();
     session.hudClock += f.dt;
     if (session.hudClock > 0.1) { session.hudClock = 0; updateHud(); }
@@ -797,7 +825,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     hudText('sog', (sog / KN).toFixed(1));
     const keel = session.ukc;
     hudText('ukc', !keel ? '—' : keel.ukc > 99 ? '>99' : Math.max(0, keel.ukc).toFixed(1));
-    setAttr($('ukc-cell'), 'data-warn', String(!!keel && keel.ukc < 1));
+    setAttr($('ukc-cell'), 'data-warn', !keel ? 'false' : keel.ukc < 1 ? 'danger' : keel.ukc < 2.5 ? 'caution' : 'false');
     const env = own.env;
     hudText('wind', env?.windKn ? `${pad3(env.windFrom)}° ${env.windKn} kn` : 'Calm');
     const set = env?.current?.(own.e, own.n);
@@ -840,6 +868,11 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     // Bow thruster: loses its grip as she gathers way (none above 4 kn).
     const grip = Math.abs(kn) >= 4 ? 'none' : Math.abs(kn) >= 2 ? 'part' : 'full';
     setAttr($('thr'), 'data-grip', grip);
+    for (const btn of thrButtons) {
+      if (btn.dataset.voyThr === '0') continue;
+      if (grip === 'none') setAttr(btn, 'aria-description', 'Ineffective above 4 knots');
+      else if (btn.hasAttribute('aria-description')) btn.removeAttribute('aria-description');
+    }
     setAttr($('thr'), 'data-on', String(!!own.thruster));
     for (const btn of thrButtons) {
       const on = Number(btn.dataset.voyThr) === own.thruster;
@@ -1377,7 +1410,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     }, { capture: true });
   }
 
-  // Whistle: a tap is a short blast; holding it 0.6 s or more a prolonged one.
+  // Whistle: a tap is a short blast; holding it 0.4 s or more a prolonged one.
   const horn = $('horn');
   let hornDown = 0;
   if (horn) {
@@ -1386,7 +1419,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     on(horn, 'click', (ev) => {
       const held = hornDown ? performance.now() - hornDown : 0;
       hornDown = 0;
-      run(ev.shiftKey || held >= 600 ? 'long' : 'short');
+      run(ev.shiftKey || held >= 400 ? 'long' : 'short');
     });
   }
 

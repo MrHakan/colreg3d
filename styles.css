@@ -1283,8 +1283,10 @@ kbd {
 .voy-conn__row .voy-k { flex: 0 0 52px; }
 .voy-conn__row b { font-weight: 500; white-space: nowrap; }
 .voy-conn__cell--sub .voy-v { font-size: 14px; line-height: 18px; color: var(--text-2); }
-.voy-conn__cell[data-warn="true"] .voy-k,
-.voy-conn__cell[data-warn="true"] .voy-v { color: var(--warn); }
+.voy-conn__cell[data-warn="caution"] .voy-v { color: var(--warn); }
+.voy-conn__cell[data-warn="danger"] { margin: -2px -4px; padding: 2px 4px; border-radius: var(--r-xs); background: rgba(229, 72, 77, 0.16); }
+.voy-conn__cell[data-warn="danger"] .voy-k,
+.voy-conn__cell[data-warn="danger"] .voy-v { color: var(--err); }
 .voy-conn__row--env { justify-content: space-between; font-family: var(--f-mono); font-size: 12px; color: var(--text-2); }
 .voy-conn__row--env .voy-k { margin-right: 2px; }
 .voy-conn__row--env b { font-weight: 500; color: var(--text-1); }
@@ -1470,16 +1472,20 @@ kbd {
   pointer-events: none;
 }
 .voy-tel__lever {
+  --grip: var(--text-2);
   position: absolute;
   left: -5px;
   right: -5px;
   top: calc((var(--lever, 4) + 0.5) * var(--notch) - 4px);
   height: 8px;
   border-radius: 3px;
-  background: linear-gradient(var(--text-1), color-mix(in srgb, var(--text-1) 60%, var(--bg-3)));
+  background: linear-gradient(90deg, transparent 30%, var(--grip) 30% 70%, transparent 70%) center / 100% 2px no-repeat,
+              linear-gradient(var(--text-1), color-mix(in srgb, var(--text-1) 60%, var(--bg-3)));
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
   transition: top 140ms var(--ease);
 }
+.voy-tel:not([data-order="0"]) .voy-tel__lever { --grip: var(--accent); }
+.voy-tel[data-order^="-"] .voy-tel__lever { --grip: var(--lamp-red); }
 .voy-tel__rpm {
   position: absolute;
   right: -12px;
@@ -1560,6 +1566,8 @@ kbd {
 }
 .voy-thr__btn:hover { color: var(--text-1); }
 .voy-thr__btn[aria-checked="true"] { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.voy-thr__btn[data-voy-thr="-1"][aria-checked="true"] { background: color-mix(in srgb, var(--c-port) 16%, transparent); color: var(--c-port); box-shadow: inset 0 0 0 1px var(--c-port); }
+.voy-thr__btn[data-voy-thr="1"][aria-checked="true"] { background: color-mix(in srgb, var(--c-stbd) 16%, transparent); color: var(--c-stbd); box-shadow: inset 0 0 0 1px var(--c-stbd); }
 .voy-thr__btn[data-voy-thr="0"][aria-checked="true"] { background: var(--bg-4); color: var(--text-1); box-shadow: none; }
 .voy-thr__btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .voy-thruster { font-size: 11px; line-height: 14px; color: var(--text-3); white-space: nowrap; }
