@@ -5,14 +5,14 @@ import { readFile, mkdir } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright');
 const root = resolve(new URL('..', import.meta.url).pathname);
-let revision = '1.6.0';
+let revision = '1.6.1';
 const server = createServer(async (request, response) => {
   try {
     const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).replace(/^\/colreg3d/, '') || '/';
     const path = resolve(root, `.${pathname === '/' ? '/index.html' : pathname}`);
     if (!path.startsWith(`${root}/`)) { response.writeHead(403).end(); return; }
     let content = await readFile(path);
-    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.6.0'", `APP_VERSION = '${revision}'`));
+    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.6.1'", `APP_VERSION = '${revision}'`));
     response.setHeader('Content-Type', ({ '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' })[extname(path)] || 'application/octet-stream');
     response.setHeader('Cache-Control', 'no-store'); response.end(content);
   } catch { response.writeHead(404).end(); }
@@ -173,6 +173,22 @@ try {
   for (const view of ['chase', 'overhead', 'bridge']) {
     await page.keyboard.press('c');
     assert.equal(await page.evaluate(() => __COLREG__.voyage.view), view);
+    if (view !== 'chase') continue;
+    // Smooth motion: the simulation steps four times a second, but the ship
+    // and the camera following her move on every frame in between.
+    const motion = await page.evaluate(() => new Promise((done) => {
+      const cam = __COLREG__.scene.camera, s = __COLREG__.voyage.session;
+      let x = cam.position.x, z = cam.position.z, time = s.time, between = 0, still = 0, n = 0;
+      const tick = () => {
+        const moved = Math.hypot(cam.position.x - x, cam.position.z - z) > 1e-6;
+        if (s.time === time) { if (moved) between++; else still++; }
+        x = cam.position.x; z = cam.position.z; time = s.time;
+        if (++n < 40) requestAnimationFrame(tick); else done({ between, still, speed: s.own.speed });
+      };
+      requestAnimationFrame(tick);
+    }));
+    assert.ok(motion.speed > 1, `under way (${motion.speed.toFixed(1)} m/s)`);
+    assert.ok(motion.between >= 3 && motion.still <= 2, `the view moves between simulation steps ${JSON.stringify(motion)}`);
   }
   assert.ok(await page.evaluate(() => {
     const canvas = document.getElementById('voy-radar');
@@ -230,7 +246,7 @@ try {
   console.log('PASS: all modes at 1440, 768, and 390 pixels');
 
   // The running worker must serve its installed snapshot even after a new install.
-  revision = '1.6.1';
+  revision = '1.6.2';
   await page.evaluate(async () => { const reg = await navigator.serviceWorker.getRegistration(); await reg.update(); });
   await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.getRegistration()).waiting));
   await page.waitForFunction(() => [...document.querySelectorAll('.toast__action')].some((button) => button.textContent === 'Reload'));
@@ -238,7 +254,7 @@ try {
     const channel = new MessageChannel();
     const status = new Promise((done) => { channel.port1.onmessage = (event) => done(event.data.appVersion); });
     navigator.serviceWorker.controller.postMessage({ type: 'GET_STATUS' }, [channel.port2]); return status;
-  }), '1.6.0');
+  }), '1.6.1');
   await Promise.all([page.waitForEvent('load'), page.getByRole('button', { name: 'Reload', exact: true }).click()]);
   await ready(page);
   assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).waiting), null);

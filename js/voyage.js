@@ -299,29 +299,69 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     v.wake.material.dispose();
   }
 
+  /* ── Render interpolation ──────────────────────────────────────────
+     The simulation steps every STEP seconds; drawing ships where the last
+     step left them would move them (and a following camera) only four
+     times a second. Each step first remembers where every ship was, and
+     every frame draws them between that and the latest step, by the time
+     already banked towards the next one. The picture runs one step behind
+     the simulation and every frame moves. */
+  const prevPose = new WeakMap();
+  const drawPose = new WeakMap();
+  /** Before each step: where every ship is now. */
+  function rememberPoses() {
+    const keep = (s) => {
+      let p = prevPose.get(s);
+      if (!p) { p = { e: 0, n: 0, heading: 0 }; prevPose.set(s, p); }
+      p.e = s.e; p.n = s.n; p.heading = s.heading;
+    };
+    keep(session.own);
+    for (const s of session.traffic.ships) keep(s);
+  }
+  /** Where to draw a ship this frame (a ship with no earlier step is drawn as she is). */
+  const poseOf = (s) => drawPose.get(s) ?? s;
+  function interpolatePoses() {
+    const alpha = clamp(session.acc / STEP, 0, 1);
+    const blend = (s) => {
+      const p = prevPose.get(s);
+      if (!p) return;
+      let d = drawPose.get(s);
+      if (!d) { d = { e: 0, n: 0, heading: 0 }; drawPose.set(s, d); }
+      // A jump no ship could make in one step (respawn, reset) is drawn at once.
+      if (Math.abs(s.e - p.e) + Math.abs(s.n - p.n) > 60) { d.e = s.e; d.n = s.n; d.heading = s.heading; return; }
+      d.e = p.e + (s.e - p.e) * alpha;
+      d.n = p.n + (s.n - p.n) * alpha;
+      d.heading = norm360(p.heading + angleDelta(p.heading, s.heading) * alpha);
+    };
+    blend(session.own);
+    for (const s of session.traffic.ships) blend(s);
+  }
+
   /** Places a visual: position, heading, sea motion and heel in a turn. */
   function place(v, s, t, dt) {
     const L = s.spec.L;
     const chop = session.sea.chop;
     const size = clamp(70 / L, 0.12, 1.6);
+    const at = poseOf(s);
+    // Rate of turn from the drawn heading, every frame, so the heel follows smoothly.
     if (dt > 0) {
-      const turn = angleDelta(v.prevHeading, s.heading) / dt;
+      const turn = angleDelta(v.prevHeading, at.heading) / dt;
       v.rot += (turn - v.rot) * Math.min(1, dt * 1.5);
-      v.prevHeading = s.heading;
+      v.prevHeading = at.heading;
     }
     const kn = Math.max(0, s.speed / KN);
     const heel = -clamp(v.rot * kn * 0.0035, -0.08, 0.08);
     const heave = Math.sin((t * Math.PI * 2) / (5 + L * 0.02) + v.phase) * 0.35 * chop * size;
     const roll = Math.sin((t * Math.PI * 2) / (6 + L * 0.035) + v.phase * 1.3) * 0.05 * chop * size + heel;
     const pitch = Math.sin((t * Math.PI * 2) / (4.5 + L * 0.02) + v.phase * 0.7) * 0.014 * chop * size;
-    v.holder.position.set(-s.e, heave, s.n);
-    v.holder.rotation.set(pitch, -s.heading * RAD, roll, 'YXZ');
+    v.holder.position.set(-at.e, heave, at.n);
+    v.holder.rotation.set(pitch, -at.heading * RAD, roll, 'YXZ');
     v.roll = roll;
     // The water shader draws bow waves and wakes where it can (setWaterShips);
     // otherwise a wake ribbon from the stern, length and strength with speed.
     if (scene.setWaterShips) { v.wake.visible = false; return; }
-    const h = s.heading * RAD;
-    const sternE = s.e - Math.sin(h) * L * 0.48, sternN = s.n - Math.cos(h) * L * 0.48;
+    const h = at.heading * RAD;
+    const sternE = at.e - Math.sin(h) * L * 0.48, sternN = at.n - Math.cos(h) * L * 0.48;
     v.wake.position.set(-sternE, 0.12 + chop * 0.28, sternN);
     v.wake.rotation.set(0, -h, 0);
     const length = Math.max(L * (0.45 + kn * 0.09), 12 + kn * 7);
@@ -417,6 +457,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   }
 
   function stepOnce(dt) {
+    rememberPoses();
     const { own, traffic, scenario, stats } = session;
     const e0 = own.e, n0 = own.n;
     stepOwnShip(own, dt);
@@ -533,7 +574,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   /* ── Camera ────────────────────────────────────────────────────────── */
 
   function ownWorldPosition(out) {
-    const own = session.own;
+    const own = poseOf(session.own);
     return out.set(-own.e, 0, own.n);
   }
 
@@ -551,7 +592,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       controls.target.set(followPrev.x, height, followPrev.z);
       if (view === 'chase') {
         const dist = Math.max(70, L * 2.3);
-        const b = (own.heading + 200) * RAD;
+        const b = (poseOf(own).heading + 200) * RAD;
         const flat = dist * Math.cos(17 * RAD);
         camera.position.set(followPrev.x - Math.sin(b) * flat, height + dist * Math.sin(17 * RAD), followPrev.z + Math.cos(b) * flat);
       } else {
@@ -577,7 +618,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       camera.rotation.order = 'YXZ';
       const roll = v.roll ?? 0;
       camera.rotation.set(look.pitch * RAD + roll * Math.sin(look.yaw * RAD) * 0.8 + v.holder.rotation.x,
-        Math.PI - (own.heading + look.yaw) * RAD, roll * Math.cos(look.yaw * RAD) * 0.8);
+        Math.PI - (poseOf(own).heading + look.yaw) * RAD, roll * Math.cos(look.yaw * RAD) * 0.8);
       if (Math.abs(camera.fov - look.fov) > 0.01) { camera.fov = look.fov; camera.updateProjectionMatrix(); }
     } else {
       ownWorldPosition(tmp);
@@ -609,12 +650,13 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     if (len2 < 1) return true;
     const check = (s) => {
       if (s === exclude || (view === 'bridge' && s === session.own)) return false;
-      const cx = -s.e, cz = s.n;
+      const at = poseOf(s);
+      const cx = -at.e, cz = at.n;
       const t = ((cx - a.x) * dx + (cz - a.z) * dz) / len2;
       if (t <= 0.02 || t >= 0.98) return false;
       const px = a.x + dx * t, pz = a.z + dz * t;
       const off = Math.hypot(cx - px, cz - pz);
-      const along = Math.abs(Math.sin(Math.atan2(dx, dz) + s.heading * RAD));
+      const along = Math.abs(Math.sin(Math.atan2(dx, dz) + at.heading * RAD));
       const half = Math.max(s.spec.B / 2, (s.spec.L / 2) * along);
       if (off > half) return false;
       const top = s.spec.D - s.spec.T + Math.min(32, s.spec.L * 0.09);
@@ -626,20 +668,28 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   }
 
   let sightCursor = 0;
+  const lightOwners = [];
+  const sightPoint = [0, 0, 0];
   function updateShipLights(frameDt) {
     const { vis } = session;
     const day = scene.dayMix ?? 0;
     const lit = vis.restricted ? 1 : 1 - smooth(0.3, 0.9, day);
     const fogFar = vis.fogFar;
-    const all = [session.ownVisual, ...visuals.values()];
+    const all = lightOwners;
+    all.length = 0;
+    all.push(session.ownVisual);
+    for (const v of visuals.values()) all.push(v);
     // Line-of-sight tests, a few dozen per frame round-robin.
-    let budget = 28;
-    const flat = [];
-    for (const v of all) for (const l of v.lights) flat.push([v, l]);
-    for (let k = 0; k < Math.min(budget, flat.length); k++) {
-      const [v, l] = flat[sightCursor++ % flat.length];
+    let total = 0;
+    for (const v of all) total += v.lights.length;
+    for (let k = 0; k < Math.min(28, total); k++) {
+      let i = sightCursor++ % total;
+      let owner = 0;
+      while (i >= all[owner].lights.length) i -= all[owner++].lights.length;
+      const v = all[owner], l = v.lights[i];
       l.sprite.getWorldPosition(tmp);
-      l.sight = lineOfSight([tmp.x, tmp.y, tmp.z], v.entity) ? 1 : 0;
+      sightPoint[0] = tmp.x; sightPoint[1] = tmp.y; sightPoint[2] = tmp.z;
+      l.sight = lineOfSight(sightPoint, v.entity) ? 1 : 0;
     }
     const showShapes = day > 0.35;
     for (const v of all) {
@@ -679,9 +729,10 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       const kn = s.speed / KN;
       if (kn < 0.5 || s.status === 'moored') return;
       const item = wakePool[n] ?? (wakePool[n] = { x: 0, z: 0, heading: 0, speed: 0, length: 0, beam: 0 });
-      item.x = -s.e;
-      item.z = s.n;
-      item.heading = s.heading * RAD;
+      const at = poseOf(s);
+      item.x = -at.e;
+      item.z = at.n;
+      item.heading = at.heading * RAD;
       item.speed = kn;
       item.length = s.spec.L;
       item.beam = s.spec.B;
@@ -729,9 +780,10 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       if (!s.tow || k >= 16) continue;
       const barge = session.traffic.byId(s.tow.barge);
       if (!barge) continue;
-      const h = s.heading * RAD, hb = barge.heading * RAD;
-      const a = [-(s.e - Math.sin(h) * s.spec.L * 0.47), 1.8, s.n - Math.cos(h) * s.spec.L * 0.47];
-      const b = [-(barge.e + Math.sin(hb) * barge.spec.L * 0.48), 1.2, barge.n + Math.cos(hb) * barge.spec.L * 0.48];
+      const tug = poseOf(s), tow = poseOf(barge);
+      const h = tug.heading * RAD, hb = tow.heading * RAD;
+      const a = [-(tug.e - Math.sin(h) * s.spec.L * 0.47), 1.8, tug.n - Math.cos(h) * s.spec.L * 0.47];
+      const b = [-(tow.e + Math.sin(hb) * barge.spec.L * 0.48), 1.2, tow.n + Math.cos(hb) * barge.spec.L * 0.48];
       const mid = [(a[0] + b[0]) / 2, -0.4, (a[2] + b[2]) / 2];
       pos.array.set([...a, ...mid], k * 6);
       pos.array.set([...mid, ...b], (k + 1) * 6);
@@ -743,26 +795,28 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
 
   /* ── Frame ─────────────────────────────────────────────────────────── */
 
+  let syncMark = 0;
   function syncVisuals(t, dt) {
-    const seen = new Set();
+    interpolatePoses();
+    syncMark++;
     for (const s of session.traffic.ships) {
       let v = visuals.get(s.id);
       if (!v) { v = createVisual(s); visuals.set(s.id, v); }
       if (v.entryId !== s.entryId) setConfiguration(v, s.entryId);
-      seen.add(s.id);
+      v.mark = syncMark;
       place(v, s, t, dt);
     }
-    for (const [id, v] of visuals) if (!seen.has(id)) { disposeVisual(v); visuals.delete(id); }
+    for (const [id, v] of visuals) if (v.mark !== syncMark) { disposeVisual(v); visuals.delete(id); }
     place(session.ownVisual, session.own, t, dt);
   }
 
   const unFrame = scene.onFrame((f) => {
     if (!active || !session) return;
-    const simBefore = session.time;
     simulate(f.dt);
-    const simDt = session.time - simBefore;
+    // Simulated time this frame, for the drawn motion (which moves every frame).
+    const simDt = session.paused || session.result ? 0 : f.dt * WARPS[session.warpIndex];
     materials.setDaylight(scene.dayMix ?? 0);
-    syncVisuals(f.elapsed, simDt > 0 ? simDt : 0);
+    syncVisuals(f.elapsed, simDt);
     updateCamera();
     updateShipLights(f.dt);
     updateTowLines();
@@ -915,7 +969,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     if (!marker) return;
     const s = selectedId != null ? session.traffic.byId(selectedId) : null;
     if (!s) { marker.hidden = true; return; }
-    tmp.set(-s.e, s.spec.D + 4, s.n).project(camera);
+    const at = poseOf(s);
+    tmp.set(-at.e, s.spec.D + 4, at.n).project(camera);
     if (tmp.z > 1 || Math.abs(tmp.x) > 1.1 || Math.abs(tmp.y) > 1.1) { marker.hidden = true; return; }
     marker.hidden = false;
     const w = hud.clientWidth, h = hud.clientHeight;
