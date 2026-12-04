@@ -866,6 +866,19 @@ test('debrief: stand-on notes read her action by its effect, and own speed gaine
   assert.ok(row.action.targetSlow >= 0.2 && row.action.cpa < row.cpa0, JSON.stringify([row.cpa0, row.action.cpa]));
   assert.ok(!row.notes.some((n) => n.includes('keep course and speed (Rule 17(a)(i))')), row.notes.join(' | '));
   assert.ok(row.notes.some((n) => n.includes('CPA was not opening')), row.notes.join(' | '));
+  // Two-stage: she slows (CPA opens), then picks up again (CPA closes): opening is read
+  // from the recent trend, not from the first risk.
+  const own3 = settled(12);
+  const her3 = target(16, -14 * KN * 900, own3.speed * 900, 90, 14);
+  const log3 = runEncounter(own3, [her3], 600, { riskCpa: 926 }, (time, s) => {
+    if (time === 100) her3.speed = 9 * KN;
+    if (time === 150) her3.speed = 11 * KN;
+    if (time === 200) s.helm = 20;
+    if (time === 210) s.helm = 0;
+  });
+  const [row3] = summariseEncounters(log3);
+  assert.ok(row3.action.targetSlow >= 0.2 && row3.action.cpa < row3.action.cpaPeak, JSON.stringify(row3.action));
+  assert.ok(row3.notes.some((n) => n.includes('CPA was not opening')), row3.notes.join(' | '));
   // Speeding up from near rest is not "kept course and speed".
   const slowOwn = settled(12);
   slowOwn.speed = 0.2;

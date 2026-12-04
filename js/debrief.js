@@ -86,7 +86,7 @@ function newContact(s, a, own, time, ctx, riskCpa) {
     id: s.id, name: s.spec.name, firstRisk: time, narrow: !!ctx.narrow, riskCpa,
     rule: a.rule, situation: a.situation, role: roleOf(a), relBearing: a.relBearing,
     cpa0: a.cpa, tcpa0: a.tcpa, heading0: own.heading, speed0: Math.max(0, own.speed), tgtHeading0: s.heading,
-    tgtSpeed0: Math.max(0, s.speed ?? 0), track: null, action: null, orders: 0, response: null,
+    tgtSpeed0: Math.max(0, s.speed ?? 0), cpaLog: [], track: null, action: null, orders: 0, response: null,
     maxTurn: 0, maxSlow: 0, maxGain: 0, sightAt: null, unseen: false,
     minRange: Infinity, minClear: Infinity, minClearAt: time, openSince: null, passedAt: null,
     lost: false, collided: false
@@ -101,17 +101,23 @@ function sample(a, s, time) {
   };
 }
 
+/** How far back the CPA trend is read when an order is given (s). */
+const TREND = 90;
+
 /* The first order a contact saw, with what was known just before it. */
 function creditOrder(c, o, preRisk) {
   c.orders++;
   if (c.action) return;
   const t = c.track;
+  // The widest CPA predicted over the last TREND seconds: it is only opening if not below that.
+  let cpaPeak = t.cpa;
+  for (const [at, cpa] of c.cpaLog) if (at >= o.time - TREND) cpaPeak = Math.max(cpaPeak, cpa);
   c.action = {
     index: o.index, time: o.time, kind: o.kind, value: o.value, preRisk,
     tcpa: Math.max(0, t.tcpa - (o.time - t.time)), cpa: t.cpa, role: t.role, relBearing: t.rel,
     rule: t.rule, situation: t.situation, targetTurn: angleDelta(c.tgtHeading0, t.tgtHeading),
     targetSlow: c.tgtSpeed0 > 0.5 * KN ? 1 - t.tgtSpeed / c.tgtSpeed0 : 0,
-    overtaking: t.overtaking, inSight: t.role !== 'radar'
+    overtaking: t.overtaking, inSight: t.role !== 'radar', cpaPeak
   };
 }
 
@@ -175,6 +181,8 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
       c.role = 'giveway'; c.rule = a.rule; c.situation = a.situation;
     }
     c.track = sample(a, s, time);
+    c.cpaLog.push([time, a.cpa]);
+    while (c.cpaLog.length && c.cpaLog[0][0] < time - TREND - 1) c.cpaLog.shift();
 
     const turn = angleDelta(c.heading0, own.heading);   // + = to starboard
     const slow = c.speed0 > 0.5 * KN ? 1 - Math.max(0, own.speed) / c.speed0 : 0;
@@ -279,7 +287,8 @@ export function summariseEncounters(log) {
           notes.push('Acted at close quarters as the stand-on vessel: Rule 17(b) requires the action that best aids avoiding collision.');
         } else if (crossingFromPort && dir < 0) {
           notes.push('Altered to port for a vessel on your port side: Rule 17(c) says avoid this if the circumstances allow.');
-        } else if ((Math.abs(action.targetTurn) >= 10 || action.targetSlow >= 0.2) && action.cpa > c.cpa0 + 0.1 * NM) {
+        } else if ((Math.abs(action.targetTurn) >= 10 || action.targetSlow >= 0.2)
+          && action.cpa > c.cpa0 + 0.1 * NM && action.cpa >= action.cpaPeak - 0.02 * NM) {
           notes.push('She was already acting and the CPA was opening when you acted; as the stand-on vessel keep course and speed (Rule 17(a)(i)).');
         } else if (Math.abs(action.targetTurn) >= 10 || action.targetSlow >= 0.2) {
           notes.push('She had altered course or speed but the CPA was not opening: Rule 17(a)(ii) allows you to act. If in doubt, give the Rule 34(d) signal.');
