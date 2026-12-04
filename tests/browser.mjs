@@ -104,6 +104,21 @@ try {
   assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.rudder), 10);
   assert.ok(await page.evaluate((h) => __COLREG__.voyage.session.own.heading - h, heading) > 5);
   await page.waitForFunction(() => document.getElementById('voy-rudder').textContent.includes('10'));
+  // The console: telegraph notches, the thruster switch, readouts over the ground, full screen.
+  await page.click('[data-voy-tel="-1"]');
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.telegraph), -1);
+  assert.equal(await page.locator('[data-voy-tel="-1"]').getAttribute('aria-checked'), 'true');
+  await page.waitForFunction(() => /reversing|stopping/.test(document.getElementById('voy-engine').textContent));
+  await page.click('[data-voy-tel="4"]');
+  await page.click('[data-voy-thr="1"]');
+  assert.equal(await page.evaluate(() => __COLREG__.voyage.session.own.thruster), 1);
+  await page.click('[data-voy-thr="0"]');
+  await page.waitForFunction(() => /^\d{3}°$/.test(document.getElementById('voy-cog').textContent) && /^\d/.test(document.getElementById('voy-ukc').textContent));
+  await page.keyboard.press('f');
+  await page.waitForFunction(() => document.documentElement.dataset.immersive === 'true' && getComputedStyle(document.querySelector('.topbar')).display === 'none');
+  assert.ok(await page.evaluate(() => Math.abs(document.getElementById('viewport').getBoundingClientRect().height - innerHeight) < 2), 'the view fills the screen');
+  await page.click('#voy-fullscreen');
+  await page.waitForFunction(() => document.documentElement.dataset.immersive === 'false' && getComputedStyle(document.querySelector('.topbar')).display !== 'none');
   assert.equal(await page.evaluate(() => __COLREG__.voyage.assess().every((t) => /^Rule \d/.test(t.a.rule))), true);
   await page.locator('#voy-targets .voy-target').first().click();
   await page.waitForFunction(() => document.getElementById('voy-rule').textContent.startsWith('Rule'));

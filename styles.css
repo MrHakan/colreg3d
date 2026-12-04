@@ -1230,7 +1230,7 @@ kbd {
 .voy-card,
 .voy-conn,
 .voy-radar,
-.voy-pad,
+.voy-console,
 .voy-debrief {
   border: 1px solid var(--line);
   border-radius: var(--r-lg);
@@ -1248,7 +1248,7 @@ kbd {
   display: grid;
   grid-template-columns: 1.3fr 1fr 1fr;
   gap: var(--s-1) var(--s-3);
-  width: 272px;
+  width: 300px;
   padding: var(--s-3);
 }
 .voy-conn__cell { display: flex; flex-direction: column; min-width: 0; }
@@ -1282,56 +1282,21 @@ kbd {
 }
 .voy-conn__row .voy-k { flex: 0 0 52px; }
 .voy-conn__row b { font-weight: 500; white-space: nowrap; }
-.voy-rudder {
-  position: relative;
-  flex: 0 0 84px;
-  height: 8px;
-  border-radius: 4px;
-  background: linear-gradient(90deg, color-mix(in srgb, var(--c-port) 26%, transparent), var(--bg-3) 45% 55%, color-mix(in srgb, var(--c-stbd) 26%, transparent));
-}
-.voy-rudder::after {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: -2px;
-  bottom: -2px;
-  width: 1px;
-  background: var(--text-3);
-}
-.voy-rudder i {
-  position: absolute;
-  top: 1px;
-  bottom: 1px;
-  left: 50%;
-  width: 50%;
-  border-radius: 3px;
-  background: var(--text-1);
-  transform: scaleX(var(--rudder, 0));
-  transform-origin: left center;
-  transition: transform var(--t-fast) linear;
-}
-/* Helm order tick: shown while the steering gear is still moving. */
-.voy-rudder em {
-  position: absolute;
-  top: -3px;
-  bottom: -3px;
-  left: calc(50% + var(--helm, 0) * 50% - 1px);
-  width: 2px;
-  border-radius: 1px;
-  background: var(--accent, #4fd1c5);
-  opacity: 0;
-  transition: opacity var(--t-fast) linear;
-}
-.voy-rudder[data-moving="true"] em { opacity: 1; }
-.voy-telegraph { color: var(--text-1); }
-.voy-telegraph[data-order^="-"] { color: var(--lamp-red); }
-.voy-telegraph[data-order="0"] { color: var(--text-2); }
-.voy-thruster { margin-left: auto; font-size: 12px; color: var(--accent); }
+.voy-conn__cell--sub .voy-v { font-size: 14px; line-height: 18px; color: var(--text-2); }
+.voy-conn__cell[data-warn="true"] .voy-k,
+.voy-conn__cell[data-warn="true"] .voy-v { color: var(--warn); }
+.voy-conn__row--env { justify-content: space-between; font-family: var(--f-mono); font-size: 12px; color: var(--text-2); }
+.voy-conn__row--env .voy-k { margin-right: 2px; }
+.voy-conn__row--env b { font-weight: 500; color: var(--text-1); }
 .voy-conn__row--time { font-family: var(--f-mono); font-size: 12px; color: var(--text-2); }
+.voy-conn__btns { display: inline-flex; gap: 2px; margin-left: auto; }
+.voy-mini.voy-mini--text { width: auto; min-width: 44px; padding: 0 6px; font-family: var(--f-ui); font-size: 11.5px; }
 .voy-warp { color: var(--accent); }
 .voy-hud[data-paused="true"] .voy-warp { color: var(--warn); }
-.voy-view { margin-left: auto; font-family: var(--f-ui); color: var(--text-2); }
+.voy-hud[data-paused="true"] [data-voy-cmd="pause"] { color: var(--warn); }
+.voy-view { color: var(--text-2); }
 .voy-pct { color: var(--text-3); }
+#voy-fullscreen[aria-pressed="true"] { color: var(--accent); }
 
 /* Rule prompts */
 .voy-alerts {
@@ -1431,19 +1396,204 @@ kbd {
 .voy-mini:active, .voy-btn:active { background: var(--accent-soft); border-color: var(--accent); }
 .voy-mini:focus-visible, .voy-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-/* Control pad */
-.voy-pad {
+/* Ship controls console: engine telegraph, helm with rudder angle
+   indicator, bow thruster and whistle — laid out like a bridge console. */
+.voy-console {
   position: absolute;
   left: max(var(--s-3), env(safe-area-inset-left));
   bottom: max(var(--s-3), env(safe-area-inset-bottom));
   display: flex;
-  flex-wrap: wrap;
-  gap: var(--s-1);
-  max-width: calc(100% - 290px);
-  padding: var(--s-1);
+  align-items: stretch;
+  gap: var(--s-3);
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--hud-bg);
+  box-shadow: var(--hud-shadow);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
 }
-.voy-pad__group { display: inline-flex; gap: 2px; }
-.voy-pad__group + .voy-pad__group { padding-left: var(--s-1); border-left: 1px solid var(--line); }
+.voy-console > * + * { padding-left: var(--s-3); border-left: 1px solid var(--line); }
+.voy-console .voy-k { display: block; }
+
+/* Engine order telegraph: notches on the left, lever slot on the right. */
+.voy-tel { display: grid; grid-template-columns: auto; justify-items: center; gap: 4px; --notch: 18px; }
+.voy-tel__body { position: relative; display: flex; gap: 6px; padding-left: 14px; }
+.voy-tel__side {
+  position: absolute;
+  left: 0;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  text-align: center;
+}
+.voy-tel__side--ahead { top: 0; height: calc(var(--notch) * 4); color: var(--c-stbd); }
+.voy-tel__side--astern { bottom: 0; height: calc(var(--notch) * 3); color: var(--lamp-red); }
+.voy-tel__scale { display: flex; flex-direction: column; cursor: ns-resize; touch-action: none; }
+.voy-tel__notch {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 54px;
+  height: var(--notch);
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  font-family: var(--f-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.voy-tel__notch[data-side="ahead"] { color: color-mix(in srgb, var(--c-stbd) 70%, var(--text-3)); }
+.voy-tel__notch[data-side="astern"] { color: color-mix(in srgb, var(--lamp-red) 70%, var(--text-3)); }
+.voy-tel__notch[data-side="stop"] { color: var(--text-2); border-block: 1px solid var(--line-2); border-radius: 0; }
+.voy-tel__notch:hover { background: var(--bg-4); }
+.voy-tel__notch[aria-checked="true"] { color: var(--text-1); background: var(--bg-3); }
+.voy-tel__notch:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* The slot: --lever and --rpm count notches from the top (0 = Full ahead). */
+.voy-tel__slot {
+  position: relative;
+  width: 14px;
+  border-radius: 7px;
+  background: linear-gradient(var(--bg-0, #05070b), var(--bg-0, #05070b)) center / 4px 100% no-repeat, var(--bg-3);
+  box-shadow: inset 0 0 0 1px var(--line);
+  pointer-events: none;
+}
+.voy-tel__lever {
+  position: absolute;
+  left: -5px;
+  right: -5px;
+  top: calc((var(--lever, 4) + 0.5) * var(--notch) - 4px);
+  height: 8px;
+  border-radius: 3px;
+  background: linear-gradient(var(--text-1), color-mix(in srgb, var(--text-1) 60%, var(--bg-3)));
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+  transition: top 140ms var(--ease);
+}
+.voy-tel__rpm {
+  position: absolute;
+  right: -12px;
+  top: calc((var(--rpm, 4) + 0.5) * var(--notch) - 5px);
+  width: 0;
+  height: 0;
+  border-block: 5px solid transparent;
+  border-right: 8px solid var(--accent);
+  transition: top 250ms linear;
+}
+.voy-tel__body { margin-right: 10px; }
+.voy-tel[data-reversing="true"] .voy-tel__rpm { border-right-color: var(--warn); animation: voy-blink 0.9s steps(2, start) infinite; }
+.voy-tel__steps { display: none; gap: 2px; }
+.voy-telegraph {
+  max-width: 112px;
+  overflow: hidden;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-1);
+}
+.voy-telegraph[data-order^="-"] { color: var(--lamp-red); }
+.voy-telegraph[data-order="0"] { color: var(--text-2); }
+.voy-tel__eng { margin-top: -3px; font-family: var(--f-mono); font-size: 10px; line-height: 13px; color: var(--text-3); white-space: nowrap; }
+.voy-tel[data-reversing="true"] .voy-tel__eng { color: var(--warn); }
+@keyframes voy-blink { to { visibility: hidden; } }
+
+/* Helm and rudder angle indicator (needle = rudder, rim marker = helm order). */
+.voy-helm { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.voy-helm__title { align-self: flex-start; }
+.voy-rai { position: relative; width: 168px; cursor: ew-resize; touch-action: none; border-radius: var(--r-md); }
+.voy-rai:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.voy-rai svg { display: block; width: 100%; height: auto; overflow: visible; }
+.voy-rai__port, .voy-rai__stbd { fill: none; stroke-width: 7; stroke-linecap: butt; }
+.voy-rai__port { stroke: color-mix(in srgb, var(--c-port) 55%, transparent); }
+.voy-rai__stbd { stroke: color-mix(in srgb, var(--c-stbd) 55%, transparent); }
+.voy-rai__ticks line { stroke: var(--text-2); stroke-width: 1.2; }
+.voy-rai__labels text { font-family: var(--f-mono); font-size: 9px; fill: var(--text-3); text-anchor: middle; }
+.voy-rai__needle, .voy-rai__order { transform-box: view-box; transform-origin: 80px 84px; transition: transform 120ms linear; }
+.voy-rai__needle { transform: rotate(var(--rudder, 0deg)); }
+.voy-rai__needle path { fill: var(--text-1); }
+.voy-rai__needle circle { fill: var(--bg-3); stroke: var(--text-2); stroke-width: 1.5; }
+.voy-rai__order { transform: rotate(var(--helm, 0deg)); }
+.voy-rai__order path { fill: var(--accent); }
+.voy-rai__text {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  text-align: center;
+  font-weight: 600;
+  line-height: 15px;
+  white-space: nowrap;
+  color: var(--text-1);
+}
+.voy-helm[data-moving="true"] .voy-rai__text { color: var(--accent); }
+.voy-helm__btns { display: flex; gap: 2px; }
+.voy-btn--port { color: color-mix(in srgb, var(--c-port) 55%, var(--text-1)); }
+.voy-btn--stbd { color: color-mix(in srgb, var(--c-stbd) 55%, var(--text-1)); }
+.voy-btn--icon { min-width: 34px; padding: 0; }
+
+/* Bow thruster switch and whistle. */
+.voy-aux { display: flex; flex-direction: column; justify-content: space-between; gap: var(--s-2); }
+.voy-thr { display: flex; flex-direction: column; gap: 4px; }
+.voy-thr__seg { display: inline-flex; padding: 2px; border-radius: var(--r-sm); background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--line); }
+.voy-thr__btn {
+  width: 32px;
+  height: 28px;
+  border: 0;
+  border-radius: calc(var(--r-sm) - 2px);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.voy-thr__btn:hover { color: var(--text-1); }
+.voy-thr__btn[aria-checked="true"] { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.voy-thr__btn[data-voy-thr="0"][aria-checked="true"] { background: var(--bg-4); color: var(--text-1); box-shadow: none; }
+.voy-thr__btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.voy-thruster { font-size: 11px; line-height: 14px; color: var(--text-3); white-space: nowrap; }
+.voy-thr[data-grip="part"] .voy-thr__btn[aria-checked="true"]:not([data-voy-thr="0"]) { opacity: 0.75; }
+.voy-thr[data-grip="none"] .voy-thr__btn:not([data-voy-thr="0"]) { opacity: 0.45; }
+.voy-thr[data-grip="none"][data-on="true"] .voy-thruster { color: var(--warn); }
+.voy-horn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 var(--s-3);
+  border: 1px solid var(--line-2);
+  border-radius: 20px;
+  background: var(--bg-3);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-1);
+  cursor: pointer;
+}
+.voy-horn:hover { background: var(--bg-4); }
+.voy-horn:active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.voy-horn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Full screen: the view and its HUD take the whole screen. */
+:root[data-immersive="true"] .app { grid-template-rows: minmax(0, 1fr); }
+:root[data-immersive="true"] .topbar,
+:root[data-immersive="true"] .statusbar,
+:root[data-immersive="true"] .panels { display: none; }
+:root[data-immersive="true"] .stage,
+:root[data-immersive="true"][data-mode="voyage"] .stage { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+:root[data-immersive="true"] .voy-conn { top: max(var(--s-3), env(safe-area-inset-top)); }
+:root[data-immersive="true"] .voy-alerts { top: max(var(--s-3), env(safe-area-inset-top)); }
 
 /* Debrief */
 .voy-debrief {
@@ -1542,12 +1692,17 @@ button.voy-target[aria-pressed="true"] { background: var(--accent-soft); box-sha
 @media (max-width: 1180px) {
   .voy-alerts { width: min(420px, calc(100% - 330px)); }
   .voy-radar canvas { width: 180px; height: 180px; }
-  .voy-pad { max-width: calc(100% - 240px); }
+}
+
+/* Short or narrow views: a slimmer console (lever notches tighter, smaller dial). */
+@media (max-width: 1023px), (max-height: 760px) {
+  .voy-tel { --notch: 15px; }
+  .voy-tel__notch { font-size: 9.5px; width: 48px; }
+  .voy-rai { width: 136px; }
 }
 
 @media (max-width: 1023px) {
-  .voy-alerts { top: auto; bottom: 64px; left: var(--s-3); width: min(420px, calc(100% - 230px)); min-width: 0; transform: none; }
-  .voy-pad { max-width: calc(100% - 220px); }
+  .voy-alerts { top: var(--s-3); left: auto; right: var(--s-3); width: min(360px, calc(100% - 320px)); min-width: 220px; transform: none; }
 }
 
 @media (max-width: 600px) {
@@ -1564,14 +1719,17 @@ button.voy-target[aria-pressed="true"] { background: var(--accent-soft); box-sha
   .voy-conn__cell--hdg .voy-v { font-size: 16px; }
   .voy-conn__row { font-size: 11.5px; line-height: 16px; }
   .voy-conn__row .voy-k { flex-basis: 44px; }
-  .voy-rudder { flex-basis: 54px; }
   .voy-conn__row--time .voy-view, .voy-conn__row--time .voy-pct { display: none; }
+  .voy-conn__cell--sub .voy-v { font-size: 12px; line-height: 16px; }
+  .voy-conn__row--env { display: none; }
+  .voy-conn { max-width: calc(100% - 168px); }
+  .voy-conn__row--time { flex-wrap: wrap; row-gap: 2px; font-size: 10.5px; }
+  .voy-conn__row--time .voy-pct { display: none; }
   .voy-radar { right: var(--s-2); top: var(--s-2); bottom: auto; padding: var(--s-1); }
   .voy-radar canvas { width: 116px; height: 116px; }
   .voy-radar__cap { font-size: 9.5px; }
-  .voy-pad { left: var(--s-2); right: var(--s-2); bottom: var(--s-2); max-width: none; justify-content: center; }
-  .voy-btn { height: 30px; min-width: 30px; padding: 0 7px; font-size: 11.5px; }
-  .voy-alerts { left: var(--s-2); right: var(--s-2); bottom: 92px; width: auto; }
+  .voy-radar__cap > span:first-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 60px; }
+  .voy-alerts { top: auto; left: var(--s-2); right: var(--s-2); bottom: 150px; width: auto; min-width: 0; transform: none; }
   .voy-alert:nth-child(n + 2) { display: none; }
   .voy-scenarios { grid-template-columns: minmax(0, 1fr); }
 }
@@ -1579,6 +1737,72 @@ button.voy-target[aria-pressed="true"] { background: var(--accent-soft); box-sha
 @media (pointer: coarse) {
   .voy-btn { height: 40px; min-width: 40px; }
   .voy-mini { width: 32px; height: 30px; }
+  /* Notches stay readable; the ▲ ▼ steps are the full-size touch targets. */
+  .voy-tel { grid-template-columns: auto auto; column-gap: 6px; align-items: center; }
+  .voy-tel__title, .voy-telegraph, .voy-tel__eng { grid-column: 1 / -1; }
+  .voy-tel__steps { display: inline-flex; flex-direction: column; gap: 4px; }
+}
+
+/* Phones, and short landscape screens: a single compact row across the
+   bottom; the telegraph becomes a gauge with ▲ ▼ steps, the dial shrinks
+   and the whistle drops its label. */
+@media (max-width: 600px), (max-height: 500px) and (orientation: landscape) {
+  .voy-console { left: var(--s-2); right: var(--s-2); bottom: max(var(--s-2), env(safe-area-inset-bottom)); justify-content: space-between; gap: var(--s-2); padding: var(--s-2); }
+  .voy-console > * + * { padding-left: var(--s-2); }
+  .voy-console .voy-k { display: none; }
+  .voy-tel { --notch: 9px; grid-template-columns: auto auto; grid-template-rows: auto auto; align-items: center; column-gap: 6px; }
+  .voy-tel__body { grid-row: 1; padding-left: 0; }
+  .voy-tel__side { display: none; }
+  .voy-tel__scale { pointer-events: none; }
+  .voy-tel__notch { width: 8px; padding: 0; font-size: 0; }
+  .voy-tel__notch[data-side="ahead"] { background: color-mix(in srgb, var(--c-stbd) 22%, transparent); }
+  .voy-tel__notch[data-side="astern"] { background: color-mix(in srgb, var(--lamp-red) 22%, transparent); }
+  .voy-tel__notch[aria-checked="true"] { background: var(--text-1); }
+  .voy-tel__slot { width: 10px; }
+  .voy-tel__lever { left: -3px; right: -3px; height: 6px; top: calc((var(--lever, 4) + 0.5) * var(--notch) - 3px); }
+  .voy-tel__steps { display: inline-flex; flex-direction: column; grid-row: 1; grid-column: 2; }
+  .voy-tel__steps .voy-btn { min-width: 36px; height: 34px; }
+  .voy-telegraph { grid-column: 1 / -1; max-width: 96px; font-size: 10.5px; }
+  .voy-rai { width: 104px; }
+  .voy-rai__labels { display: none; }
+  .voy-rai__text { font-size: 10px; line-height: 13px; }
+  .voy-helm__btns .voy-btn { min-width: 32px; height: 32px; padding: 0 6px; font-size: 11px; }
+  .voy-aux { justify-content: center; }
+  .voy-thr__btn { width: 28px; height: 30px; }
+  .voy-thruster { display: none; }
+  .voy-horn { height: 36px; padding: 0 10px; }
+  .voy-horn span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .voy-tel__eng { display: none; }
+  .voy-btn, .voy-mini { height: 34px; min-width: 34px; }
+  .voy-mini { width: 28px; height: 28px; min-width: 0; }
+  .voy-mini.voy-mini--text { width: auto; min-width: 40px; }
+}
+
+/* Short landscape screens (phones on their side): the view takes the
+   height below the header; the setup and traffic panels follow on scroll. */
+@media (max-height: 500px) and (orientation: landscape) {
+  :root[data-mode="voyage"] .stage {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: calc(100dvh - var(--h-topbar) - 28px) auto;
+    overflow-y: auto;
+  }
+  :root[data-mode="voyage"] .panels { overflow: visible; }
+  .voy-conn { grid-template-columns: repeat(3, auto); width: auto; padding: var(--s-2); gap: 0 var(--s-2); }
+  .voy-v { font-size: 14px; line-height: 18px; }
+  .voy-conn__cell--hdg .voy-v { font-size: 16px; }
+  .voy-conn__cell--sub .voy-v { font-size: 12px; line-height: 16px; }
+  .voy-conn__row--env { display: none; }
+  .voy-conn__row--time { font-size: 10.5px; }
+  .voy-radar { top: var(--s-2); bottom: auto; right: var(--s-2); padding: var(--s-1); }
+  .voy-radar canvas { width: 116px; height: 116px; }
+  .voy-radar__cap { font-size: 9.5px; }
+  .voy-console { left: auto; right: var(--s-2); width: min(420px, calc(100% - 16px)); }
+  .voy-alerts { top: auto; bottom: var(--s-2); left: var(--s-2); right: auto; width: calc(100% - 448px); min-width: 0; transform: none; }
+  .voy-alert:nth-child(n + 2) { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .voy-tel__lever, .voy-rai__needle, .voy-rai__order { transition: none; }
+  .voy-tel[data-reversing="true"] .voy-tel__rpm { animation: none; }
 }
 
 /* ── 11  Status bar ────────────────────────────────────────────────────── */
@@ -1859,7 +2083,7 @@ button.voy-target[aria-pressed="true"] { background: var(--accent-soft); box-sha
 :root[data-perf="lite"] .debug,
 :root[data-perf="lite"] .voy-conn,
 :root[data-perf="lite"] .voy-radar,
-:root[data-perf="lite"] .voy-pad,
+:root[data-perf="lite"] .voy-console,
 :root[data-perf="lite"] .voy-debrief {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;

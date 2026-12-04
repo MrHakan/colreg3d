@@ -255,20 +255,31 @@
             <div class="voy-conn__cell">
               <span class="voy-k">ROT</span><b class="voy-v" id="voy-rot">0°/min</b>
             </div>
-            <div class="voy-conn__row">
-              <span class="voy-k">Rudder</span>
-              <span class="voy-rudder" id="voy-rudder-bar" aria-hidden="true"><i></i><em></em></span>
-              <b id="voy-rudder">Midships</b>
+            <div class="voy-conn__cell voy-conn__cell--sub">
+              <span class="voy-k">COG</span><b class="voy-v" id="voy-cog">000°</b>
             </div>
-            <div class="voy-conn__row">
-              <span class="voy-k">Engine</span>
-              <b class="voy-telegraph" id="voy-telegraph" data-order="0">Stop</b>
-              <span class="voy-thruster" id="voy-thruster"></span>
+            <div class="voy-conn__cell voy-conn__cell--sub">
+              <span class="voy-k">SOG kn</span><b class="voy-v" id="voy-sog">0.0</b>
+            </div>
+            <div class="voy-conn__cell voy-conn__cell--sub" id="voy-ukc-cell" data-warn="false">
+              <span class="voy-k">UKC m</span><b class="voy-v" id="voy-ukc">—</b>
+            </div>
+            <div class="voy-conn__row voy-conn__row--env">
+              <span><span class="voy-k">Wind</span> <b id="voy-wind">—</b></span>
+              <span><span class="voy-k">Set</span> <b id="voy-set">—</b></span>
             </div>
             <div class="voy-conn__row voy-conn__row--time">
               <span id="voy-clock">00:00:00</span>
               <b class="voy-warp" id="voy-warp">×1</b>
-              <span class="voy-view" id="voy-view">Bridge</span>
+              <span class="voy-conn__btns" role="group" aria-label="Time and view">
+                <button type="button" class="voy-mini" data-voy-cmd="slower" aria-label="Slower time" title="Slower time ([)">«</button>
+                <button type="button" class="voy-mini" data-voy-cmd="pause" aria-label="Pause or resume" title="Pause (Space)">❚❚</button>
+                <button type="button" class="voy-mini" data-voy-cmd="faster" aria-label="Faster time" title="Faster time (])">»</button>
+                <button type="button" class="voy-mini voy-mini--text" data-voy-cmd="view" title="Bridge, chase or overhead view (C)"><span class="voy-view" id="voy-view">Bridge</span></button>
+                <button type="button" class="voy-mini" data-voy-cmd="fullscreen" id="voy-fullscreen" aria-pressed="false" aria-label="Full screen" title="Full screen (F)">
+                  <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+                </button>
+              </span>
               <span class="voy-pct" id="voy-progress-text">0%</span>
             </div>
           </div>
@@ -292,27 +303,67 @@
             </figcaption>
           </figure>
 
-          <div class="voy-pad" role="toolbar" aria-label="Ship controls">
-            <span class="voy-pad__group" role="group" aria-label="Rudder">
-              <button type="button" class="voy-btn" data-voy-cmd="port" title="Rudder 5° port (←; Shift = hard over)">◀ Port</button>
-              <button type="button" class="voy-btn" data-voy-cmd="mid" title="Midships (X)">Mid</button>
-              <button type="button" class="voy-btn" data-voy-cmd="stbd" title="Rudder 5° starboard (→; Shift = hard over)">Stbd ▶</button>
-            </span>
-            <span class="voy-pad__group" role="group" aria-label="Engine telegraph">
-              <button type="button" class="voy-btn" data-voy-cmd="astern" aria-label="Telegraph one step astern" title="Telegraph astern (↓)">▼</button>
-              <button type="button" class="voy-btn" data-voy-cmd="ahead" aria-label="Telegraph one step ahead" title="Telegraph ahead (↑)">▲</button>
-            </span>
-            <span class="voy-pad__group" role="group" aria-label="Bow thruster">
-              <button type="button" class="voy-btn" data-voy-cmd="thr-port" aria-label="Bow thruster to port" title="Bow thruster port (Q)">⇠ Thr</button>
-              <button type="button" class="voy-btn" data-voy-cmd="thr-stbd" aria-label="Bow thruster to starboard" title="Bow thruster starboard (E)">Thr ⇢</button>
-            </span>
-            <span class="voy-pad__group" role="group" aria-label="Signals, view and time">
-              <button type="button" class="voy-btn" data-voy-cmd="short" title="Short blast (H); prolonged blast (J)">Horn</button>
-              <button type="button" class="voy-btn" data-voy-cmd="view" title="Bridge, chase or overhead view (C)">View</button>
-              <button type="button" class="voy-btn" data-voy-cmd="slower" aria-label="Slower time" title="Slower time ([)">«</button>
-              <button type="button" class="voy-btn" data-voy-cmd="pause" aria-label="Pause or resume" title="Pause (Space)">❚❚</button>
-              <button type="button" class="voy-btn" data-voy-cmd="faster" aria-label="Faster time" title="Faster time (])">»</button>
-            </span>
+          <div class="voy-console" role="group" aria-label="Ship controls">
+            <div class="voy-tel" id="voy-tel" data-order="0" data-reversing="false">
+              <span class="voy-k voy-tel__title">Engine</span>
+              <div class="voy-tel__body">
+                <span class="voy-tel__side voy-tel__side--ahead" aria-hidden="true">Ahead</span>
+                <span class="voy-tel__side voy-tel__side--astern" aria-hidden="true">Astern</span>
+                <div class="voy-tel__scale" id="voy-tel-scale" role="radiogroup" aria-label="Engine order telegraph">
+                <button type="button" role="radio" class="voy-tel__notch" data-voy-tel="4" data-side="ahead" aria-checked="false" aria-label="Full ahead" tabindex="-1"><span>Full</span></button>
+                <button type="button" role="radio" class="voy-tel__notch" data-voy-tel="3" data-side="ahead" aria-checked="false" aria-label="Half ahead" tabindex="-1"><span>Half</span></button>
+                <button type="button" role="radio" class="voy-tel__notch" data-voy-tel="2" data-side="ahead" aria-checked="false" aria-label="Slow ahead" tabindex="-1"><span>Slow</span></button>
+                <button type="button" role="radio" class="voy-tel__notch" data-voy-tel="1" data-side="ahead" aria-checked="false" aria-label="Dead slow ahead" tabindex="-1"><span>D.Slow</span></button>
+                <button type="button" role="radio" class="voy-tel__notch" data-voy-tel="0" data-side="stop" aria-checked="true" aria-label="Stop" tabindex="0"><span>Stop</span></button>
+                <button type="button" role="radio" class="voy-tel__notch" data-voy-tel="-1" data-side="astern" aria-checked="false" aria-label="Slow astern" tabindex="-1"><span>Slow</span></button>
+                <button type="button" role="radio" class="voy-tel__notch" data-voy-tel="-2" data-side="astern" aria-checked="false" aria-label="Half astern" tabindex="-1"><span>Half</span></button>
+                <button type="button" role="radio" class="voy-tel__notch" data-voy-tel="-3" data-side="astern" aria-checked="false" aria-label="Full astern" tabindex="-1"><span>Full</span></button>
+                </div>
+                <span class="voy-tel__slot" aria-hidden="true"><i class="voy-tel__lever"></i><em class="voy-tel__rpm" title="Engine output"></em></span>
+              </div>
+              <span class="voy-tel__steps">
+                <button type="button" class="voy-btn voy-btn--icon" data-voy-cmd="ahead" aria-label="Telegraph one step ahead" title="Telegraph ahead (↑)">▲</button>
+                <button type="button" class="voy-btn voy-btn--icon" data-voy-cmd="astern" aria-label="Telegraph one step astern" title="Telegraph astern (↓)">▼</button>
+              </span>
+              <b class="voy-telegraph" id="voy-telegraph" data-order="0">Stop</b>
+              <span class="voy-tel__eng" id="voy-engine">Engine stopped</span>
+            </div>
+
+            <div class="voy-helm" id="voy-helm" data-moving="false">
+              <span class="voy-k voy-helm__title">Rudder</span>
+              <div class="voy-rai" id="voy-rai" role="slider" tabindex="0" aria-label="Helm order" aria-valuemin="-35" aria-valuemax="35" aria-valuenow="0" aria-valuetext="Midships" title="Drag to give a helm order (← → in 5° steps; Shift = hard over)">
+                <svg viewBox="0 0 160 92" aria-hidden="true">
+                  <path class="voy-rai__port" d="M12.3 59.4A72 72 0 0 1 77.5 12.0"/>
+                  <path class="voy-rai__stbd" d="M82.5 12.0A72 72 0 0 1 147.7 59.4"/>
+                  <g class="voy-rai__ticks"><line x1="17.0" y1="61.1" x2="12.3" y2="59.4"/><line x1="24.6" y1="52.0" x2="17.6" y2="48.0"/><line x1="28.7" y1="40.9" x2="24.8" y2="37.7"/><line x1="38.9" y1="35.0" x2="33.7" y2="28.8"/><line x1="46.5" y1="26.0" x2="44.0" y2="21.6"/><line x1="58.1" y1="23.9" x2="55.4" y2="16.3"/><line x1="68.4" y1="18.0" x2="67.5" y2="13.1"/><line x1="80.0" y1="20.0" x2="80.0" y2="12.0"/><line x1="91.6" y1="18.0" x2="92.5" y2="13.1"/><line x1="101.9" y1="23.9" x2="104.6" y2="16.3"/><line x1="113.5" y1="26.0" x2="116.0" y2="21.6"/><line x1="121.1" y1="35.0" x2="126.3" y2="28.8"/><line x1="131.3" y1="40.9" x2="135.2" y2="37.7"/><line x1="135.4" y1="52.0" x2="142.4" y2="48.0"/><line x1="143.0" y1="61.1" x2="147.7" y2="59.4"/></g>
+                  <g class="voy-rai__labels"><text x="33.2" y="60.5">30</text><text x="45.3" y="46.1">20</text><text x="61.5" y="36.8">10</text><text x="98.5" y="36.8">10</text><text x="114.7" y="46.1">20</text><text x="126.8" y="60.5">30</text></g>
+                  <g class="voy-rai__order"><path d="M80 7l-4.5-7h9z"/></g>
+                  <g class="voy-rai__needle"><path d="M80 84L78 32 80 22 82 32z"/><circle cx="80" cy="84" r="5"/></g>
+                </svg>
+                <b class="voy-rai__text" id="voy-rudder">Midships</b>
+              </div>
+              <span class="voy-helm__btns">
+                <button type="button" class="voy-btn voy-btn--port" data-voy-cmd="port" title="Rudder 5° port (←; Shift = hard over)">◀ 5°</button>
+                <button type="button" class="voy-btn" data-voy-cmd="mid" title="Midships (X)">Mid</button>
+                <button type="button" class="voy-btn voy-btn--stbd" data-voy-cmd="stbd" title="Rudder 5° starboard (→; Shift = hard over)">5° ▶</button>
+              </span>
+            </div>
+
+            <div class="voy-aux">
+              <div class="voy-thr" id="voy-thr" data-grip="full">
+                <span class="voy-k">Bow thruster</span>
+                <span class="voy-thr__seg" role="radiogroup" aria-label="Bow thruster">
+                  <button type="button" role="radio" class="voy-thr__btn" data-voy-thr="-1" aria-checked="false" aria-label="Bow thruster to port" title="Bow thruster port (Q)" tabindex="-1">◀</button>
+                  <button type="button" role="radio" class="voy-thr__btn" data-voy-thr="0" aria-checked="true" aria-label="Bow thruster off" title="Bow thruster off" tabindex="0">0</button>
+                  <button type="button" role="radio" class="voy-thr__btn" data-voy-thr="1" aria-checked="false" aria-label="Bow thruster to starboard" title="Bow thruster starboard (E)" tabindex="-1">▶</button>
+                </span>
+                <span class="voy-thruster" id="voy-thruster">Off</span>
+              </div>
+              <button type="button" class="voy-horn" id="voy-horn" title="Horn: tap for a short blast (H), hold for a prolonged blast (J)" aria-label="Whistle: tap for a short blast, hold for a prolonged blast">
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M3 10v4h3l5 4V6L6 10H3zm12-1.5a4.5 4.5 0 0 1 0 7M17.5 6a8 8 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/></svg>
+                <span>Horn</span>
+              </button>
+            </div>
           </div>
 
           <div class="voy-debrief" id="voy-debrief" hidden role="dialog" aria-modal="false"

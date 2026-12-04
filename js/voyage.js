@@ -19,7 +19,7 @@
 import {
   SCENARIOS, OWN_SHIPS, KN, NM, mulberry32, makeShipSpec, createOwnShip, stepOwnShip, createTraffic,
   assessTarget, closestApproach, shipsCollide, groundingPoints, mountLights, lightRangeNm, telegraphEntry,
-  underKeel, overGround, engineReversing,
+  underKeel, overGround, engineReversing, TELEGRAPH,
   colregEntryId, RUDDER_MAX, distance
 } from './sim-core.js';
 import { createShipMaterials, buildShip } from './ship-models.js';
@@ -771,6 +771,20 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     if (el && el.textContent !== value) el.textContent = value;
   };
 
+  const pad3 = (deg) => String(Math.round(norm360(deg)) % 360).padStart(3, '0');
+  const setAttr = (el, name, value) => { if (el && el.getAttribute(name) !== value) el.setAttribute(name, value); };
+  const setVar = (el, name, value) => { if (el && el.style.getPropertyValue(name) !== value) el.style.setProperty(name, value); };
+  const helmText = (a) => { const r = Math.round(a); return r === 0 ? 'Midships' : `${r > 0 ? 'Starboard' : 'Port'} ${Math.abs(r)}°`; };
+  // Telegraph notches from the top of the lever: Full ahead (0) to Full astern (7).
+  const NOTCHES = [...TELEGRAPH].reverse();
+  const notchOf = (frac) => {
+    for (let i = 0; i < NOTCHES.length - 1; i++) {
+      const a = NOTCHES[i].frac, b = NOTCHES[i + 1].frac;
+      if (frac <= a && frac >= b) return i + (a - frac) / (a - b || 1);
+    }
+    return frac > 0 ? 0 : NOTCHES.length - 1;
+  };
+
   function updateHud() {
     const { own } = session;
     hudText('hdg', `${(norm360(own.heading)).toFixed(1).padStart(5, '0')}°`);
@@ -778,24 +792,61 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     hudText('spd', `${kn < 0 ? '−' : ''}${Math.abs(kn).toFixed(1)}`);
     const rot = own.rot * 60;
     hudText('rot', `${rot >= 0.5 ? 'S' : rot <= -0.5 ? 'P' : ''}${Math.abs(rot).toFixed(0)}°/min`);
-    // The text gives the helm order; the bar shows the rudder angle indicator,
-    // with a tick at the order while the steering gear is still moving.
+    const [cog, sog] = overGround(own);
+    hudText('cog', sog < 0.05 * KN ? '—' : `${pad3(cog)}°`);
+    hudText('sog', (sog / KN).toFixed(1));
+    const keel = session.ukc;
+    hudText('ukc', !keel ? '—' : keel.ukc > 99 ? '>99' : Math.max(0, keel.ukc).toFixed(1));
+    setAttr($('ukc-cell'), 'data-warn', String(!!keel && keel.ukc < 1));
+    const env = own.env;
+    hudText('wind', env?.windKn ? `${pad3(env.windFrom)}° ${env.windKn} kn` : 'Calm');
+    const set = env?.current?.(own.e, own.n);
+    const drift = set ? Math.hypot(set[0], set[1]) / KN : 0;
+    hudText('set', drift < 0.05 ? 'Slack' : `${pad3(Math.atan2(set[0], set[1]) * 180 / Math.PI)}° ${drift.toFixed(1)} kn`);
+
+    // Rudder angle indicator: the needle is the rudder, the rim marker the helm order.
     const helm = own.helm ?? own.rudder;
-    const angle = (a) => { const r = Math.round(a); return r === 0 ? 'Midships' : `${r > 0 ? 'Stbd' : 'Port'} ${Math.abs(r)}°`; };
     const moving = Math.abs(helm - own.rudder) > 0.5;
     const actual = Math.round(own.rudder);
-    hudText('rudder', moving ? `${angle(helm)} · ${actual > 0 ? 'S' : actual < 0 ? 'P' : ''}${Math.abs(actual)}°` : angle(helm));
-    const bar = $('rudder-bar');
-    if (bar) {
-      bar.style.setProperty('--rudder', String(own.rudder / RUDDER_MAX));
-      bar.style.setProperty('--helm', String(helm / RUDDER_MAX));
-      bar.dataset.moving = String(moving);
-    }
+    hudText('rudder', moving ? `${helmText(helm)} · ${actual > 0 ? 'S' : actual < 0 ? 'P' : ''}${Math.abs(actual)}°` : helmText(helm));
+    const helmBox = $('helm');
+    setVar(helmBox, '--rudder', `${(own.rudder * 2).toFixed(2)}deg`);
+    setVar(helmBox, '--helm', `${(helm * 2).toFixed(2)}deg`);
+    setAttr(helmBox, 'data-moving', String(moving));
+    const rai = $('rai');
+    setAttr(rai, 'aria-valuenow', String(Math.round(helm)));
+    setAttr(rai, 'aria-valuetext', helmText(helm));
+
+    // Engine telegraph: the lever is the order, the pip beside it the engine.
     const tel = telegraphEntry(own.telegraph);
+    const reversing = engineReversing(own);
     hudText('telegraph', tel.label);
+    const engine = own.engine ?? tel.frac;
+    hudText('engine', reversing ? (engine === 0 ? 'Engine reversing' : 'Engine stopping')
+      : engine === 0 ? 'Engine stopped' : `Engine ${engine > 0 ? 'ahead' : 'astern'} ${Math.round(Math.abs(engine) * 100)} %`);
     const telEl = $('telegraph');
     if (telEl) telEl.dataset.order = String(own.telegraph);
-    hudText('thruster', own.thruster ? `Bow thruster ${own.thruster > 0 ? 'stbd' : 'port'}` : '');
+    const telBox = $('tel');
+    setAttr(telBox, 'data-order', String(own.telegraph));
+    setAttr(telBox, 'data-reversing', String(reversing));
+    setVar(telBox, '--lever', String(4 - own.telegraph));
+    setVar(telBox, '--rpm', notchOf(own.engine ?? tel.frac).toFixed(3));
+    for (const btn of telNotches) {
+      const on = Number(btn.dataset.voyTel) === own.telegraph;
+      setAttr(btn, 'aria-checked', String(on));
+      btn.tabIndex = on ? 0 : -1;
+    }
+
+    // Bow thruster: loses its grip as she gathers way (none above 4 kn).
+    const grip = Math.abs(kn) >= 4 ? 'none' : Math.abs(kn) >= 2 ? 'part' : 'full';
+    setAttr($('thr'), 'data-grip', grip);
+    setAttr($('thr'), 'data-on', String(!!own.thruster));
+    for (const btn of thrButtons) {
+      const on = Number(btn.dataset.voyThr) === own.thruster;
+      setAttr(btn, 'aria-checked', String(on));
+      btn.tabIndex = on ? 0 : -1;
+    }
+    hudText('thruster', !own.thruster ? 'Off' : `${own.thruster > 0 ? 'Stbd' : 'Port'}${grip === 'none' ? ' · no grip' : ''}`);
     hudText('clock', formatClock(session.time));
     hudText('warp', session.paused ? 'Paused' : `×${WARPS[session.warpIndex]}`);
     hud.dataset.paused = String(session.paused);
@@ -1163,10 +1214,42 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     'range-in': () => { radarIndex = Math.max(0, radarIndex - 1); },
     'range-out': () => { radarIndex = Math.min(RADAR_RANGES.length - 1, radarIndex + 1); },
     short: () => soundHorn(1),
-    long: () => soundHorn(4.5)
+    long: () => soundHorn(4.5),
+    fullscreen: () => setImmersive(!immersive)
   };
 
+  /* Full screen: the 3D view and its HUD fill the screen. The browser's own
+     full screen is asked for where it exists (not on iPhone); the layout
+     change alone works everywhere. */
+  let immersive = false;
+  let nativeFullscreen = false;
+  function setImmersive(next) {
+    next = !!next && active;
+    if (next !== immersive) {
+      immersive = next;
+      document.documentElement.dataset.immersive = String(next);
+      const btn = $('fullscreen');
+      if (btn) {
+        btn.setAttribute('aria-pressed', String(next));
+        btn.setAttribute('aria-label', next ? 'Exit full screen' : 'Full screen');
+        btn.title = next ? 'Exit full screen (F or Esc)' : 'Full screen (F)';
+      }
+    }
+    const doc = document.documentElement;
+    if (next && !document.fullscreenElement && doc.requestFullscreen) {
+      doc.requestFullscreen({ navigationUI: 'hide' }).then(() => { nativeFullscreen = true; }, () => {});
+    } else if (!next && document.fullscreenElement && nativeFullscreen) {
+      nativeFullscreen = false;
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }
+  on(document, 'fullscreenchange', () => {
+    // Leaving the browser's full screen (Esc, system gesture) leaves ours too.
+    if (!document.fullscreenElement && nativeFullscreen) { nativeFullscreen = false; setImmersive(false); }
+  });
+
   function run(name, big = false) {
+    if (name === 'fullscreen') { setImmersive(!immersive); return true; }
     if (!session || !commands[name]) return false;
     commands[name](big);
     updateHud();
@@ -1179,6 +1262,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (TYPING.has(ev.target?.tagName) || ev.target?.isContentEditable) return;
     if (ev.target?.closest?.('.modes__list, dialog')) return;
+    if (ev.key === 'Escape' && immersive) { setImmersive(false); ev.preventDefault(); return; }
+    if ((ev.key === 'f' || ev.key === 'F') && !ev.repeat) { setImmersive(!immersive); ev.preventDefault(); return; }
     const map = {
       ArrowLeft: 'port', ArrowRight: 'stbd', ArrowUp: 'ahead', ArrowDown: 'astern', x: 'mid', X: 'mid',
       q: 'thr-port', Q: 'thr-port', e: 'thr-stbd', E: 'thr-stbd', ' ': 'pause', '[': 'slower', ']': 'faster',
@@ -1196,6 +1281,113 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
 
   for (const btn of document.querySelectorAll('[data-voy-cmd]')) {
     on(btn, 'click', (ev) => run(btn.dataset.voyCmd, ev.shiftKey));
+  }
+
+  // Engine telegraph: click a notch, or drag the lever along the scale.
+  const telNotches = [...document.querySelectorAll('[data-voy-tel]')];
+  const telScale = $('tel-scale');
+  const orderTelegraph = (order) => {
+    if (!session || session.result) return;
+    session.own.telegraph = clamp(order, -3, 4);
+    updateHud();
+  };
+  const notchAt = (y) => {
+    const box = telScale.getBoundingClientRect();
+    const i = clamp(Math.floor(((y - box.top) / box.height) * NOTCHES.length), 0, NOTCHES.length - 1);
+    return NOTCHES[i].order;
+  };
+  let telDrag = null;
+  if (telScale) {
+    on(telScale, 'pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      telDrag = ev.pointerId;
+      telScale.setPointerCapture?.(ev.pointerId);
+      orderTelegraph(notchAt(ev.clientY));
+    });
+    on(telScale, 'pointermove', (ev) => { if (telDrag === ev.pointerId) orderTelegraph(notchAt(ev.clientY)); });
+    const endTel = (ev) => { if (telDrag === ev.pointerId) telDrag = null; };
+    on(telScale, 'pointerup', endTel);
+    on(telScale, 'pointercancel', endTel);
+    // Keyboard on the radio group (clicks from Enter/Space arrive as detail 0).
+    on(telScale, 'click', (ev) => {
+      const btn = ev.target.closest('[data-voy-tel]');
+      if (btn && ev.detail === 0) orderTelegraph(Number(btn.dataset.voyTel));
+    });
+  }
+
+  // Helm: drag across the rudder angle indicator to give a helm order.
+  const rai = $('rai');
+  let helmDrag = null;
+  const helmAt = (ev) => {
+    const svg = rai.querySelector('svg').getBoundingClientRect();
+    const px = svg.left + (svg.width * 80) / 160, py = svg.top + (svg.height * 84) / 92;
+    const deg = Math.atan2(ev.clientX - px, py - ev.clientY) * 180 / Math.PI / 2;
+    return clamp(Math.round(deg), -RUDDER_MAX, RUDDER_MAX);
+  };
+  if (rai) {
+    on(rai, 'pointerdown', (ev) => {
+      if (ev.button !== 0 || !session || session.result) return;
+      helmDrag = ev.pointerId;
+      rai.setPointerCapture?.(ev.pointerId);
+      session.own.helm = helmAt(ev);
+      updateHud();
+    });
+    on(rai, 'pointermove', (ev) => {
+      if (helmDrag !== ev.pointerId || !session || session.result) return;
+      session.own.helm = helmAt(ev);
+      updateHud();
+    });
+    const endHelm = (ev) => { if (helmDrag === ev.pointerId) helmDrag = null; };
+    on(rai, 'pointerup', endHelm);
+    on(rai, 'pointercancel', endHelm);
+    on(rai, 'keydown', (ev) => {
+      if (!session || session.result) return;
+      const keys = { Home: -RUDDER_MAX, End: RUDDER_MAX, PageUp: null, PageDown: null };
+      if (!(ev.key in keys)) return;
+      if (keys[ev.key] != null) session.own.helm = keys[ev.key];
+      else session.own.helm = clamp(Math.round(session.own.helm ?? session.own.rudder) + (ev.key === 'PageUp' ? 1 : -1), -RUDDER_MAX, RUDDER_MAX);
+      updateHud();
+      ev.preventDefault();
+    });
+  }
+
+  // Bow thruster: a three-way switch.
+  const thrButtons = [...document.querySelectorAll('[data-voy-thr]')];
+  for (const btn of thrButtons) {
+    on(btn, 'click', () => {
+      if (!session || session.result) return;
+      session.own.thruster = Number(btn.dataset.voyThr);
+      updateHud();
+    });
+  }
+  // Arrow keys move along the radio groups; the global handler then ignores them.
+  for (const group of [telScale, $('thr')]) {
+    if (!group) continue;
+    on(group, 'keydown', (ev) => {
+      const btn = ev.target.closest('[role="radio"]');
+      if (!btn || !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(ev.key)) return;
+      const items = [...group.querySelectorAll('[role="radio"]')];
+      const forward = group === telScale ? ev.key === 'ArrowDown' || ev.key === 'ArrowRight' : ev.key === 'ArrowRight' || ev.key === 'ArrowDown';
+      const next = items[clamp(items.indexOf(btn) + (forward ? 1 : -1), 0, items.length - 1)];
+      next.focus();
+      next.click();
+      if (group === telScale) orderTelegraph(Number(next.dataset.voyTel));
+      ev.stopPropagation();
+      ev.preventDefault();
+    }, { capture: true });
+  }
+
+  // Whistle: a tap is a short blast; holding it 0.6 s or more a prolonged one.
+  const horn = $('horn');
+  let hornDown = 0;
+  if (horn) {
+    on(horn, 'pointerdown', (ev) => { if (ev.button === 0) hornDown = performance.now(); });
+    on(horn, 'pointerleave', () => { hornDown = 0; });
+    on(horn, 'click', (ev) => {
+      const held = hornDown ? performance.now() - hornDown : 0;
+      hornDown = 0;
+      run(ev.shiftKey || held >= 600 ? 'long' : 'short');
+    });
   }
 
   // Bridge view: drag to look around, wheel or pinch to zoom (binoculars).
@@ -1294,6 +1486,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       else { applyConditions(); applyView(); }
     } else {
       drag = null;
+      setImmersive(false);
       scene.vesselAnchor.visible = true;
       scene.targetAnchor.visible = savedTargetVisible;
       scene.setControlsDriven(true);
