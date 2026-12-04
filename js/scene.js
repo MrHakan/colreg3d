@@ -96,6 +96,7 @@ const WATER_VERT = /* glsl */`
   uniform float uChop;
   uniform vec4  uWaves[4];   // xy = direction, z = amplitude, w = wavelength
   uniform float uWaveFade;   // horizontal range at which the swell has died out
+  uniform float uWaterLite;  // 1.0 in Lite FX, 0.0 in Full FX
 
   varying vec3  vWorld;
   varying vec3  vNormal;
@@ -116,19 +117,26 @@ const WATER_VERT = /* glsl */`
     float dhdz = 0.0;
     float total = 0.0;
 
-    for (int i = 0; i < 4; i++) {
-      vec2  dir = normalize(uWaves[i].xy);
-      float amp = uWaves[i].z * uChop * fadeAmp;
-      float len = uWaves[i].w;
-      float k   = 6.2831853 / len;
-      float w   = sqrt(G * k);
-      float phase = k * dot(dir, world.xz) + uTime * w;
+    // Perf: skip the wave loop entirely on far-water vertices (fadeAmp == 0), and
+    // run 2 primary swells in Lite FX (waves 2–3 alias below the 37.5 m Lite cell
+    // size anyway), saving 2 sin + 2 cos + 2 sqrt + 2 normalize (~24 ALU) per vertex.
+    if (fadeAmp > 0.001) {
+      bool isLite = uWaterLite > 0.5;
+      for (int i = 0; i < 4; i++) {
+        if (isLite && i >= 2) break;
+        vec2  dir = normalize(uWaves[i].xy);
+        float amp = uWaves[i].z * uChop * fadeAmp;
+        float len = uWaves[i].w;
+        float k   = 6.2831853 / len;
+        float w   = sqrt(G * k);
+        float phase = k * dot(dir, world.xz) + uTime * w;
 
-      h    += amp * sin(phase);
-      total += amp;
-      float c = amp * k * cos(phase);
-      dhdx += c * dir.x;
-      dhdz += c * dir.y;
+        h    += amp * sin(phase);
+        total += amp;
+        float c = amp * k * cos(phase);
+        dhdx += c * dir.x;
+        dhdz += c * dir.y;
+      }
     }
 
     world.y += h;
@@ -141,6 +149,14 @@ const WATER_VERT = /* glsl */`
   }
 `;
 
+/* Fragment uniform vector budget (<= 60 for older mobile GPUs):
+   16 scalar/vec uniforms (uTime, uDeep, uHorizon, uFogColor, uSunColor, uSunDir,
+     uFogNear, uFogFar, uSpecular, uDayMix, uChop, uShallow, uSeabedBox,
+     uLampCount, uWaterLite, uShipCount)
+   + 32 array vectors (uLamp[8] + uLampCol[8] + uShipA[8] + uShipB[8])
+   +  1 active Three.js built-in (cameraPosition; fog:false, no tonemap uniform)
+   = 49 active uniform vectors (+1 sampler uSeabed; 54 even if counting unused
+     built-ins viewMatrix + isOrthographic). */
 const WATER_FRAG = /* glsl */`
   precision highp float;
 
@@ -162,8 +178,8 @@ const WATER_FRAG = /* glsl */`
   uniform vec3  uLampCol[8];
   uniform int   uLampCount;
   uniform float uWaterLite;   // 1.0 in Lite FX, 0.0 in Full FX
-  uniform vec4  uShipA[8];    // xy = world (x, z), zw = bow unit dir (-sin h, cos h)
-  uniform vec4  uShipB[8];    // x = length (m), y = beam (m), z = speed (kn), w = wakeLen (m)
+  uniform vec4  uShipA[8];    // xy = world (x, z), z = heading (rad), w = rot (rad/s, +stbd)
+  uniform vec4  uShipB[8];    // x = length (m), y = beam (m), z = speed (kn), w = engine (-1..1)
   uniform int   uShipCount;
 
   varying vec3  vWorld;
@@ -195,100 +211,237 @@ const WATER_FRAG = /* glsl */`
     return vec2(du.x * (k1 + k3 * u.y), du.y * (k2 + k3 * u.x));
   }
 
-  /* Bow-wave cushion, hull-side foam, turbulent stern wake (3–6 L) and faint
-     Kelvin-angle (19.47 deg, tan = 1/sqrt(8)) divergent arms for moving ships.
-     Early-outs per ship on a world/local bounding wedge before any noise. */
-  float shipWakeFoam(vec2 xz, float t) {
-    float foam = 0.0;
+  /* Vessel wakes: bow cushion & normal-mapped bow shoulders, hull-side foam,
+     curved aerated stern wake (3–6 L), normal-mapped Kelvin divergent arms
+     (Full FX), and animated astern prop wash when engine < -0.1.
+     Perf savings vs original shipWakeFoam:
+     - Cheap AABB/wedge early-out runs before heading sin/cos or any noise (~95% sea pixels: 0 noise).
+     - World noise computed lazily once outside the per-ship loop (saves 1–2 vnoise / ~24–48 ALU per extra overlapping ship).
+     - along-coordinate branching skips bow+side+wHull math in the stern trail (~40 ALU + pow + exp per stern pixel)
+       and skips stern math alongside the hull (~35 ALU per hull pixel).
+     - sqrt replaces pow(bowU, 0.55) and pow(tWake, 0.75) (saves 2 pow / ~8 ALU per wake pixel).
+     - Lite FX skips Kelvin, bow/Kelvin normal slopes, 2nd noise octave, astern noise sample, and uses 3 ships max. */
+  void evalShipWakes(vec2 xz, float t, bool isLite, out float wakeWhite, out float wakeAero, out vec2 wakeSlope) {
+    wakeWhite = 0.0;
+    wakeAero = 0.0;
+    wakeSlope = vec2(0.0);
+
+    bool haveNoise = false;
+    float n1 = 0.0;
+    float n2 = 0.0;
+    float foamN = 0.0;
+
     for (int i = 0; i < 8; i++) {
       if (i >= uShipCount) break;
-      float spd = uShipB[i].z;
-      if (spd < 0.5) continue;
       float L = max(1.0, uShipB[i].x);
       float B = max(1.0, uShipB[i].y);
-      float wakeLen = max(1.0, uShipB[i].w);
+      float spd = uShipB[i].z;
+      float eng = uShipB[i].w;
+      bool hasFwd = spd >= 0.5;
+      bool hasAstern = eng < -0.1;
+      if (!hasFwd && !hasAstern) continue;
+
+      float wakeLen = hasFwd ? L * clamp(3.0 + (spd - 1.0) * 0.2, 3.0, 6.0) : 0.0;
+      float rot = uShipA[i].w;
       vec2 d = xz - uShipA[i].xy;
-      float maxR = 0.55 * L + wakeLen;
+      float maxR = hasFwd
+        ? (0.55 * L + wakeLen * (abs(rot) > 0.0005 ? 1.15 : 1.0))
+        : (0.65 * L + max(10.0, B * 1.2));
       if (abs(d.x) > maxR || abs(d.y) > maxR) continue;
 
-      vec2 fwd = uShipA[i].zw;
+      // Unpack bow unit vector only after AABB pass.
+      float h = uShipA[i].z;
+      vec2 fwd = vec2(-sin(h), cos(h));
+      vec2 stbd = vec2(-fwd.y, fwd.x);
       float halfL = 0.5 * L;
       float halfB = 0.5 * B;
       float along = dot(d, fwd);
-      if (along > halfL + max(8.0, B * 0.8) || along < -(halfL + wakeLen)) continue;
+      float bowPad = max(8.0, B * 0.8);
+      float aftLimit = hasFwd ? (halfL + wakeLen) : (halfL + max(12.0, B * 1.4));
+      if (along > halfL + bowPad || along < -aftLimit) continue;
 
-      float lat = abs(dot(d, vec2(-fwd.y, fwd.x)));
+      float latSigned = dot(d, stbd);
+      float lat = abs(latSigned);
       float aftBow = max(0.0, halfL - along);
-      if (lat > halfB + aftBow * 0.42 + max(10.0, B * 0.6)) continue;
-
-      // World-space foam turbulence stays in the water as the vessel moves through it.
-      float n1 = vnoise(xz * 0.14 + vec2(t * 0.11, -t * 0.08));
-      float n2 = uWaterLite < 0.5 ? vnoise(xz * 0.42 - vec2(t * 0.16, t * 0.12)) : n1;
-      float foamN = n1 * 0.55 + n2 * 0.45;
-
-      float spdOn = smoothstep(0.5, 4.5, spd);
-      float spdFast = smoothstep(0.5, 14.0, spd);
-
-      // Approximate waterline half-breadth along the hull.
-      float bowU = clamp((halfL - along) / max(1.0, 0.22 * L), 0.0, 1.0);
-      float sternU = clamp((along + halfL) / max(1.0, 0.16 * L), 0.0, 1.0);
-      float wHull = halfB * mix(0.68, 1.0, sternU) * pow(max(0.0001, bowU), 0.55);
-
-      // 1. White bow-wave cushion at the stem and sweeping back off the forebody.
-      vec2 stemRel = vec2((along - halfL) / max(1.8, B * 0.24), lat / max(1.6, B * 0.28));
-      float bowTip = (1.0 - smoothstep(0.3, 1.35, length(stemRel))) * (0.65 + 0.35 * n2);
-      float shU = (lat - (wHull + aftBow * 0.14)) / max(1.5, B * 0.22);
-      float shEnv = smoothstep(-1.5, max(1.5, 0.03 * L), aftBow)
-                  * (1.0 - smoothstep(0.08 * L, 0.28 * L, aftBow));
-      float bowWave = max(bowTip, exp(-shU * shU) * shEnv * (0.58 + 0.42 * foamN))
-                    * (0.55 + 0.45 * spdFast) * spdOn;
-
-      // 2. Foam ribbon along both hull sides, fading aft toward the stern.
-      float hullMask = smoothstep(-halfL - 2.0, -halfL + 3.0, along)
-                     * (1.0 - smoothstep(halfL - 1.0, halfL + 2.0, along));
-      float sideOut = lat - wHull;
-      float sideW = max(1.6, B * 0.24) * (0.75 + 0.55 * clamp(0.5 - along / max(1.0, L), 0.0, 1.0))
-                  * (0.5 + 0.5 * spdFast);
-      float sideBand = smoothstep(-max(1.0, halfB * 0.22), 0.25, sideOut)
-                     * (1.0 - smoothstep(0.0, sideW, sideOut));
-      float sideFade = mix(0.45, 0.95, smoothstep(-halfL, halfL * 0.65, along));
-      float sideFoam = hullMask * sideBand * sideFade
-                     * smoothstep(0.18, 0.72, foamN + 0.28 * (1.0 - clamp(sideOut / sideW, 0.0, 1.0)))
-                     * spdOn;
-
-      // 3. Turbulent wake strip behind the stern, widening and breaking up over 3–6 L.
       float behind = -halfL - along;
-      float tWake = clamp(behind / max(1.0, wakeLen), 0.0, 1.0);
-      float wakeHalfW = halfB * (0.88 + 1.45 * pow(max(0.0001, tWake), 0.75));
-      float crossN = lat / max(1.0, wakeHalfW);
-      float wakeEdge = 1.0 - smoothstep(0.42, 1.06, crossN + (n1 - 0.5) * 0.28);
-      float propCore = 0.65 + 0.35 * (1.0 - smoothstep(0.0, 0.48, crossN));
-      float edgeU = (crossN - 0.68) * 4.8;
-      float edgeRibbon = 0.24 * exp(-edgeU * edgeU) * (1.0 - tWake);
-      float rem = max(0.0, 1.0 - tWake);
-      float wakeEnv = smoothstep(-max(1.5, L * 0.03), max(1.5, L * 0.03), behind) * rem * sqrt(rem);
-      float turb = smoothstep(0.16 + 0.44 * tWake, 0.76 + 0.16 * tWake, foamN + 0.32 * (1.0 - tWake));
-      // White only close astern; further back it is aerated water, not foam.
-      float sternWake = wakeEnv * wakeEdge * (propCore + edgeRibbon) * turb
-                      * (0.55 + 0.45 * spdFast) * spdOn * mix(1.0, 0.4, sqrt(tWake));
+      float sternPad = max(1.5, L * 0.03);
 
-      // 4. Faint Kelvin-angle (19.47 deg) arms for faster ships (> ~8 kn).
-      float kelvin = 0.0;
-      float kelvinGain = smoothstep(7.5, 13.5, spd);
-      if (uWaterLite < 0.5 && kelvinGain > 0.001 && aftBow > 0.0) {
-        float armLat = halfB * 0.22 + aftBow * 0.353553;
-        float armW = max(2.0, B * 0.2) + aftBow * 0.032;
-        float armU = (lat - armLat) / armW;
-        float armEnv = smoothstep(0.02 * L, 0.18 * L, aftBow)
-                     * (1.0 - smoothstep(0.15 * wakeLen, 0.6 * wakeLen, aftBow));
-        float cusp = 0.72 + 0.28 * sin(aftBow * (6.2831853 / max(10.0, L * 0.18)) - lat * 0.22);
-        // Divergent waves are crests, not foam: keep the arms a faint sheen.
-        kelvin = kelvinGain * armEnv * exp(-armU * armU) * cusp * (0.55 + 0.45 * n1) * 0.14;
+      // Curved stern-wake centreline in a turn: a point distance s astern lies on the
+      // circular arc the stern has travelled, offset by s^2 * rot / (2 * speed_ms) in
+      // +stbd for rot > 0 (starboard turn). Smoothly saturated at low speed / tight turns.
+      float bend = 0.0;
+      float bendSlope = 0.0;
+      if (hasFwd && behind > 0.0 && abs(rot) > 0.0005) {
+        float speedMs = max(1.5, spd * 0.514444);
+        float rawBend = 0.5 * behind * behind * rot / speedMs;
+        float maxBend = wakeLen * 0.55;
+        float denom = 1.0 + abs(rawBend) / maxBend;
+        bend = rawBend / denom;
+        bendSlope = (behind * rot / speedMs) / (denom * denom);
       }
 
-      foam = max(foam, max(max(bowWave * 0.92, sideFoam * 0.72), max(sternWake * 0.66, kelvin)));
+      float wedgeLim = halfB + aftBow * 0.42 + max(10.0, B * 0.6);
+      float wakeLim = halfB * 2.5 + max(10.0, B * 0.6);
+      bool inWedge = lat <= wedgeLim;
+      bool inCurved = hasFwd && behind > -sternPad && abs(latSigned - bend) <= wakeLim;
+      if (!inWedge && !inCurved) continue;
+
+      // Lazy world-space foam turbulence: evaluated at most once per pixel across all ships.
+      if (!haveNoise) {
+        n1 = vnoise(xz * 0.14 + vec2(t * 0.11, -t * 0.08));
+        n2 = isLite ? n1 : vnoise(xz * 0.42 - vec2(t * 0.16, t * 0.12));
+        foamN = isLite ? n1 : (n1 * 0.55 + n2 * 0.45);
+        haveNoise = true;
+      }
+
+      float spdOn = hasFwd ? smoothstep(0.5, 4.5, spd) : 0.0;
+      float spdFast = hasFwd ? smoothstep(0.5, 14.0, spd) : 0.0;
+      float latSign = latSigned >= 0.0 ? 1.0 : -1.0;
+
+      // 1 & 2 & 5. Hull-region terms (bow wave, side foam, astern wash); skipped in stern trail.
+      float hullBack = max(5.5, B * 0.5);
+      if (along > -halfL - hullBack && inWedge) {
+        // Approximate waterline half-breadth along the hull (sqrt replaces pow 0.55).
+        float bowU = clamp((halfL - along) / max(1.0, 0.22 * L), 0.0, 1.0);
+        float sternU = clamp((along + halfL) / max(1.0, 0.16 * L), 0.0, 1.0);
+        float wHull = halfB * mix(0.68, 1.0, sternU) * sqrt(bowU);
+
+        // 1. Bow-wave cushion at stem + normal-mapped bow shoulders (Full FX).
+        if (hasFwd && along > halfL - 0.30 * L) {
+          vec2 stemRel = vec2((along - halfL) / max(1.8, B * 0.24), lat / max(1.6, B * 0.28));
+          float bowTip = (1.0 - smoothstep(0.3, 1.35, length(stemRel))) * (0.65 + 0.35 * n2);
+          float shW = max(1.8, B * 0.24);
+          float shU = (lat - (wHull + aftBow * 0.15)) / shW;
+          float shEnv = smoothstep(-1.5, max(1.5, 0.03 * L), aftBow)
+                      * (1.0 - smoothstep(0.08 * L, 0.28 * L, aftBow));
+          float shExp = abs(shU) < 3.0 ? exp(-shU * shU) : 0.0;
+          float bowGain = (0.55 + 0.45 * spdFast) * spdOn;
+          if (!isLite && shExp > 0.001) {
+            // Analytic crest slope catches sun/sky specular instead of flat white paint.
+            float shSlope = -2.0 * shU * shExp * shEnv * (0.18 + 0.20 * spdFast) * spdOn;
+            wakeSlope += shSlope * (latSign * stbd + 0.18 * fwd);
+          }
+          // Full FX keeps only light breaking foam on the bow shoulder crest; Lite relies on foam.
+          float shFoam = shExp * (isLite ? 0.62 : shExp * 0.34) * shEnv * (0.52 + 0.48 * foamN);
+          wakeWhite = max(wakeWhite, max(bowTip * 0.86, shFoam) * bowGain);
+        }
+
+        // 2. Foam ribbon along both hull sides, fading aft toward the stern.
+        if (hasFwd && along > -halfL - 2.0 && along < halfL + 2.0) {
+          float hullMask = smoothstep(-halfL - 2.0, -halfL + 3.0, along)
+                         * (1.0 - smoothstep(halfL - 1.0, halfL + 2.0, along));
+          float sideOut = lat - wHull;
+          float sideW = max(1.6, B * 0.24) * (0.75 + 0.55 * clamp(0.5 - along / L, 0.0, 1.0))
+                      * (0.5 + 0.5 * spdFast);
+          if (sideOut < sideW && sideOut > -max(1.0, halfB * 0.22)) {
+            float sideBand = smoothstep(-max(1.0, halfB * 0.22), 0.25, sideOut)
+                           * (1.0 - smoothstep(0.0, sideW, sideOut));
+            float sideFade = mix(0.45, 0.95, smoothstep(-halfL, halfL * 0.65, along));
+            float sideFoam = hullMask * sideBand * sideFade
+                           * smoothstep(0.22, 0.74, foamN + 0.24 * (1.0 - clamp(sideOut / sideW, 0.0, 1.0)))
+                           * spdOn;
+            wakeWhite = max(wakeWhite, sideFoam * 0.68);
+            wakeAero = max(wakeAero, hullMask * sideBand * sideFade * 0.45 * spdOn);
+          }
+        }
+
+        // 5. Astern prop wash: turbulent wash moving forward from stern along aft hull sides.
+        if (hasAstern && along < halfL) {
+          float astPower = smoothstep(0.1, 0.55, -eng);
+          float washFwd = along + halfL;
+          float washLen = max(8.0, L * mix(0.28, 0.52, astPower));
+          if (washFwd < washLen) {
+            float astEnv = smoothstep(-max(5.0, B * 0.45), max(1.5, B * 0.15), washFwd)
+                         * (1.0 - smoothstep(washLen * 0.18, washLen, washFwd));
+            float washW = max(2.2, B * (0.28 + 0.24 * astPower)) + max(0.0, washFwd) * 0.14;
+            float astBand;
+            if (washFwd > 0.0) {
+              float sOut = lat - wHull * 0.92;
+              astBand = smoothstep(-max(1.2, halfB * 0.25), 0.3, sOut)
+                      * (1.0 - smoothstep(0.0, washW, sOut + (n1 - 0.5) * washW * 0.45));
+            } else {
+              astBand = 1.0 - smoothstep(halfB * 0.45, halfB * 1.15 + washW * 0.4, lat + (n1 - 0.5) * washW * 0.35);
+            }
+            if (astEnv * astBand > 0.005) {
+              float washSpeed = mix(2.5, 5.5, astPower);
+              float advPhase = washFwd - t * washSpeed;
+              float astN = isLite
+                ? (0.5 + 0.5 * sin(advPhase * 0.55 + n1 * 4.0))
+                : vnoise(vec2(advPhase * 0.22, lat * 0.35));
+              float astTurb = smoothstep(0.18, 0.78, astN * 0.62 + foamN * 0.38
+                            + 0.22 * (1.0 - clamp(washFwd / washLen, 0.0, 1.0)));
+              float astStr = astEnv * astBand * astTurb * astPower;
+              wakeWhite = max(wakeWhite, astStr * 0.78);
+              wakeAero = max(wakeAero, astStr * 0.88);
+            }
+          }
+        }
+      }
+
+      // 3. Curved turbulent stern wake: white prop-churn near stern, aerated turquoise mid/far.
+      if (inCurved) {
+        float sAst = max(0.0, behind);
+        float tWake = clamp(sAst / wakeLen, 0.0, 1.0);
+        // sqrt(sqW) * sqW == tWake^0.75 exactly, replacing pow() with 1 sqrt + 1 mul.
+        float sqW = sqrt(tWake);
+        float wakeHalfW = halfB * (0.88 + 1.45 * sqrt(sqW) * sqW);
+        float latWake = abs(latSigned - bend);
+        if (!isLite && abs(bendSlope) > 0.01) latWake *= inversesqrt(1.0 + bendSlope * bendSlope);
+        float crossN = latWake / max(1.0, wakeHalfW);
+        if (crossN < 1.38) {
+          // Multi-scale lateral breakup kills the straight ribbon edge near the stern.
+          float edgeWarp = isLite
+            ? (n1 - 0.5) * 0.58
+            : ((n1 - 0.5) * 0.46 + (n2 - 0.5) * 0.32);
+          float wakeEdge = 1.0 - smoothstep(0.30, 1.04, crossN + edgeWarp);
+          float propCore = 0.64 + 0.36 * (1.0 - smoothstep(0.0, 0.50, crossN));
+          float edgeU = (crossN - 0.64 + (n1 - 0.5) * 0.22) * 4.2;
+          float edgeRibbon = abs(edgeU) < 2.6 ? 0.17 * exp(-edgeU * edgeU) * (0.45 + 0.55 * n2) * (1.0 - tWake) : 0.0;
+          float rem = max(0.0, 1.0 - tWake);
+          float wakeEnv = smoothstep(-sternPad, sternPad, behind) * rem * sqrt(rem);
+          float spdFac = (0.55 + 0.45 * spdFast) * spdOn;
+          float baseWake = wakeEnv * wakeEdge * (propCore + edgeRibbon) * spdFac;
+
+          // Aerated turquoise plume carries through mid/far wake.
+          float aeroTurb = smoothstep(0.14 + 0.36 * tWake, 0.72 + 0.14 * tWake, foamN + 0.28 * (1.0 - tWake));
+          wakeAero = max(wakeAero, baseWake * aeroTurb * mix(0.86, 0.50, sqW));
+
+          // Crisp white aerated foam only close astern, lacy rather than chalky.
+          float closeWhite = 1.0 - smoothstep(0.0, 0.46, sqW);
+          if (closeWhite > 0.001) {
+            float whiteTurb = smoothstep(0.32 + 0.28 * sqW, 0.84, foamN + 0.22 * (1.0 - sqW));
+            wakeWhite = max(wakeWhite, baseWake * whiteTurb * closeWhite * 0.72);
+          }
+        }
+      }
+
+      // 4. Normal-mapped Kelvin-angle (19.47 deg) echelon arms for faster ships (Full FX only).
+      if (!isLite && hasFwd && aftBow > 0.0 && inWedge) {
+        float kelvinGain = smoothstep(6.5, 13.0, spd);
+        if (kelvinGain > 0.001) {
+          float armLat = halfB * 0.26 + aftBow * 0.353553;
+          float armW = max(2.4, B * 0.24) + aftBow * 0.036;
+          float armU = (lat - armLat) / armW;
+          if (abs(armU) < 2.8) {
+            float armEnv = smoothstep(0.02 * L, 0.16 * L, aftBow)
+                         * (1.0 - smoothstep(0.18 * wakeLen, 0.72 * wakeLen, aftBow));
+            float kWave = exp(-armU * armU);
+            // Deep-water Kelvin wavelength lambda = 2*pi*V^2/g ~ 0.17 * kn^2.
+            float kLen = max(14.0, 0.17 * spd * spd);
+            float kPhi = armU * 2.5 - aftBow * (3.14159 / kLen);
+            float cPhi = cos(kPhi);
+            float sPhi = sin(kPhi);
+            float dArm = (-2.0 * armU * cPhi - 2.5 * sPhi) * kWave;
+            float dAft = (0.36 * sPhi) * kWave;
+            float kAmp = kelvinGain * armEnv * 0.095;
+            wakeSlope += kAmp * (dArm * (latSign * stbd * 0.943 + fwd * 0.333) - dAft * fwd);
+            // Only faint breaking froth on the highest echelon crests.
+            float crest = max(0.0, cPhi) * kWave;
+            wakeWhite = max(wakeWhite, kelvinGain * armEnv * crest * crest * smoothstep(0.45, 0.85, n1) * 0.14);
+          }
+        }
+      }
     }
-    return clamp(foam, 0.0, 1.0);
   }
 
   /* Water depth under this point, from the scenario's terrain. Open water
@@ -300,45 +453,39 @@ const WATER_FRAG = /* glsl */`
     return 30.0 - texture2D(uSeabed, uv).r * 40.0;
   }
 
-  const float G = 9.81;
-
   /* Ripples far too small to tessellate — a 12.5 m grid quad would smear the
      moon path into one blown-out streak. Perturbing the normal per pixel puts
      the glitter back for the cost of a few instructions and no triangles.
-     Detail fades out with distance so it cannot alias near the horizon. */
-  void addDetail(vec2 p, float t, inout float dhdx, inout float dhdz) {
-    vec2  dirs[3];
-    dirs[0] = vec2( 0.86,  0.51);
-    dirs[1] = vec2(-0.42,  0.91);
-    dirs[2] = vec2( 0.31, -0.95);
-
-    float amps[3];
-    amps[0] = 0.038; amps[1] = 0.023; amps[2] = 0.013;
-
-    float lens[3];
-    lens[0] = 7.3; lens[1] = 4.1; lens[2] = 2.2;
-
-    for (int i = 0; i < 3; i++) {
-      float k = 6.2831853 / lens[i];
-      float w = sqrt(G * k);
-      float c = amps[i] * k * cos(k * dot(dirs[i], p) + t * w);
-      dhdx += c * dirs[i].x;
-      dhdz += c * dirs[i].y;
+     Detail fades out with distance so it cannot alias near the horizon.
+     Perf: precomputed k = 2*pi/len and w = sqrt(G*k) save 3 div + 3 sqrt (~12 ALU)
+     per close pixel; Lite FX skips the 2.2 m octave (saves 1 cos + 5 ALU). */
+  void addDetail(vec2 p, float t, bool isLite, inout float dhdx, inout float dhdz) {
+    float c0 = 0.032707 * cos(0.860710 * dot(vec2( 0.86,  0.51), p) + t * 2.905782);
+    dhdx += c0 *  0.86; dhdz += c0 *  0.51;
+    float c1 = 0.035247 * cos(1.532484 * dot(vec2(-0.42,  0.91), p) + t * 3.877328);
+    dhdx += c1 * -0.42; dhdz += c1 *  0.91;
+    if (!isLite) {
+      float c2 = 0.037128 * cos(2.855993 * dot(vec2( 0.31, -0.95), p) + t * 5.293137);
+      dhdx += c2 *  0.31; dhdz += c2 * -0.95;
     }
   }
 
   void main() {
-    float fade = 1.0 - smoothstep(70.0, 420.0, vDist);
+    bool isLite = uWaterLite > 0.5;
+    // Lite FX shortens ripple fade (50..280 m vs 70..420 m), skipping addDetail on mid-range pixels (~20 ALU).
+    float fade = isLite ? (1.0 - smoothstep(50.0, 280.0, vDist))
+                        : (1.0 - smoothstep(70.0, 420.0, vDist));
 
     float dx = 0.0;
     float dz = 0.0;
-    if (fade > 0.001) addDetail(vWorld.xz, uTime, dx, dz);
+    if (fade > 0.001) addDetail(vWorld.xz, uTime, isLite, dx, dz);
 
     // Daytime fine wind-ripple normal perturbation: two crossed scrolling noise
-    // octaves (~1/28 m and ~1/11 m; one octave in Lite FX), scaled by sea state
-    // and faded with distance and dayMix so night reflections stay crisp.
+    // octaves (~1/28 m and ~1/11 m; one octave + 950 m range cap in Lite FX,
+    // saving 1–2 vnoiseGrad / ~32–64 ALU on mid/far daytime pixels).
     vec2 windN = vec2(0.0);
-    float windFar = 1.0 - smoothstep(260.0, 1450.0, vDist);
+    float windFar = isLite ? (1.0 - smoothstep(180.0, 950.0, vDist))
+                           : (1.0 - smoothstep(260.0, 1450.0, vDist));
     float windDay = smoothstep(0.08, 0.65, uDayMix);
     if (windFar > 0.001 && windDay > 0.001) {
       float windAmp = windDay * (0.045 + 0.095 * clamp(uChop, 0.0, 2.5));
@@ -347,7 +494,7 @@ const WATER_FRAG = /* glsl */`
                + vec2(uTime * 0.055, uTime * 0.012);
       vec2 g1 = vnoiseGrad(uv1);
       windN += (g1.x * d1 + g1.y * p1 * 0.78) * windFar * 0.65;
-      if (uWaterLite < 0.5) {
+      if (!isLite) {
         float windNear = 1.0 - smoothstep(90.0, 560.0, vDist);
         if (windNear > 0.001) {
           vec2 d2 = vec2(-0.48, 0.88), p2 = vec2(-0.88, -0.48);
@@ -360,18 +507,36 @@ const WATER_FRAG = /* glsl */`
       windN *= windAmp;
     }
 
-    vec3 N = normalize(vec3(vNormal.x - dx * fade - windN.x, vNormal.y, vNormal.z - dz * fade - windN.y));
+    float depth = depthAt(vWorld.xz);
+    float wakeNear = isLite ? (1.0 - smoothstep(400.0, 1400.0, vDist))
+                            : (1.0 - smoothstep(700.0, 2600.0, vDist));
+    float wakeWhite = 0.0;
+    float wakeAero = 0.0;
+    vec2 wakeSlope = vec2(0.0);
+    if (uShipCount > 0 && wakeNear > 0.001 && depth > 0.01) {
+      evalShipWakes(vWorld.xz, uTime, isLite, wakeWhite, wakeAero, wakeSlope);
+      float depthMask = smoothstep(0.0, 0.8, depth) * wakeNear;
+      wakeSlope *= depthMask;
+      // Dimmer at night so wakes never grey out navigation light reflections.
+      float wakeVis = depthMask * mix(0.32, 1.0, uDayMix);
+      wakeWhite *= wakeVis;
+      wakeAero *= wakeVis;
+    }
+
+    vec3 N = normalize(vec3(vNormal.x - dx * fade - windN.x - wakeSlope.x,
+                            vNormal.y,
+                            vNormal.z - dz * fade - windN.y - wakeSlope.y));
     vec3 V = normalize(cameraPosition - vWorld);
     vec3 L = normalize(uSunDir);
 
-    // Schlick-style fresnel: grazing angles turn to sky, steep ones to depth.
-    float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 4.0);
-    fres = mix(0.04, 1.0, fres);
+    // Schlick-style fresnel: two multiplies replace pow(..., 4.0) (~3 ALU saved/px).
+    float f1 = 1.0 - clamp(dot(N, V), 0.0, 1.0);
+    float f2 = f1 * f1;
+    float fres = mix(0.04, 1.0, f2 * f2);
 
     /* Shoaling water turns from deep blue to a lighter green-blue over the
        last ~12 m of depth, mostly where we look down into it; a breaking
        band of foam marks the last metre or two before the beach. */
-    float depth = depthAt(vWorld.xz);
     float shoal = (1.0 - smoothstep(1.0, 12.0, depth)) * (1.0 - fres);
     vec3 deep = mix(uDeep, uShallow, shoal * mix(0.25, 0.7, uDayMix));
 
@@ -389,10 +554,15 @@ const WATER_FRAG = /* glsl */`
     for (int i = 0; i < 8; i++) {
       if (i >= uLampCount) break;
       vec3 toLamp = uLamp[i].xyz - vWorld;
-      vec3 Lp = normalize(toLamp);
-      float s = pow(max(dot(N, normalize(Lp + V)), 0.0), 220.0);
-      // Dimmer with distance from the light, so far lights leave a thread, not a beam.
-      glow += uLampCol[i] * s * uLamp[i].w / (1.0 + length(toLamp) / 400.0);
+      float dLamp = length(toLamp);
+      vec3 Lp = toLamp / max(0.001, dLamp);
+      float ndh = dot(N, normalize(Lp + V));
+      // 0.85^220 < 3e-16: skip pow() on >90% of pixels outside the glitter column.
+      if (ndh > 0.85) {
+        float s = pow(ndh, 220.0);
+        // Dimmer with distance from the light, so far lights leave a thread, not a beam.
+        glow += uLampCol[i] * s * uLamp[i].w / (1.0 + dLamp / 400.0);
+      }
     }
     // Soft cap: stacked lights must not wash out to white and lose their colour.
     col += glow / (1.0 + max(max(glow.r, glow.g), glow.b)) * (1.0 - uDayMix * 0.8);
@@ -403,24 +573,29 @@ const WATER_FRAG = /* glsl */`
 
     // Surf along the shore, white horses in a rough sea, and vessel bow waves / wakes.
     vec3 foamCol = mix(vec3(0.07, 0.09, 0.12), vec3(0.92, 0.95, 0.96), uDayMix);
+    vec3 aeroCol = mix(uShallow, foamCol, 0.55);
     float foam = 0.0;
-    float near = 1.0 - smoothstep(250.0, 1400.0, vDist);
-    if (near > 0.001 && (depth < 2.8 || uChop > 0.7)) {
+    float near = isLite ? (1.0 - smoothstep(150.0, 850.0, vDist))
+                        : (1.0 - smoothstep(250.0, 1400.0, vDist));
+    bool wantSurf = depth < 2.8;
+    bool wantCrest = uChop > 0.7 && vCrest > 0.72;
+    // Perf: gating on wantSurf || wantCrest skips 1–2 vnoise + sin (~30–55 ALU) on ~85% of open-sea pixels;
+    // Lite FX also skips the 2nd white-horse noise octave (saves 1 vnoise / ~24 ALU per crest pixel).
+    if (near > 0.001 && (wantSurf || wantCrest)) {
       float grain = vnoise(vWorld.xz * 0.35 + vec2(uTime * 0.21, -uTime * 0.13));
-      float surf = (1.0 - smoothstep(0.2, 2.6, depth)) * smoothstep(0.35, 0.75,
-                   grain * 0.6 + 0.4 * (0.5 + 0.5 * sin(uTime * 1.3 - depth * 2.4)));
-      float crest = smoothstep(0.72, 0.97, vCrest) * smoothstep(0.7, 2.0, uChop)
-                  * smoothstep(0.55, 0.8, vnoise(vWorld.xz * 0.12 + uTime * 0.05) * 0.5 + grain * 0.5);
+      float surf = wantSurf
+        ? (1.0 - smoothstep(0.2, 2.6, depth)) * smoothstep(0.35, 0.75,
+          grain * 0.6 + 0.4 * (0.5 + 0.5 * sin(uTime * 1.3 - depth * 2.4)))
+        : 0.0;
+      float crest = 0.0;
+      if (wantCrest) {
+        float cNoise = isLite ? grain : (vnoise(vWorld.xz * 0.12 + uTime * 0.05) * 0.5 + grain * 0.5);
+        crest = smoothstep(0.72, 0.97, vCrest) * smoothstep(0.7, 2.0, uChop) * smoothstep(0.55, 0.8, cNoise);
+      }
       foam = max(surf * 0.85, crest * 0.75) * near;
     }
-    float wakeNear = uWaterLite > 0.5 ? 1.0 - smoothstep(400.0, 1400.0, vDist)
-                                      : 1.0 - smoothstep(700.0, 2600.0, vDist);
-    if (uShipCount > 0 && wakeNear > 0.001) {
-      // No wake on the banks; dimmer at night so it never greys out light reflections.
-      float sFoam = shipWakeFoam(vWorld.xz, uTime) * wakeNear * mix(0.32, 1.0, uDayMix)
-                  * smoothstep(0.0, 0.8, depth);
-      foam = max(foam, sFoam);
-    }
+    if (wakeAero > 0.001) col = mix(col, aeroCol, clamp(wakeAero, 0.0, 0.78));
+    foam = max(foam, wakeWhite);
     if (foam > 0.001) col = mix(col, foamCol, clamp(foam, 0.0, 1.0));
 
     float fog = smoothstep(uFogNear, uFogFar, vDist);
@@ -965,19 +1140,23 @@ export async function initScene(ctx) {
   }
 
   /**
-   * Moving vessels whose bow waves, side foam, stern wakes and Kelvin arms are
-   * drawn in the water shader (max 8 Full FX, 3 Lite FX; vessels under 0.5 kn
-   * are ignored). Nearest vessels to the camera take priority.
+   * Moving or backing vessels whose bow waves, side foam, curved stern wakes,
+   * Kelvin arms and astern prop wash are drawn in the water shader (max 8 Full FX,
+   * 3 Lite FX). Vessels with speed < 0.5 kn are ignored unless engine < -0.1
+   * (astern prop wash). Nearest vessels to the camera take priority.
    *
-   * Coordinate convention (matches voyage.js place() and sim-world.js X()):
-   *   x = -e, z = n   Three.js world metres (+Z = north, -X = east / starboard)
-   *   heading         true compass heading in radians clockwise from north
-   *                   (s.heading * Math.PI / 180); bow points along
-   *                   (-sin(heading), 0, cos(heading)) in Three.js world space
-   *   speed           forward speed in knots (< 0.5 produces no wake)
-   *   length, beam    hull overall length and beam in metres
+   * Item format (matches voyage.js place() and sim-world.js X()):
+   *   x, z            world metres (+Z = north, -X = east; x = -e, z = n)
+   *   heading         true compass heading in radians clockwise from north;
+   *                   bow points along (-sin(heading), 0, cos(heading))
+   *   speed           forward speed through water in knots (may be <= 0 when backing)
+   *   length, beam    hull overall length and beam in metres (must be > 0)
+   *   rot             optional rate of turn in rad/s (+ = turning starboard; default 0)
+   *   engine          optional engine output in [-1, 1] (< -0.1 = astern wash; default 0)
    *
-   * @param {Array<{x:number, z:number, heading:number, speed:number, length:number, beam:number}>} list
+   * Packed into uShipA[i] = (x, z, heading, rot) and uShipB[i] = (length, beam, speed, engine).
+   *
+   * @param {Array<{x:number, z:number, heading:number, speed:number, length:number, beam:number, rot?:number, engine?:number}>} list
    */
   const shipPool = [];
   const shipActive = [];
@@ -988,12 +1167,17 @@ export async function initScene(ctx) {
       const cx = camera.position.x, cz = camera.position.z;
       for (let i = 0; i < list.length; i++) {
         const s = list[i];
-        if (!s || !(s.speed >= 0.5) || !(s.length > 0) || !(s.beam > 0)) continue;
-        if (!Number.isFinite(s.x + s.z + s.heading + s.speed)) continue;
+        if (!s || !(s.length > 0) || !(s.beam > 0)) continue;
+        if (!Number.isFinite(s.x + s.z + s.heading + s.speed + s.length + s.beam)) continue;
+        const engine = Number.isFinite(s.engine) ? clamp(s.engine, -1, 1) : 0;
+        if (!(s.speed >= 0.5) && !(engine < -0.1)) continue;
+        const rot = Number.isFinite(s.rot) ? s.rot : 0;
         const dx = s.x - cx, dz = s.z - cz;
-        const slot = shipPool[count] ?? (shipPool[count] = { s: null, d2: 0 });
+        const slot = shipPool[count] ?? (shipPool[count] = { s: null, d2: 0, rot: 0, engine: 0 });
         slot.s = s;
         slot.d2 = dx * dx + dz * dz;
+        slot.rot = rot;
+        slot.engine = engine;
         count++;
       }
     }
@@ -1002,12 +1186,10 @@ export async function initScene(ctx) {
     if (count > cap) shipActive.sort((a, b) => a.d2 - b.d2);
     const n = Math.min(cap, count);
     for (let i = 0; i < n; i++) {
-      const s = shipActive[i].s;
-      const fx = -Math.sin(s.heading);
-      const fz = Math.cos(s.heading);
-      const wakeLen = s.length * clamp(3 + (s.speed - 1) * 0.2, 3, 6);
-      waterUniforms.uShipA.value[i].set(s.x, s.z, fx, fz);
-      waterUniforms.uShipB.value[i].set(s.length, s.beam, s.speed, wakeLen);
+      const entry = shipActive[i];
+      const s = entry.s;
+      waterUniforms.uShipA.value[i].set(s.x, s.z, s.heading, entry.rot);
+      waterUniforms.uShipB.value[i].set(s.length, s.beam, s.speed, entry.engine);
     }
     waterUniforms.uShipCount.value = n;
   }

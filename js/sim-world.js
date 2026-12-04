@@ -507,18 +507,24 @@ function buildBridge(b, br, scenario, lamps, beacons) {
 /**
  * Procedural weathered concrete material for the quay apron: large-scale pour
  * variation, precast expansion joints, darker asphalt service roads with wheel
- * tracks, container-yard wear and dark tyre/oil stains. Skipped in Lite FX.
+ * tracks, container-yard wear and dark tyre/oil stains. Skipped in Lite FX at
+ * build time; if compiled with `lite` or switched via `uApronLite`, stain noise
+ * is skipped entirely.
  */
-function createApronMaterial(THREE, quayN) {
+function createApronMaterial(THREE, quayN, lite = false) {
   const mat = new THREE.MeshStandardMaterial({
     color: 0x9c978d, roughness: 0.94, metalness: 0.02, emissive: 0x0a0f16
   });
+  const uApronLite = { value: lite ? 1 : 0 };
+  mat.userData.uApronLite = uApronLite;
   mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uApronLite = uApronLite;
     shader.vertexShader = shader.vertexShader
       .replace('void main() {', 'varying vec3 vApronWorld;\nvarying vec3 vApronN;\nvoid main() {')
       .replace('#include <begin_vertex>', '#include <begin_vertex>\n\tvApronWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;\n\tvApronN = normal;');
     shader.fragmentShader = shader.fragmentShader
-      .replace('void main() {', `varying vec3 vApronWorld;
+      .replace('void main() {', `uniform float uApronLite;
+varying vec3 vApronWorld;
 varying vec3 vApronN;
 float apronHash(vec2 p) {
   vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -536,27 +542,39 @@ void main() {`)
 \tif (vApronN.y > 0.5) {
 \t\tvec2 p = vApronWorld.xz;
 \t\tfloat zOff = p.y - ${quayN.toFixed(1)};
-\t\tfloat nLarge = apronNoise(p * 0.018);
-\t\tfloat nMed = apronNoise(p * 0.075 + vec2(13.7, 5.2));
-\t\tfloat nFine = apronNoise(p * 0.32 + vec2(4.1, 19.3));
 \t\tfloat camDist = length(vApronWorld - cameraPosition);
 \t\tfloat detailFade = 1.0 - smoothstep(180.0, 750.0, camDist);
+\t\tfloat nLarge = apronNoise(p * 0.018);
+\t\tfloat nMed = apronNoise(p * 0.075 + vec2(13.7, 5.2));
+\t\t// Perf: skip fine grain noise beyond 750 m (saves 1 apronNoise / ~24 ALU/px).
+\t\tfloat nFine = detailFade > 0.001 ? apronNoise(p * 0.32 + vec2(4.1, 19.3)) : 0.5;
 \t\t// Concrete tonal mottling and aggregate grain.
 \t\tfloat shade = 0.90 + 0.14 * nLarge + 0.07 * (nMed - 0.5) + 0.05 * (nFine - 0.5) * detailFade;
 \t\t// Precast slab expansion joints every 14 m, faded with range to avoid shimmer.
-\t\tvec2 j = abs(fract(p / 14.0 + 0.5) - 0.5) * 14.0;
-\t\tfloat joint = (1.0 - smoothstep(0.08, 0.24, min(j.x, j.y))) * (1.0 - smoothstep(120.0, 460.0, camDist));
-\t\tshade *= 1.0 - 0.09 * joint;
+\t\tfloat jointFade = 1.0 - smoothstep(120.0, 460.0, camDist);
+\t\tif (jointFade > 0.001) {
+\t\t\tvec2 j = abs(fract(p / 14.0 + 0.5) - 0.5) * 14.0;
+\t\t\tfloat joint = (1.0 - smoothstep(0.08, 0.24, min(j.x, j.y))) * jointFade;
+\t\t\tshade *= 1.0 - 0.09 * joint;
+\t\t}
 \t\t// Darker asphalt service roads: quay road (q+40..q+56) and rear road (q+206..q+222).
 \t\tfloat quayRoad = smoothstep(39.2, 40.4, zOff) * (1.0 - smoothstep(55.6, 56.8, zOff)) * (1.0 - smoothstep(1098.0, 1106.0, p.x));
 \t\tfloat rearRoad = smoothstep(205.2, 206.4, zOff) * (1.0 - smoothstep(221.6, 222.8, zOff));
 \t\tfloat road = max(quayRoad, rearRoad);
-\t\tfloat rTrack = 0.0;
-\t\tfloat t0 = (zOff - 43.2) * 0.85, t1 = (zOff - 45.6) * 0.85, t2 = (zOff - 50.4) * 0.85, t3 = (zOff - 52.8) * 0.85;
-\t\tfloat t4 = (zOff - 209.2) * 0.85, t5 = (zOff - 211.6) * 0.85, t6 = (zOff - 216.4) * 0.85, t7 = (zOff - 218.8) * 0.85;
-\t\trTrack = exp(-t0 * t0) + exp(-t1 * t1) + exp(-t2 * t2) + exp(-t3 * t3)
-\t\t       + exp(-t4 * t4) + exp(-t5 * t5) + exp(-t6 * t6) + exp(-t7 * t7);
-\t\tshade *= mix(1.0, 0.76 - 0.05 * clamp(rTrack, 0.0, 1.0), road);
+\t\t// Perf: guard wheel-track exp() terms on road > 0.001 (saves 8 exp / ~32 ALU on ~94% of apron pixels,
+\t\t// and splits quay vs rear lanes so road pixels evaluate 4 exp instead of 8).
+\t\tif (road > 0.001) {
+\t\t\tfloat rTrack = 0.0;
+\t\t\tif (quayRoad > 0.001) {
+\t\t\t\tfloat t0 = (zOff - 43.2) * 0.85, t1 = (zOff - 45.6) * 0.85, t2 = (zOff - 50.4) * 0.85, t3 = (zOff - 52.8) * 0.85;
+\t\t\t\trTrack += exp(-t0 * t0) + exp(-t1 * t1) + exp(-t2 * t2) + exp(-t3 * t3);
+\t\t\t}
+\t\t\tif (rearRoad > 0.001) {
+\t\t\t\tfloat t4 = (zOff - 209.2) * 0.85, t5 = (zOff - 211.6) * 0.85, t6 = (zOff - 216.4) * 0.85, t7 = (zOff - 218.8) * 0.85;
+\t\t\t\trTrack += exp(-t4 * t4) + exp(-t5 * t5) + exp(-t6 * t6) + exp(-t7 * t7);
+\t\t\t}
+\t\t\tshade *= mix(1.0, 0.76 - 0.05 * clamp(rTrack, 0.0, 1.0), road);
+\t\t}
 \t\t// Ferry vehicle marshalling asphalt pad on the west (e < -1195 => x > 1195).
 \t\tfloat ferryPad = smoothstep(1193.0, 1199.0, p.x) * smoothstep(22.0, 26.0, zOff) * (1.0 - smoothstep(114.0, 120.0, zOff));
 \t\tshade *= mix(1.0, 0.80, ferryPad);
@@ -567,17 +585,22 @@ void main() {`)
 \t\tfloat cope = 1.0 - smoothstep(2.4, 3.8, zOff);
 \t\tshade *= mix(1.0, 1.07, cope);
 \t\tshade *= 1.0 - 0.14 * (1.0 - smoothstep(0.0, 0.9, zOff));
-\t\t// Tyre scuffs and dark oil stains in working zones (apron, roads, yard, warehouse bays).
-\t\tfloat whForecourt = smoothstep(64.0, 68.0, zOff) * (1.0 - smoothstep(114.0, 122.0, zOff)) * smoothstep(280.0, 340.0, p.x);
-\t\tfloat workZone = clamp((1.0 - smoothstep(35.0, 40.0, zOff)) + road + ferryPad + yard + whForecourt, 0.0, 1.0);
-\t\tfloat stainN = apronNoise(p * 0.045 + vec2(31.2, 7.8)) * apronNoise(p * 0.14 + vec2(2.3, 41.5));
-\t\tfloat stain = smoothstep(0.40, 0.65, stainN) * workZone;
 \t\tvec3 concreteTint = mix(vec3(0.97, 0.97, 0.99), vec3(1.03, 1.01, 0.98), nLarge);
 \t\tdiffuseColor.rgb *= concreteTint * shade;
-\t\tdiffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.56, 0.54, 0.50), stain * 0.74);
+\t\t// Tyre scuffs and dark oil stains in working zones (apron, roads, yard, warehouse bays).
+\t\t// Perf: skipped entirely in Lite FX and outside working zones (saves 2 apronNoise / ~48 ALU/px).
+\t\tif (uApronLite < 0.5) {
+\t\t\tfloat whForecourt = smoothstep(64.0, 68.0, zOff) * (1.0 - smoothstep(114.0, 122.0, zOff)) * smoothstep(280.0, 340.0, p.x);
+\t\t\tfloat workZone = clamp((1.0 - smoothstep(35.0, 40.0, zOff)) + road + ferryPad + yard + whForecourt, 0.0, 1.0);
+\t\t\tif (workZone > 0.001) {
+\t\t\t\tfloat stainN = apronNoise(p * 0.045 + vec2(31.2, 7.8)) * apronNoise(p * 0.14 + vec2(2.3, 41.5));
+\t\t\t\tfloat stain = smoothstep(0.40, 0.65, stainN) * workZone;
+\t\t\t\tdiffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.56, 0.54, 0.50), stain * 0.74);
+\t\t\t}
+\t\t}
 \t}`);
   };
-  mat.customProgramCacheKey = () => `apron-v1-${quayN}`;
+  mat.customProgramCacheKey = () => `apron-v2-${quayN}`;
   return mat;
 }
 
@@ -627,11 +650,13 @@ function buildHarbour(THREE, b, H, scenario, rng, lamps, beacons, lite) {
   const q = H.quayN;
   const e0 = -1290, e1 = 1290;
   b.box(e1 - e0, 12, 520, [0, -2.8, q + 260], 0x8f8b83);
+  let apronLiteUniform = null;
   if (lite) {
     b.box(e1 - e0, 0.3, 520, [0, 3.35, q + 260], 0x9c978d);
   } else {
     const apronGeo = new THREE.BoxGeometry(e1 - e0, 0.3, 520);
-    const apronMat = createApronMaterial(THREE, q);
+    const apronMat = createApronMaterial(THREE, q, lite);
+    apronLiteUniform = apronMat.userData.uApronLite;
     const apronMesh = new THREE.Mesh(apronGeo, apronMat);
     apronMesh.name = 'quay-apron';
     apronMesh.position.set(0, 3.35, q + 260);
@@ -720,6 +745,7 @@ function buildHarbour(THREE, b, H, scenario, rng, lamps, beacons, lite) {
   }
   return {
     extras,
+    apronLiteUniform,
     dispose() { for (const d of disposers) d.dispose(); }
   };
 }
@@ -762,8 +788,10 @@ export function buildWorld(THREE, scenario, { lite = false, glowTexture, materia
   const lamps = [];
   const beacons = [];
   if (scenario.bridge) buildBridge(b, scenario.bridge(), scenario, lamps, beacons);
+  let apronLiteUniform = null;
   if (scenario.harbour) {
     const harbour = buildHarbour(THREE, b, scenario.harbour, scenario, rng, lamps, beacons, lite);
+    apronLiteUniform = harbour.apronLiteUniform;
     for (const obj of harbour.extras) group.add(obj);
     disposers.push(harbour);
   }
@@ -831,6 +859,7 @@ export function buildWorld(THREE, scenario, { lite = false, glowTexture, materia
    *   lineOfSight(from:number[], to:number[]):boolean, glowScale(d:number):number}} view
    */
   function update(t, view) {
+    if (apronLiteUniform && view.lite !== undefined) apronLiteUniform.value = view.lite ? 1 : 0;
     const night = 1 - smooth(0.25, 0.85, view.dayMix);
     // Shore lights carry a little further than the fog's far plane.
     const reach = Number.isFinite(view.fogFar) ? view.fogFar * 1.1 : 1e9;
