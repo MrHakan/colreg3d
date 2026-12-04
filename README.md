@@ -5,7 +5,7 @@ a two-vessel encounter explorer and a ship-handling simulation with random
 traffic. Three.js is vendored; the application makes no third-party requests and
 works on GitHub Pages project paths.
 
-**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.6.2
+**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.7.0
 
 ## Run
 
@@ -41,7 +41,12 @@ starting; each start draws new random traffic, and the debrief can replay the
 same traffic or draw new. In haze and fog a target beyond the visual range is
 not in sight: its assessment switches to Rule 19 and the radar becomes the
 primary sensor. Arrival, a collision or a grounding ends the run with a debrief
-(time, distance run, closest approach, rule prompts).
+(time, distance run, closest approach, rule prompts) and one card per vessel
+that posed a risk of collision: when the risk showed, the CPA and TCPA then,
+your first helm or engine order and the time it left, when the ship answered,
+and the passing distance. Its early/late and size guides are the exercise's,
+not COLREG numbers. The simulation remembers an overtaking until the two are
+finally past and clear (Rule 13(d)), for the own ship and the traffic alike.
 
 Traffic vessels follow lanes, channels and ferry routes, keep out of each
 other's way under Rules 13–18 (including the own ship, which they treat as a
@@ -75,7 +80,9 @@ targets, not one ship's sea trials): crash-stop reach from about 8 ship lengths
 (container ship) down to 3 (tug), advance and transfer in a hard-over turn, a
 single right-hand propeller that walks the stern to port when going astern, a
 turning circle that bleeds off speed, leeway in the wind and squat in shallow
-water. A turning ship pivots about a point a quarter of her length forward of
+water. Close to a bank or quay wall, under way, the stern is drawn towards it
+and the bow sheers away (bank effect), growing with the square of the speed.
+A turning ship pivots about a point a quarter of her length forward of
 amidships when making headway (aft of it with sternway), so her stern swings
 out of the turn — mind the quay when you let go. The strait runs a south-going
 current, strongest in mid-channel, and outside the harbour breakwater a weak

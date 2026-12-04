@@ -10,7 +10,7 @@ import {
   createTraffic, shipsCollide, groundingPoints, closestApproach, distance, bankProximity, hullClearance,
   BANK_SUCTION, BANK_SHEER
 } from '../js/sim-core.js';
-import { createEncounterLog, noteOrders, trackEncounters, summariseEncounters } from '../js/debrief.js';
+import { createEncounterLog, noteOrders, trackEncounters, summariseEncounters, recordCollision, overtakingView } from '../js/debrief.js';
 import { buildShip, createShipMaterials, DESIGN_TYPES } from '../js/ship-models.js';
 import { buildWorld } from '../js/sim-world.js';
 import { sanitiseVoyagePrefs, formatClock, VOYAGE_DEFAULTS, VISIBILITY } from '../js/voyage.js';
@@ -615,6 +615,15 @@ test('bank effect draws the stern to the near bank and sheers the bow away', () 
   stopped.telegraph = 0;
   stepOwnShip(stopped, 0.25);
   assert.equal(stopped.bank, 0);
+  // Solid structures count through isLand even over deep water (a breakwater head).
+  const head = bankProximity(bigShip(10), () => -40, (e) => e > B / 2 + 5);
+  assert.ok(head.stbd > 0.9 && head.port === 0, JSON.stringify(head));
+  // Alongside in a basin no deeper than 1.2 draughts the floor is not a bank, the quay wall is.
+  const basin = bankProximity(bigShip(10), () => -16, (e) => e > B / 2 + 10);
+  assert.ok(basin.stbd > 0.8 && basin.port === 0, JSON.stringify(basin));
+  // The fade reaches zero at two beams without a jump at the last search step.
+  const at = (beams) => bankProximity(bigShip(10), (e) => (e > B / 2 + beams * B ? -4 : -40)).stbd;
+  assert.ok(Math.abs(at(1.49) - at(1.51)) < 0.03 && at(1.51) > 0.2 && at(2.05) === 0, `${at(1.49)} ${at(1.51)} ${at(2.05)}`);
 
   function angleDiff(h) { return Math.abs(((h + 540) % 360) - 180); }
 });
@@ -642,6 +651,34 @@ test('Rule 13(d): an overtaking stays an overtaking until finally past and clear
   assert.equal(theirs.ownRole, 'standon');
   // Restricted visibility: Rule 19 still governs vessels not in sight.
   assert.equal(assessTarget(own, later, { overtaking: memo, visualRange: 500 }).rule, 'Rule 19');
+});
+
+/** Steps own ship and straight-running targets, logging orders and encounters. */
+function runEncounter(own, targets, seconds, ctx, orders = () => {}) {
+  const log = createEncounterLog();
+  let time = 0, clock = 0;
+  for (let i = 0; i < seconds * 4; i++) {
+    orders(time, own);
+    noteOrders(log, own, time);
+    stepOwnShip(own, 0.25);
+    for (const t of targets) {
+      t.e += Math.sin(t.heading * Math.PI / 180) * t.speed * 0.25;
+      t.n += Math.cos(t.heading * Math.PI / 180) * t.speed * 0.25;
+    }
+    time += 0.25;
+    clock += 0.25;
+    if (clock >= 1) { clock = 0; trackEncounters(log, own, targets, time, ctx); }
+  }
+  return log;
+}
+
+const settled = (kn) => {
+  const own = bigShip(kn);
+  for (let i = 0; i < 400; i++) stepOwnShip(own, 0.25);
+  return Object.assign(own, { e: 0, n: 0, heading: 0, rot: 0 });
+};
+const target = (id, e, n, heading, kn) => ({
+  id, spec: makeShipSpec('bulk', mulberry32(id), { L: 200 }), status: 'underway', e, n, heading, speed: kn * KN, drift: [0, 0]
 });
 
 /** Own ship crossing a give-way situation; turns to starboard at `actAt` seconds. */
@@ -695,4 +732,86 @@ test('encounter debrief records risk, the order, the ship answering and the pass
   const a = bigShip(0), b = { ...bigShip(0), e: a.spec.B + 10 };
   assert.ok(Math.abs(hullClearance(a, b) - 10) < 1e-9);
   assert.equal(hullClearance(a, a), 0);
+});
+
+test('debrief: radar-only contacts are graded under Rule 19, not as give-way', () => {
+  // Fog, 100 m visual range: a vessel forward of the starboard beam closing to ~350 m.
+  const fog = { riskCpa: 926, visualRange: 100 };
+  const idleOwn = settled(12), V = idleOwn.speed;
+  const idle = summariseEncounters(runEncounter(idleOwn, [target(3, 14 * KN * 900, V * 900 + 450, 270, 14)], 1500, fog))[0];
+  assert.equal(idle.rule, 'Rule 19');
+  assert.equal(idle.role, 'radar');
+  assert.ok(idle.notes.some((n) => n.includes('Rule 19(d)')), idle.notes.join(' | '));
+  assert.ok(!idle.notes.some((n) => n.includes('give-way vessel (Rule 16)')));
+  // A port turn for her is reported under Rule 19(d)(i).
+  const own = settled(12);
+  const port = summariseEncounters(runEncounter(own, [target(3, 14 * KN * 900, own.speed * 900 + 450, 270, 14)], 1500, fog,
+    (time, s) => { if (time === 60) s.helm = -20; if (s.helm === -20 && s.heading < 330 && s.heading > 180) s.helm = 0; }))[0];
+  assert.equal(port.role, 'radar');
+  assert.equal(port.action.role, 'radar');
+  assert.ok(port.notes.some((n) => n.includes('Rule 19(d)(i)')), port.notes.join(' | '));
+  assert.ok(!port.notes.some((n) => n.includes('Rule 16')));
+  // Sighted at close quarters it stays a Rule 19 encounter; sighted in time, the sight rules take over.
+  const near = settled(12);
+  const late = summariseEncounters(runEncounter(near, [target(3, 14 * KN * 900, near.speed * 900 + 300, 270, 14)], 1500, fog))[0];
+  assert.ok(late.sightAt > 0 && late.rule === 'Rule 19' && late.role === 'radar', JSON.stringify([late.sightAt, late.rule]));
+  assert.ok(late.notes.includes('She came into sight only at close quarters.'));
+  const far = settled(12);
+  const early = summariseEncounters(runEncounter(far, [target(3, 14 * KN * 900, far.speed * 900, 270, 14)], 1500, { riskCpa: 926, visualRange: 4000 }))[0];
+  assert.ok(early.sightAt > 0 && early.rule === 'Rule 15' && early.role === 'giveway', JSON.stringify([early.sightAt, early.rule]));
+});
+
+test('debrief: one order for two contacts is shared, and the first order is the one shown', () => {
+  const own = settled(12), V = own.speed;
+  const a = target(5, 14 * KN * 900, V * 900, 270, 14);
+  const b = target(6, 12 * KN * 1000, V * 1000 + 150, 270, 12);
+  const rows = summariseEncounters(runEncounter(own, [a, b], 1600, { riskCpa: 926 }, (time, s) => {
+    if (time === 60) s.helm = 20;
+    if (time === 65) s.helm = 0;   // midships a few seconds later: the first order still shows
+  }));
+  assert.equal(rows.length, 2);
+  for (const r of rows) {
+    assert.equal(r.action.text, 'Starboard 20°');
+    assert.equal(r.action.more, 1);
+    assert.equal(r.action.shared, 1);
+    assert.ok(r.notes.some((n) => n.includes('also the first for 1 other contact')));
+  }
+});
+
+test('debrief: Rule 13(d) memory holds from overtaking until finally past and clear', () => {
+  const own = settled(16);
+  const slow = target(8, 120, 1500, 0, 7);
+  const log = createEncounterLog();
+  let time = 0, seenAbeam = false, released = null;
+  for (let i = 0; i < 4 * 1800; i++) {
+    stepOwnShip(own, 0.25);
+    slow.n += slow.speed * 0.25;
+    time += 0.25;
+    if (i % 4 !== 3) continue;
+    trackEncounters(log, own, [slow], time, { riskCpa: 926 });
+    const memo = log.overtaking.get(slow.id)?.who;
+    if (Math.abs(own.n - slow.n) < 50) {
+      seenAbeam = true;
+      assert.equal(memo, 'own');
+      assert.equal(assessTarget(own, slow, { overtaking: overtakingView(log) }).ownRole, 'giveway');
+    }
+    if (seenAbeam && !memo && released == null) released = { ahead: own.n - slow.n, range: distance(own, slow) };
+  }
+  assert.ok(seenAbeam);
+  assert.ok(released && released.ahead > 250 && released.range > 1000, JSON.stringify(released));
+  const [row] = summariseEncounters(log);
+  assert.equal(row.rule, 'Rule 13(a)');
+  assert.equal(row.outcome, 'passed');
+});
+
+test('debrief: a collision is recorded on her card with no clearance', () => {
+  const own = settled(12), V = own.speed;
+  const other = target(9, 14 * KN * 600, V * 600, 270, 14);
+  const log = runEncounter(own, [other], 300, { riskCpa: 926 });
+  recordCollision(log, own, other, 300, { riskCpa: 926 });
+  const quiet = target(10, 5000, -5000, 90, 5);
+  recordCollision(log, own, quiet, 300, { riskCpa: 926 });   // never a contact: a card is opened
+  const rows = summariseEncounters(log);
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every((r) => r.outcome === 'collision' && r.clearance === 0));
 });

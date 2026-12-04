@@ -431,7 +431,7 @@ export function stepOwnShip(st, dt) {
   let bankSway = 0;
   st.bank = 0;
   if (st.env?.depthAt && st.speed > 0.5 * KN) {
-    const near = bankProximity(st, st.env.depthAt);
+    const near = bankProximity(st, st.env.depthAt, st.env.isLand);
     const v2 = (st.speed / (10 * KN)) ** 2;
     st.bank = near.stbd - near.port;   // + = the nearer bank is to starboard
     rotTarget -= st.bank * BANK_SHEER * v2;
@@ -503,16 +503,20 @@ export function underKeel(ship, depthAt) {
 /**
  * How close the nearest bank is on each side: 1 right alongside, falling to
  * 0 two beams off the ship's side (or with no bank that close). A bank is
- * water shallower than 1.2 draughts, or land; it is looked for abeam of
- * amidships and of the quarter, where the suction acts. `depthAt(e, n)` is
- * the seabed height (negative under water).
+ * land or a solid structure (`isLand`), or water that shoals against the
+ * water she is in: shallower than 1.2 draughts and than 0.6 of the depth
+ * under her, so the flat floor of a basin is not a bank but its quay wall
+ * is. It is looked for abeam of amidships and of the quarter, where the
+ * suction acts. `depthAt(e, n)` is the seabed height (negative under water).
  * @returns {{port: number, stbd: number}}
  */
-export function bankProximity(ship, depthAt) {
+export function bankProximity(ship, depthAt, isLand = null) {
   const { B, T, L } = ship.spec;
   const h = ship.heading * RAD;
   const fwd = [Math.sin(h), Math.cos(h)], stbd = [Math.cos(h), -Math.sin(h)];
-  const shoal = (e, n) => -depthAt(e, n) < 1.2 * T;
+  const here = Math.max(T, -depthAt(ship.e, ship.n));
+  const shoalAt = Math.min(1.2 * T, 0.6 * here);
+  const shoal = (e, n) => (isLand?.(e, n) ?? false) || -depthAt(e, n) < shoalAt;
   const reach = 2 * B, stepOut = B / 2;
   const out = { port: 0, stbd: 0 };
   for (const side of [1, -1]) {
@@ -525,7 +529,7 @@ export function bankProximity(ship, depthAt) {
       };
       // Walk out from the side, then narrow the first shoal step down.
       let lo = -1, hi = -1;
-      for (let d = 0; d < nearest; d += stepOut) {
+      for (let d = 0; d <= nearest + 1e-9; d += stepOut) {
         if (at(d)) { hi = d; lo = Math.max(0, d - stepOut); break; }
       }
       if (hi < 0) continue;
@@ -704,7 +708,7 @@ function rule19(out, verdict, ctx) {
   return {
     ...out, rule: 'Rule 19', situation: 'Not in sight — detected by radar only',
     ownRole: close ? 'giveway' : 'none', targetRole: close ? 'giveway' : 'none', doubt: false,
-    restricted: true, action
+    restricted: true, overtaking: overtakingHer ? 'own' : beingOvertaken ? 'target' : null, action
   };
 }
 
@@ -1519,7 +1523,7 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own })
     avoid(s, { until: time + Math.min(240, tcpa + 60), slow, turn, level: 2 });
   }
 
-  function interact(own) {
+  function interact(own, overtaking) {
     for (const s of ships) if (s.mode === 'route') s.targetSpeed = s.cruiseSpeed;
     // Spacing on shared routes: follow the vessel ahead at her speed.
     for (const s of ships) {
@@ -1610,7 +1614,10 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own })
       const narrow = narrowAt(s.e, s.n);
       if (cpa < (s.spec.L + own.spec.L) / 2 + 30 && tcpa < 90) { lastMoment(s, own, tcpa, narrow); continue; }
       if (cpa > 600) continue;
-      const fromHer = assessTarget(asUnderway(s), asUnderway(own));
+      // Rule 13(d) memory, shared with own ship's assessment with the roles reversed.
+      const memo = overtaking?.get(s.id);
+      const fromHer = assessTarget(asUnderway(s), { ...asUnderway(own), id: 'own' },
+        memo ? { overtaking: new Map([['own', memo === 'own' ? 'target' : 'own']]) } : {});
       const herPriority = precedenceOf(s) > 1 && !fromHer.rule.startsWith('Rule 13');
       if (fromHer.ownRole === 'giveway' && !herPriority && fromHer.closing) giveWay(s, own, fromHer.rule, tcpa, narrow);
     }
@@ -1646,7 +1653,7 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own })
     }
   }
 
-  function step(dt, own) {
+  function step(dt, own, overtaking = null) {
     ownRef = own ?? null;
     time += dt;
     ctx.time = time;
@@ -1665,7 +1672,7 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own })
     }
     for (const s of ships) if (s.tow) towAlong(s, dt);
     separate(dt);
-    interact(own);
+    interact(own, overtaking);
     for (const s of ships) {
       if (!own || !s.alive || s.mode !== 'route' || s.towedBy) continue;
       const d = distance(s, own);
