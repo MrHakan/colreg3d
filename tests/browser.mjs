@@ -289,7 +289,9 @@ try {
     const status = new Promise((done) => { channel.port1.onmessage = (event) => done(event.data.appVersion); });
     navigator.serviceWorker.controller.postMessage({ type: 'GET_STATUS' }, [channel.port2]); return status;
   }), '1.7.0');
-  await Promise.all([page.waitForEvent('load'), page.getByRole('button', { name: 'Reload', exact: true }).click()]);
+  // The reload boots straight back into the simulation. On 2-vCPU CI runners with software
+  // WebGL this whole update step has taken 17-32 s, so the load gets more than the 30 s default.
+  await Promise.all([page.waitForEvent('load', { timeout: 90_000 }), page.getByRole('button', { name: 'Reload', exact: true }).click()]);
   await ready(page);
   assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).waiting), null);
   console.log('PASS: real service-worker update waits for explicit Reload');

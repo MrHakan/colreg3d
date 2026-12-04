@@ -850,3 +850,30 @@ test('debrief: Rule 19 keeps a remembered overtaking, and orders before the risk
   assert.equal(rows[0].timing, 'none');
   assert.ok(!rows[0].notes.some((n) => n.includes('late by')));
 });
+
+test('debrief: stand-on notes read her action by its effect, and own speed gained is a change', () => {
+  // She is the give-way vessel coming from port, crossing ahead (CPA ~570 m); she slows to
+  // three-quarter speed, which closes the CPA to ~300 m rather than opening it.
+  const own = settled(12), V = own.speed;
+  const her = target(14, -14 * KN * 780, V * 900, 90, 14);
+  const log = runEncounter(own, [her], 1200, { riskCpa: 926 }, (time, s) => {
+    if (time === 200) her.speed = 10.5 * KN;
+    if (time === 400) s.helm = 20;
+    if (time === 410) s.helm = 0;
+  });
+  const [row] = summariseEncounters(log);
+  assert.equal(row.role, 'standon');
+  assert.ok(row.action.targetSlow >= 0.2 && row.action.cpa < row.cpa0, JSON.stringify([row.cpa0, row.action.cpa]));
+  assert.ok(!row.notes.some((n) => n.includes('keep course and speed (Rule 17(a)(i))')), row.notes.join(' | '));
+  assert.ok(row.notes.some((n) => n.includes('CPA was not opening')), row.notes.join(' | '));
+  // Speeding up from near rest is not "kept course and speed".
+  const slowOwn = settled(12);
+  slowOwn.speed = 0.2;
+  const log2 = createEncounterLog();
+  const her2 = target(15, -14 * KN * 900, 0, 90, 14);
+  trackEncounters(log2, slowOwn, [her2], 1, { riskCpa: 926 });
+  slowOwn.speed = 7;
+  trackEncounters(log2, slowOwn, [her2], 2, { riskCpa: 926 });
+  const [row2] = summariseEncounters(log2);
+  assert.ok(!row2.notes.includes('Kept course and speed as the stand-on vessel (Rule 17(a)(i)).'), row2.notes.join(' | '));
+});

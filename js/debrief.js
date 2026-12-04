@@ -111,7 +111,7 @@ function creditOrder(c, o, preRisk) {
     tcpa: Math.max(0, t.tcpa - (o.time - t.time)), cpa: t.cpa, role: t.role, relBearing: t.rel,
     rule: t.rule, situation: t.situation, targetTurn: angleDelta(c.tgtHeading0, t.tgtHeading),
     targetSlow: c.tgtSpeed0 > 0.5 * KN ? 1 - t.tgtSpeed / c.tgtSpeed0 : 0,
-    overtaking: t.overtaking, afterSight: c.sightAt != null
+    overtaking: t.overtaking, inSight: t.role !== 'radar'
   };
 }
 
@@ -138,9 +138,11 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
     let c = log.contacts.get(s.id);
     const range = distance(own, s);
     const ended = c && (c.passedAt != null || c.lost);
-    if ((!c || ended) && range > PICKUP && !log.overtaking.has(s.id)) continue;
+    const fresh = !c || ended;
+    if (fresh && range > PICKUP && !log.overtaking.has(s.id)) continue;
     const a = assessTarget(own, s, { ...ctx, overtaking: memo });
-    updateOvertaking(log, own, s, a, range, time);
+    updateOvertaking(log, own, s, a, range, time);   // the memory is kept beyond pickup range
+    if (fresh && range > PICKUP) continue;
     const risk = a.closing && a.tcpa > 0 && a.cpa < riskCpa;
     if (ended) {
       if (!risk) continue;
@@ -178,7 +180,7 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
     const slow = c.speed0 > 0.5 * KN ? 1 - Math.max(0, own.speed) / c.speed0 : 0;
     if (Math.abs(turn) > Math.abs(c.maxTurn)) c.maxTurn = turn;
     c.maxSlow = Math.max(c.maxSlow, slow);
-    c.maxGain = Math.max(c.maxGain, -slow);
+    c.maxGain = Math.max(c.maxGain, (Math.max(0, own.speed) - c.speed0) / Math.max(c.speed0, KN));
     if (!c.response && (Math.abs(turn) >= ANSWER_TURN || slow >= ANSWER_SLOW)) c.response = { time, turn, slow };
     c.minRange = Math.min(c.minRange, range);
     const clear = hullClearance(own, s);
@@ -277,8 +279,10 @@ export function summariseEncounters(log) {
           notes.push('Acted at close quarters as the stand-on vessel: Rule 17(b) requires the action that best aids avoiding collision.');
         } else if (crossingFromPort && dir < 0) {
           notes.push('Altered to port for a vessel on your port side: Rule 17(c) says avoid this if the circumstances allow.');
+        } else if ((Math.abs(action.targetTurn) >= 10 || action.targetSlow >= 0.2) && action.cpa > c.cpa0 + 0.1 * NM) {
+          notes.push('She was already acting and the CPA was opening when you acted; as the stand-on vessel keep course and speed (Rule 17(a)(i)).');
         } else if (Math.abs(action.targetTurn) >= 10 || action.targetSlow >= 0.2) {
-          notes.push('She was already altering course or speed when you acted; as the stand-on vessel keep course and speed (Rule 17(a)(i)).');
+          notes.push('She had altered course or speed but the CPA was not opening: Rule 17(a)(ii) allows you to act. If in doubt, give the Rule 34(d) signal.');
         } else {
           notes.push('You acted before she did: Rule 17(a)(ii) allows it once it is apparent she is not taking appropriate action. If in doubt, give the Rule 34(d) signal.');
         }
@@ -292,7 +296,7 @@ export function summariseEncounters(log) {
     if (closePass) notes.push(`Passed inside ${(c.riskCpa / 2 / NM).toFixed(2)} nm.`);
     if (c.lost) notes.push('Track lost before she was past and clear.');
     if (c.sightAt != null && c.role === 'radar') {
-      notes.push(graded?.afterSight ? 'She came into sight only at close quarters; your order was given in sight.'
+      notes.push(graded?.inSight ? 'She came into sight only at close quarters; your order was given in sight.'
         : 'She came into sight only at close quarters.');
     }
     if (c.unseen) notes.push('She was not a tracked contact before the collision.');
