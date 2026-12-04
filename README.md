@@ -7,6 +7,8 @@ works on GitHub Pages project paths.
 
 **Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.7.0
 
+![Night passage in the ship-handling simulation: a container ship under way at half ahead with the conning panel and radar](docs/night-passage.jpg)
+
 ## Run
 
 ```sh
