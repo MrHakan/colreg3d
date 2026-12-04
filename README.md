@@ -5,7 +5,7 @@ a two-vessel encounter explorer and a ship-handling simulation with random
 traffic. Three.js is vendored; the application makes no third-party requests and
 works on GitHub Pages project paths.
 
-**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.6.1
+**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.6.2
 
 ## Run
 
@@ -241,7 +241,9 @@ To update it, replace both `three.module.min.js` and `three.core.min.js`,
 Quiz: arrows move between answers, Enter selects/submits, `N` advances after
 submission. Catalogue: Up/Down/Home/End select configurations. Touch: one finger
 orbits; pinch zooms. Reduced-motion and high-contrast CSS preferences are
-supported; Lite FX reduces ocean geometry and renderer resolution. The ship
+supported; Lite FX reduces ocean geometry, renderer resolution and water
+shader detail (no Kelvin arms or wake normals). Wakes bend through a turn and
+an engine going astern throws wash forward along the hull. The ship
 model steps four times a second; ships and the camera are drawn between steps,
 so motion stays smooth at the display's own frame rate.
 

@@ -719,27 +719,32 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   const reflectPool = [];
   const lookDir = new THREE.Vector3();
   /* Moving hulls for the water shader's bow waves and wakes, in Three.js
-     world space (x = −east, z = north), heading in radians, speed in knots. */
+     world space (x = −east, z = north), heading in radians, speed in knots,
+     rate of turn in radians per second (+ = to starboard) and engine output
+     (−1..1, astern < 0) for curved wakes and the astern wash. */
   const wakeShips = [];
   const wakePool = [];
   function updateWaterShips() {
     if (!scene.setWaterShips || !session) return;
     let n = 0;
-    const take = (s) => {
+    const take = (s, v) => {
       const kn = s.speed / KN;
-      if (kn < 0.5 || s.status === 'moored') return;
-      const item = wakePool[n] ?? (wakePool[n] = { x: 0, z: 0, heading: 0, speed: 0, length: 0, beam: 0 });
+      const engine = s.engine ?? 0;
+      if (s.status === 'moored' || (kn < 0.5 && engine > -0.1)) return;
+      const item = wakePool[n] ?? (wakePool[n] = { x: 0, z: 0, heading: 0, speed: 0, length: 0, beam: 0, rot: 0, engine: 0 });
       const at = poseOf(s);
       item.x = -at.e;
       item.z = at.n;
       item.heading = at.heading * RAD;
-      item.speed = kn;
+      item.speed = Math.max(0, kn);
       item.length = s.spec.L;
       item.beam = s.spec.B;
+      item.rot = (v?.rot ?? 0) * RAD;
+      item.engine = engine;
       n++;
     };
-    take(session.own);
-    for (const s of session.traffic.ships) if (s.alive !== false) take(s);
+    take(session.own, session.ownVisual);
+    for (const s of session.traffic.ships) if (s.alive !== false) take(s, visuals.get(s.id));
     wakeShips.length = n;
     for (let i = 0; i < n; i++) wakeShips[i] = wakePool[i];
     scene.setWaterShips(wakeShips);
@@ -822,7 +827,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     updateTowLines();
     world?.update(session.time, {
       camera, dayMix: scene.dayMix ?? 0, fogFar: session.vis.fogFar, restricted: session.vis.restricted,
-      chop: session.sea.chop, lineOfSight, glowScale, frameDt: f.dt
+      chop: session.sea.chop, lineOfSight, glowScale, frameDt: f.dt, lite: !!scene.lite
     });
     reflectLights();
     updateWaterShips();
