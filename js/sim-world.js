@@ -136,7 +136,114 @@ function buildTerrain(THREE, scenario, { lite, urbanAt }) {
     return (h00 * (1 - fx) + h10 * fx) * (1 - fz) + (h01 * (1 - fx) + h11 * fx) * fz;
   }
 
-  return { mesh, groundAt, dispose() { geo.dispose(); mat.dispose(); } };
+  const depthAt = scenario.seabedAt ? (e, n) => scenario.seabedAt(e, n) : groundAt;
+  const seabed = seabedTexture(THREE, T, depthAt, lite ? 128 : 256);
+  return {
+    mesh, groundAt, seabed,
+    dispose() { geo.dispose(); mat.dispose(); seabed.texture.dispose(); }
+  };
+}
+
+/**
+ * Depth under the sea for the water shader (shoal colour and surf), as an
+ * 8-bit texture of (height + 30) / 40 over the scenario's terrain box in
+ * world space. Columns run along +x (x = −e), rows along +z (z = n).
+ */
+export function seabedTexture(THREE, T, groundAt, size) {
+  const data = new Uint8Array(size * size);
+  const x0 = -T.e1, x1 = -T.e0;
+  for (let j = 0; j < size; j++) {
+    const n = T.n0 + ((j + 0.5) / size) * (T.n1 - T.n0);
+    for (let i = 0; i < size; i++) {
+      const e = -(x0 + ((i + 0.5) / size) * (x1 - x0));
+      data[j * size + i] = Math.round(clamp((groundAt(e, n) + 30) / 40, 0, 1) * 255);
+    }
+  }
+  const texture = new THREE.DataTexture(data, size, size, THREE.RedFormat, THREE.UnsignedByteType);
+  texture.unpackAlignment = 1;
+  texture.magFilter = THREE.LinearFilter;
+  texture.minFilter = THREE.LinearFilter;
+  texture.needsUpdate = true;
+  return { texture, x0, z0: T.n0, x1, z1: T.n1, size, data };
+}
+
+/* ── Trees ─────────────────────────────────────────────────────────────── */
+
+/**
+ * Where the terrain colour reads as woodland, scatter stone-pine canopies
+ * and a few cypresses, so hills have a silhouette instead of a smooth
+ * green skin. Instanced: two draw calls whatever the count.
+ */
+function buildTrees(THREE, scenario, groundAt, urbanAt, rng, lite) {
+  const T = scenario.terrain;
+  if (!T) return null;
+  const want = lite ? 300 : 2400;
+  const pines = [], cypresses = [];
+  for (let tries = 0; tries < want * 8 && pines.length + cypresses.length < want; tries++) {
+    const e = T.e0 + rng() * (T.e1 - T.e0);
+    const n = T.n0 + rng() * (T.n1 - T.n0);
+    const h = groundAt(e, n);
+    if (h < 7 || h > 190) continue;
+    const k = valueNoise(e / 420, n / 420) * 0.5 + 0.5;
+    if (k < 0.42 + rng() * 0.25) continue;
+    if (urbanAt(e, n) > 0.15) continue;
+    const slope = Math.hypot(groundAt(e + 12, n) - groundAt(e - 12, n), groundAt(e, n + 12) - groundAt(e, n - 12)) / 24;
+    if (slope > 0.75) continue;
+    (rng() < 0.16 ? cypresses : pines).push([X(e), h, n, 0.7 + rng() * 0.6, rng() * Math.PI * 2]);
+  }
+  if (!pines.length && !cypresses.length) return null;
+  // Stone pine: a flat umbrella crown on a bare trunk (30 triangles).
+  const crown = new THREE.IcosahedronGeometry(1, 0);
+  crown.scale(5.5, 2.4, 5.5);
+  crown.translate(0, 9.5, 0);
+  const trunk = new THREE.CylinderGeometry(0.3, 0.45, 8.5, 5, 1, true).toNonIndexed();
+  trunk.translate(0, 4.25, 0);
+  const pine = mergeTinted(THREE, [[crown, 0x2c4a26], [trunk, 0x4a3b2c]]);
+  const spire = new THREE.ConeGeometry(1.4, 13, 6);
+  spire.translate(0, 7.5, 0);
+  const pineMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, flatShading: true });
+  const cypMat = new THREE.MeshStandardMaterial({ color: 0x223a22, roughness: 1, flatShading: true });
+  const group = new THREE.Group();
+  group.name = 'trees';
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0), c = new THREE.Color();
+  const meshes = [];
+  for (const [list, geo, mat] of [[pines, pine, pineMat], [cypresses, spire, cypMat]]) {
+    if (!list.length) continue;
+    const mesh = new THREE.InstancedMesh(geo, mat, list.length);
+    list.forEach(([x, y, z, k, rot], i) => {
+      mesh.setMatrixAt(i, m.compose(p.set(x, y - 1, z), q.setFromAxisAngle(up, rot), s.set(k, k * (0.85 + 0.3 * ((i * 0.618) % 1)), k)));
+      mesh.setColorAt(i, c.setHSL(0.27 + 0.05 * ((i * 0.37) % 1), 0.3, 0.75 + 0.25 * ((i * 0.73) % 1)));
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.computeBoundingSphere();
+    group.add(mesh);
+    meshes.push(mesh);
+  }
+  return {
+    group, count: pines.length + cypresses.length,
+    dispose() { pine.dispose(); spire.dispose(); pineMat.dispose(); cypMat.dispose(); meshes.forEach((x) => x.dispose()); }
+  };
+}
+
+/** Joins non-indexed geometries into one, each part in its own vertex colour. */
+function mergeTinted(THREE, parts) {
+  const pos = [], nor = [], col = [];
+  const c = new THREE.Color();
+  for (const [g, hex] of parts) {
+    const geo = g.index ? g.toNonIndexed() : g;
+    pos.push(...geo.attributes.position.array);
+    nor.push(...geo.attributes.normal.array);
+    c.setHex(hex);
+    for (let i = 0; i < geo.attributes.position.count; i++) col.push(c.r, c.g, c.b);
+    if (geo !== g) geo.dispose();
+    g.dispose();
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  out.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  return out;
 }
 
 /* ── Towns ─────────────────────────────────────────────────────────────── */
@@ -232,13 +339,36 @@ function buildLamps(THREE, points, size) {
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
   geo.computeBoundingSphere();
+  /* Additive points must not take the fog colour (they would glow blue in
+     fog); they fade out with distance instead, over the visibility range. */
+  const reach = { value: 1e9 };
+  // A soft round dot rather than a square, with a hot centre.
+  const S = 16, dot = new Uint8Array(S * S * 4);
+  for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) {
+    const r = Math.hypot(i + 0.5 - S / 2, j + 0.5 - S / 2) / (S / 2);
+    const a = Math.round(clamp(1 - r, 0, 1) ** 1.4 * 255);
+    dot.set([255, 255, 255, a], (j * S + i) * 4);
+  }
+  const map = new THREE.DataTexture(dot, S, S);
+  map.magFilter = THREE.LinearFilter;
+  map.minFilter = THREE.LinearFilter;
+  map.needsUpdate = true;
   const mat = new THREE.PointsMaterial({
-    size, sizeAttenuation: false, vertexColors: true, transparent: true,
-    depthWrite: false, blending: THREE.AdditiveBlending, opacity: 1
+    size: size * 1.7, sizeAttenuation: false, vertexColors: true, transparent: true, map,
+    depthWrite: false, blending: THREE.AdditiveBlending, opacity: 1, fog: false
   });
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uReach = reach;
+    shader.vertexShader = shader.vertexShader
+      .replace('void main() {', 'uniform float uReach;\nvarying float vReach;\nvoid main() {')
+      .replace('#include <project_vertex>', '#include <project_vertex>\n\tvReach = 1.0 - smoothstep(uReach * 0.45, uReach, length(mvPosition.xyz));');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('void main() {', 'varying float vReach;\nvoid main() {')
+      .replace('#include <color_fragment>', '#include <color_fragment>\n\tdiffuseColor.a *= vReach;');
+  };
   const pts = new THREE.Points(geo, mat);
   pts.frustumCulled = false;
-  return { points: pts, material: mat, dispose() { geo.dispose(); mat.dispose(); } };
+  return { points: pts, material: mat, reach, dispose() { geo.dispose(); mat.dispose(); map.dispose(); } };
 }
 
 /* ── Aids to navigation ────────────────────────────────────────────────── */
@@ -413,7 +543,7 @@ function buildHarbour(b, H, scenario, rng, lamps, beacons) {
     for (let e = 160; e < 1240; e += 14.5) {
       if (rng() < 0.18) continue;
       const tiers = 1 + Math.floor(rng() * 4);
-      for (let t = 0; t < tiers; t++) b.box(12.2, 2.55, 2.44, [X(e), 3.5 + 1.3 + t * 2.6, q + 90 + row * 9], pick(rng, boxColours));
+      for (let t = 0; t < tiers; t++) b.cargo(12.2, 2.55, 2.44, [X(e), 3.5 + 1.3 + t * 2.6, q + 90 + row * 9], pick(rng, boxColours));
     }
   }
   // Warehouses and the ferry terminal on the western quay.
@@ -464,6 +594,8 @@ export function buildWorld(THREE, scenario, { lite = false, glowTexture, materia
   const terrain = buildTerrain(THREE, scenario, { lite, urbanAt });
   if (terrain) { group.add(terrain.mesh); disposers.push(terrain); }
   const groundAt = terrain?.groundAt ?? (() => -40);
+  const trees = terrain ? buildTrees(THREE, scenario, groundAt, urbanAt, mulberry32(0x7ee5 + scenario.id.length), lite) : null;
+  if (trees) { group.add(trees.group); disposers.push(trees); }
 
   const windows = [];
   const town = buildTown(THREE, houses, rng, windows, lite);
@@ -540,8 +672,13 @@ export function buildWorld(THREE, scenario, { lite = false, glowTexture, materia
    */
   function update(t, view) {
     const night = 1 - smooth(0.25, 0.85, view.dayMix);
-    if (windowLamps) windowLamps.material.opacity = night;
-    if (streetLamps) streetLamps.material.opacity = night;
+    // Shore lights carry a little further than the fog's far plane.
+    const reach = Number.isFinite(view.fogFar) ? view.fogFar * 1.1 : 1e9;
+    for (const l of [windowLamps, streetLamps]) {
+      if (!l) continue;
+      l.material.opacity = night;
+      l.reach.value = reach;
+    }
     for (const f of floating) {
       const ph = f.phase * 1.7 + f.aid.e * 0.01;
       f.float.group.position.y = Math.sin(t * 1.1 + ph) * 0.35 * view.chop - 0.4;
@@ -572,6 +709,8 @@ export function buildWorld(THREE, scenario, { lite = false, glowTexture, materia
 
   return {
     group, groundAt, aids, beacons, houses: houses.length,
+    trees: trees?.count ?? 0,
+    seabed: terrain?.seabed ?? null,
     update,
     dispose() {
       for (const d of disposers) d.dispose();

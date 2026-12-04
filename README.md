@@ -5,7 +5,7 @@ a two-vessel encounter explorer and a ship-handling simulation with random
 traffic. Three.js is vendored; the application makes no third-party requests and
 works on GitHub Pages project paths.
 
-**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.4.0
+**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.5.0
 
 ## Run
 
@@ -56,6 +56,21 @@ lamps are built from the vessel's length and a seed, so no two ships look the
 same. Large-ship designs keep the SOLAS V/22 bridge view: container stacks and
 LNG domes stay below the sightline to the sea surface two ship lengths (at most
 500 m) ahead.
+
+The helm buttons give rudder orders: the steering gear swings the rudder at its
+slew rate (35° to 30° the other side within the SOLAS 28 s), and the conning
+display shows the order with a tick on the rudder angle indicator while the
+gear is still moving. A turning ship pivots about a point a quarter of her
+length forward of amidships when making headway (aft of it with sternway), so
+her stern swings out of the turn — mind the quay when you let go.
+
+The world is drawn for the watch, not for show: a sky with sun and moon discs,
+drifting cloud by sea state and a dusk band while day turns to night; water
+that shoals to green-blue over the banks, with surf on the beaches and white
+horses in a rough sea; pine-covered hills; ribbed and seamed container stacks;
+and, at night, every lit light and beacon laid on the water as a reflection in
+its own colour. Fog greys out the sky, hides the stars and fades shore lights
+with distance instead of tinting them.
 
 ## Architecture
 

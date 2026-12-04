@@ -262,12 +262,23 @@ export const telegraphEntry = (order) => TELEGRAPH.find((t) => t.order === order
 /** Maximum rate of turn (deg/s) at full speed and full rudder. */
 export const maxRateOfTurn = (L) => clamp(260 / L, 0.5, 8);
 
+/**
+ * Steering gear slew rate (deg/s). SOLAS II-1/29 asks for 35° one side to
+ * 30° the other in 28 s at most; big ships sit near that limit, small craft
+ * with light rudders are quicker.
+ */
+export const rudderRate = (L) => clamp(520 / L, 2.4, 6);
+
+/** Pivot point distance forward of amidships when making headway, as a fraction of L. */
+export const PIVOT_AHEAD = 0.25;
+
 export function createOwnShip(spec, start) {
   const telegraph = start.telegraph ?? 0;
   return {
     spec, e: start.e, n: start.n, heading: norm360(start.heading),
     speed: telegraphEntry(telegraph).frac * spec.maxSpeedKn * KN,
-    rot: 0, telegraph, rudder: 0, thruster: 0
+    // helm: the ordered rudder angle; null lets callers set `rudder` directly.
+    rot: 0, telegraph, rudder: 0, helm: null, thruster: 0
   };
 }
 
@@ -275,10 +286,18 @@ export function createOwnShip(spec, start) {
  * Advances own ship by dt seconds. First-order lags give big ships their
  * long acceleration, stopping and turning times; the rudder works on flow,
  * so it is weak at low speed and reversed with sternway; the bow thruster
- * only bites below about 4 knots.
+ * only bites below about 4 knots. The steering gear moves the rudder
+ * towards the helm order at its slew rate, and a turning ship pivots about
+ * a point well forward of amidships (aft of it with sternway), so her
+ * stern swings out of the turn.
  */
 export function stepOwnShip(st, dt) {
   const { L, maxSpeedKn } = st.spec;
+  if (st.helm != null) {
+    const order = clamp(st.helm, -RUDDER_MAX, RUDDER_MAX);
+    const step = rudderRate(L) * dt;
+    st.rudder += clamp(order - st.rudder, -step, step);
+  }
   const maxV = maxSpeedKn * KN;
   const target = telegraphEntry(st.telegraph).frac * maxV;
   const braking = target * st.speed < 0 || Math.abs(target) < Math.abs(st.speed);
@@ -297,11 +316,13 @@ export function stepOwnShip(st, dt) {
   const h = st.heading * RAD;
   st.e += Math.sin(h) * st.speed * dt;
   st.n += Math.cos(h) * st.speed * dt;
-  if (st.thruster) {
-    const lateral = st.thruster * 0.3 * thrusterGrip * clamp(60 / L, 0.15, 1);
-    st.e += Math.cos(h) * lateral * dt;
-    st.n -= Math.sin(h) * lateral * dt;
-  }
+  // Sway that puts the pivot point PIVOT_AHEAD·L forward (aft with sternway):
+  // positive to starboard. Fades through zero speed, where thrusters rule.
+  const way = clamp(st.speed / (2 * KN), -1, 1);
+  let lateral = -way * PIVOT_AHEAD * L * st.rot * RAD;
+  if (st.thruster) lateral += st.thruster * 0.3 * thrusterGrip * clamp(60 / L, 0.15, 1);
+  st.e += Math.cos(h) * lateral * dt;
+  st.n -= Math.sin(h) * lateral * dt;
   return st;
 }
 
@@ -666,6 +687,13 @@ export const SCENARIOS = Object.freeze({
       const port = 1 - smooth(1300, 1800, Math.abs(e));
       const portH = d < 460 ? 3 : 3 + (d - 460) * 0.06 + Math.max(0, valueNoise(e / 700, n / 700) * 40 + 15) * smooth(460, 1000, d);
       return port * portH + (1 - port) * shoreHeight(d, e, n, 0.8);
+    },
+    /** Water depth for the sea's colour: the port basin is dredged to 16 m. */
+    seabedAt(e, n) {
+      const d = n - HARBOUR.coastN(e);
+      if (d > 0) return this.heightAt(e, n);
+      const port = 1 - smooth(1300, 1800, Math.abs(e));
+      return port * Math.min(-16, d * 0.1) + (1 - port) * Math.max(-25, d * 0.1);
     },
     terrain: { e0: -9000, e1: 9000, n0: -900, n1: 7000, step: 140 },
     progress(own) {
