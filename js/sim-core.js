@@ -637,7 +637,9 @@ export function assessTarget(own, target, ctx = {}) {
       action: 'She cannot get out of your way. Pass at a safe distance and a safe speed, taking early action (Rules 6, 8 and 16).'
     };
   }
-  if (ctx.visualRange && range > ctx.visualRange) return rule19(out, verdict, ctx);
+  if (ctx.visualRange && range > ctx.visualRange) {
+    return rule19(out, verdict, ctx, ctx.overtaking?.get?.(target.id));
+  }
   // Rule 13(d): once overtaking, always overtaking until finally past and
   // clear; a later change of bearing does not turn it into a crossing.
   const overtook = ctx.overtaking?.get?.(target.id);
@@ -689,11 +691,14 @@ export function assessTarget(own, target, ctx = {}) {
  * developing close-quarters situation by radar alone takes avoiding action,
  * subject to the two prohibitions of Rule 19(d).
  */
-function rule19(out, verdict, ctx) {
+function rule19(out, verdict, ctx, overtook = null) {
   const rel = out.relBearing;
   const forward = rel < 90 || rel > 270;
-  const beingOvertaken = verdict.rule.startsWith('Rule 13') && verdict.targetRole === 'giveway' && verdict.ownRole === 'standon';
-  const overtakingHer = verdict.rule.startsWith('Rule 13') && verdict.ownRole === 'giveway';
+  // An overtaking remembered from before (Rule 13(d)) holds as well as one seen now.
+  const beingOvertaken = overtook === 'target' || (overtook !== 'own' && verdict.rule.startsWith('Rule 13')
+    && verdict.targetRole === 'giveway' && verdict.ownRole === 'standon');
+  const overtakingHer = overtook === 'own' || (overtook !== 'target' && verdict.rule.startsWith('Rule 13')
+    && verdict.ownRole === 'giveway');
   const close = verdict.closing && verdict.tcpa > 0 && verdict.cpa < (ctx.riskCpa ?? 926);
   let action;
   if (forward && !overtakingHer) {

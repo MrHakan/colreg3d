@@ -814,4 +814,39 @@ test('debrief: a collision is recorded on her card with no clearance', () => {
   const rows = summariseEncounters(log);
   assert.equal(rows.length, 2);
   assert.ok(rows.every((r) => r.outcome === 'collision' && r.clearance === 0));
+  assert.ok(rows.find((r) => r.id === 10).unseen);
+  // An order given since the last update still reaches the card at impact.
+  const own2 = settled(12);
+  const other2 = target(11, 14 * KN * 600, own2.speed * 600, 270, 14);
+  const log2 = runEncounter(own2, [other2], 300, { riskCpa: 926 });
+  own2.helm = 20;
+  noteOrders(log2, own2, 300.25);
+  recordCollision(log2, own2, other2, 300.5, { riskCpa: 926 });
+  const [hit] = summariseEncounters(log2);
+  assert.equal(hit.action?.text, 'Starboard 20°');
+  assert.ok(!hit.notes.some((n) => n.startsWith('No helm or engine order')));
+});
+
+test('debrief: Rule 19 keeps a remembered overtaking, and orders before the risk are not graded', () => {
+  const own = settled(12);
+  const abeam = target(12, 600, 100, 0, 6);
+  const memo = { get: (id) => (id === 12 ? 'own' : undefined) };
+  const a = assessTarget(own, abeam, { visualRange: 100, overtaking: memo });
+  assert.equal(a.rule, 'Rule 19');
+  assert.equal(a.overtaking, 'own');
+  assert.equal(assessTarget(own, abeam, { visualRange: 100 }).overtaking, null);
+  // A turn shortly before she is picked up as a risk is reported, not graded as late or early.
+  const own2 = settled(12), V = own2.speed;
+  const far = target(13, 14 * KN * 1600, V * 1600, 270, 14);
+  let picked = null;
+  const log = runEncounter(own2, [far], 600, { riskCpa: 926 }, (time, s) => {
+    if (picked == null && distance(s, far) < 6 * NM + 150) picked = time;   // ~15 s before pickup
+    if (picked != null && time === picked) s.helm = 5;
+    if (picked != null && time === picked + 1) s.helm = 0;
+  });
+  const rows = summariseEncounters(log);
+  assert.ok(picked != null && rows[0].firstRisk - picked > 1, JSON.stringify([picked, rows[0].firstRisk]));
+  assert.equal(rows[0].action.preRisk, true);
+  assert.equal(rows[0].timing, 'none');
+  assert.ok(!rows[0].notes.some((n) => n.includes('late by')));
 });

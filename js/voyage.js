@@ -1357,7 +1357,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
         row.append(el('dt', null, k), el('dd', null, val));
         facts.append(row);
       };
-      fact('Risk seen', `${formatClock(r.firstRisk)} · CPA ${fmtNm(r.cpa0)} nm in ${minutes(r.tcpa0)}`);
+      fact('Risk seen', r.unseen ? 'not tracked before the impact'
+        : `${formatClock(r.firstRisk)} · CPA ${fmtNm(r.cpa0)} nm${Number.isFinite(r.tcpa0) && r.tcpa0 > 0 ? ` in ${minutes(r.tcpa0)}` : ''}`);
       const a = r.action;
       fact(a?.preRisk ? 'Order before risk' : 'Your order', a
         ? `${formatClock(a.time)} · ${a.text}${a.more ? ` (+${a.more} more)` : ''} · ${minutes(a.tcpa)} before CPA`

@@ -86,7 +86,8 @@ function newContact(s, a, own, time, ctx, riskCpa) {
     id: s.id, name: s.spec.name, firstRisk: time, narrow: !!ctx.narrow, riskCpa,
     rule: a.rule, situation: a.situation, role: roleOf(a), relBearing: a.relBearing,
     cpa0: a.cpa, tcpa0: a.tcpa, heading0: own.heading, speed0: Math.max(0, own.speed), tgtHeading0: s.heading,
-    track: null, action: null, orders: 0, response: null, maxTurn: 0, maxSlow: 0, sightAt: null,
+    tgtSpeed0: Math.max(0, s.speed ?? 0), track: null, action: null, orders: 0, response: null,
+    maxTurn: 0, maxSlow: 0, maxGain: 0, sightAt: null, unseen: false,
     minRange: Infinity, minClear: Infinity, minClearAt: time, openSince: null, passedAt: null,
     lost: false, collided: false
   };
@@ -95,7 +96,8 @@ function newContact(s, a, own, time, ctx, riskCpa) {
 function sample(a, s, time) {
   return {
     time, cpa: a.cpa, tcpa: a.tcpa, rel: a.relBearing, role: roleOf(a), rule: a.rule, situation: a.situation,
-    tgtHeading: s.heading, overtaking: a.rule === 'Rule 19' ? a.overtaking ?? null : null
+    tgtHeading: s.heading, tgtSpeed: Math.max(0, s.speed ?? 0),
+    overtaking: a.rule === 'Rule 19' ? a.overtaking ?? null : null
   };
 }
 
@@ -108,8 +110,17 @@ function creditOrder(c, o, preRisk) {
     index: o.index, time: o.time, kind: o.kind, value: o.value, preRisk,
     tcpa: Math.max(0, t.tcpa - (o.time - t.time)), cpa: t.cpa, role: t.role, relBearing: t.rel,
     rule: t.rule, situation: t.situation, targetTurn: angleDelta(c.tgtHeading0, t.tgtHeading),
-    overtaking: t.overtaking
+    targetSlow: c.tgtSpeed0 > 0.5 * KN ? 1 - t.tgtSpeed / c.tgtSpeed0 : 0,
+    overtaking: t.overtaking, afterSight: c.sightAt != null
   };
+}
+
+/* Orders since the last update go to the contacts that were open before them. */
+function flushOrders(log) {
+  for (; log.cursor < log.orders.length; log.cursor++) {
+    const o = log.orders[log.cursor];
+    for (const c of log.contacts.values()) if (c.passedAt == null && !c.lost && !c.collided) creditOrder(c, o, false);
+  }
 }
 
 /**
@@ -118,11 +129,7 @@ function creditOrder(c, o, preRisk) {
  */
 export function trackEncounters(log, own, ships, time, ctx = {}) {
   const riskCpa = ctx.riskCpa ?? 926;
-  // Orders since the last call go to the contacts that were open before them.
-  for (; log.cursor < log.orders.length; log.cursor++) {
-    const o = log.orders[log.cursor];
-    for (const c of log.contacts.values()) if (c.passedAt == null && !c.lost && !c.collided) creditOrder(c, o, false);
-  }
+  flushOrders(log);
   const memo = overtakingView(log);
   const seen = new Set();
   for (const s of ships) {
@@ -130,11 +137,12 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
     seen.add(s.id);
     let c = log.contacts.get(s.id);
     const range = distance(own, s);
-    if (!c && range > PICKUP && !log.overtaking.has(s.id)) continue;
+    const ended = c && (c.passedAt != null || c.lost);
+    if ((!c || ended) && range > PICKUP && !log.overtaking.has(s.id)) continue;
     const a = assessTarget(own, s, { ...ctx, overtaking: memo });
     updateOvertaking(log, own, s, a, range, time);
     const risk = a.closing && a.tcpa > 0 && a.cpa < riskCpa;
-    if (c && (c.passedAt != null || c.lost)) {
+    if (ended) {
       if (!risk) continue;
       c = null;   // closing into risk again after passing: a new encounter
     }
@@ -170,6 +178,7 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
     const slow = c.speed0 > 0.5 * KN ? 1 - Math.max(0, own.speed) / c.speed0 : 0;
     if (Math.abs(turn) > Math.abs(c.maxTurn)) c.maxTurn = turn;
     c.maxSlow = Math.max(c.maxSlow, slow);
+    c.maxGain = Math.max(c.maxGain, -slow);
     if (!c.response && (Math.abs(turn) >= ANSWER_TURN || slow >= ANSWER_SLOW)) c.response = { time, turn, slow };
     c.minRange = Math.min(c.minRange, range);
     const clear = hullClearance(own, s);
@@ -189,11 +198,13 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
 
 /** A collision ends the voyage: record it on her card, opening one if she had none. */
 export function recordCollision(log, own, other, time, ctx = {}) {
+  flushOrders(log);   // an order given since the last update still counts
   let c = log.contacts.get(other.id);
   if (!c || c.passedAt != null || c.lost) {
     const a = assessTarget(own, other, { ...ctx, overtaking: overtakingView(log) });
     c = newContact(other, a, own, time, ctx, ctx.riskCpa ?? 926);
     c.track = sample(a, other, time);
+    c.unseen = true;   // never a contact before the impact
     log.contacts.set(other.id, c);
     log.list.push(c);
   }
@@ -229,11 +240,16 @@ export function summariseEncounters(log) {
     // Turn direction of the order: the helm order itself, else the ship's swing.
     const dir = action?.kind === 'helm' && action.value !== 0 ? Math.sign(action.value)
       : c.response ? Math.sign(c.response.turn) : 0;
-    const role = action ? action.role : c.role;
+    // The card is graded in the phase the order was given in (radar only, or in sight).
+    const graded = action && !action.preRisk ? action : null;
+    const role = graded ? graded.role : c.role;
+    const rule = graded ? graded.rule : c.rule, situation = graded ? graded.situation : c.situation;
     const substantial = Math.abs(c.maxTurn) >= g.apparentTurn || c.maxSlow >= g.apparentSlow;
-    const quiet = Math.abs(c.maxTurn) < 5 && c.maxSlow < 0.1;
+    const quiet = Math.abs(c.maxTurn) < 5 && c.maxSlow < 0.1 && c.maxGain < 0.1;
     let timing = 'none';
-    if (role === 'radar') {
+    if (action?.preRisk || c.unseen) {
+      // Nothing to grade: the order came before the risk, or she was never a contact.
+    } else if (role === 'radar') {
       if (!action) {
         if (c.cpa0 < c.riskCpa / 2) notes.push('Radar only and no avoiding action: Rule 19(d) asks for action in ample time when a close-quarters situation is developing.');
       } else {
@@ -253,17 +269,18 @@ export function summariseEncounters(log) {
     } else if (role === 'standon') {
       if (!action) {
         notes.push(quiet ? 'Kept course and speed as the stand-on vessel (Rule 17(a)(i)).'
-          : 'No order given, though her heading or speed still changed (set, wind or swing).');
+          : 'No order given, though your heading or speed still changed (set, wind or swing).');
       } else {
         const crossingFromPort = /^Crossing/.test(action.situation ?? '') && action.relBearing > 180;
-        if (crossingFromPort && dir < 0) {
-          notes.push('Altered to port for a vessel on your port side: Rule 17(c) says avoid this if the circumstances allow.');
-        } else if (action.tcpa < 120) {
+        const closeQuarters = action.tcpa < 120 && action.cpa < c.riskCpa / 2;
+        if (closeQuarters) {
           notes.push('Acted at close quarters as the stand-on vessel: Rule 17(b) requires the action that best aids avoiding collision.');
-        } else if (Math.abs(action.targetTurn) >= 10) {
-          notes.push('She was already altering when you acted; as the stand-on vessel keep course and speed (Rule 17(a)(i)).');
+        } else if (crossingFromPort && dir < 0) {
+          notes.push('Altered to port for a vessel on your port side: Rule 17(c) says avoid this if the circumstances allow.');
+        } else if (Math.abs(action.targetTurn) >= 10 || action.targetSlow >= 0.2) {
+          notes.push('She was already altering course or speed when you acted; as the stand-on vessel keep course and speed (Rule 17(a)(i)).');
         } else {
-          notes.push('You acted before she did: Rule 17(a)(ii) allows it once it is apparent she is not taking appropriate action (sound Rule 34(d) first).');
+          notes.push('You acted before she did: Rule 17(a)(ii) allows it once it is apparent she is not taking appropriate action. If in doubt, give the Rule 34(d) signal.');
         }
       }
     }
@@ -274,9 +291,13 @@ export function summariseEncounters(log) {
     const closePass = !c.collided && passing != null && passing < c.riskCpa / 2;
     if (closePass) notes.push(`Passed inside ${(c.riskCpa / 2 / NM).toFixed(2)} nm.`);
     if (c.lost) notes.push('Track lost before she was past and clear.');
-    if (c.sightAt != null && c.role === 'radar') notes.push('She came into sight only at close quarters.');
+    if (c.sightAt != null && c.role === 'radar') {
+      notes.push(graded?.afterSight ? 'She came into sight only at close quarters; your order was given in sight.'
+        : 'She came into sight only at close quarters.');
+    }
+    if (c.unseen) notes.push('She was not a tracked contact before the collision.');
     return {
-      id: c.id, name: c.name, rule: c.rule, situation: c.situation, role: c.role, sightAt: c.sightAt,
+      id: c.id, name: c.name, rule, situation, role, sightAt: c.sightAt, unseen: c.unseen,
       firstRisk: c.firstRisk, cpa0: c.cpa0, tcpa0: c.tcpa0,
       action, timing, response: c.response ? { ...c.response, after: action ? c.response.time - action.time : null } : null,
       turned: Math.round(c.maxTurn), slowed: Math.round(c.maxSlow * 100), substantial,
