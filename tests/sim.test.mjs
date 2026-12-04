@@ -658,7 +658,7 @@ function runEncounter(own, targets, seconds, ctx, orders = () => {}) {
   const log = createEncounterLog();
   let time = 0, clock = 0;
   for (let i = 0; i < seconds * 4; i++) {
-    orders(time, own);
+    orders(time, own, log);
     noteOrders(log, own, time);
     stepOwnShip(own, 0.25);
     for (const t of targets) {
@@ -890,6 +890,20 @@ test('debrief: stand-on notes read her action by its effect, and own speed gaine
   }));
   assert.ok(row4.action.cpa === row4.action.cpaPeak && row4.action.cpa < 1000 && row4.action.cpa > 700, JSON.stringify(row4.action));
   assert.ok(!row4.notes.some((n) => n.includes('keep course and speed (Rule 17(a)(i))')), row4.notes.join(' | '));
+  // She turns 14° and then holds: a steady, wide CPA reads as opening despite roundoff
+  // (modelled by a peak a nanometre above the CPA at the order).
+  const own5 = settled(12);
+  const her5 = target(18, -14 * KN * 900, own5.speed * 900, 90, 14);
+  const [row5] = summariseEncounters(runEncounter(own5, [her5], 500, { riskCpa: 926 }, (time, s, log) => {
+    if (time === 60) her5.heading = 104;
+    if (time === 100) {
+      const c = log.contacts.get(18);
+      c.cpaLog.push([time - 0.5, c.track.cpa + 1e-9]);
+      s.helm = 20;
+    }
+    if (time === 110) s.helm = 0;
+  }));
+  assert.ok(row5.notes.some((n) => n.includes('CPA was opening')), JSON.stringify([row5.action.cpa - row5.action.cpaPeak, row5.notes]));
   // Speeding up from near rest is not "kept course and speed".
   const slowOwn = settled(12);
   slowOwn.speed = 0.2;
