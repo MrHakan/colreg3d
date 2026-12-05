@@ -1,0 +1,68 @@
+Third-party notices
+===================
+
+colreg3d is licensed under the GNU General Public License, version 3 (see
+LICENSE). It includes or adapts the following material under its own terms.
+
+
+1. Three.js
+-----------
+
+vendor/three/ holds Three.js 0.185.1, unmodified, under the MIT license. Its
+copyright and permission notice are in vendor/three/LICENSE.
+
+
+2. captv89/autonomous-vessel-navigation
+---------------------------------------
+
+https://github.com/captv89/autonomous-vessel-navigation
+
+Adapted into this project:
+
+- js/imazu.js: the 22 Imazu encounter cases, cross-checked against the
+  transcription in docs/IMAZU.md, benchmarks/imazu.yaml and
+  src/sim/scenarios.py (the numbers themselves are from the paper in
+  section 3);
+- js/domain.js: the four-quadrant ship domain and its v2 default multipliers
+  (fore 1.5, aft 0.5, starboard 1.2, port 0.8), from src/sim/ship_domain.py;
+- js/debrief.js: the structure and weights of the per-encounter score, from
+  src/evaluation/colregs.py.
+
+MIT License
+
+Copyright (c) 2026 Vishnu Ravendranathan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+3. Imazu problem data
+---------------------
+
+The case coordinates in js/imazu.js are those of Table 4 in:
+
+  Sawada, R., Sato, K. and Majima, T. (2021). Automatic ship collision
+  avoidance using deep reinforcement learning with LSTM in continuous action
+  spaces. Journal of Marine Science and Technology 26, 509–524.
+  https://doi.org/10.1007/s00773-020-00755-0
+
+published open access under the Creative Commons Attribution 4.0
+International License (https://creativecommons.org/licenses/by/4.0/). The
+encounter situations are from H. Imazu (1987), Research on collision
+avoidance manoeuvre, PhD thesis, The University of Tokyo (in Japanese).
+The table is used as printed; only the frame is restated (see js/imazu.js).

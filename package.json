@@ -2,6 +2,7 @@
   "name": "colreg3d",
   "version": "1.8.0",
   "private": true,
+  "license": "GPL-3.0-only",
   "type": "module",
   "description": "Offline COLREG lights, shapes, encounter trainer and ship-handling simulation",
   "engines": {
