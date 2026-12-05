@@ -738,7 +738,7 @@ export const STRAIT = Object.freeze({
 const straitLand = (e, n) => Math.abs(e - STRAIT.centre(n)) - STRAIT.halfWidth(n);
 
 /** Hills that rise from a beach; d is distance inland from the shoreline. */
-function shoreHeight(d, e, n, relief = 1) {
+export function shoreHeight(d, e, n, relief = 1) {
   if (d <= 0) return Math.max(-40, d * 0.08);
   const ridge = 1.5 * smooth(0, 30, d) + Math.max(0, d - 30) * 0.07;
   const hills = valueNoise(e / 900, n / 900) * 55 + valueNoise(e / 260, n / 260) * 12;
@@ -774,7 +774,7 @@ export function harbourDepth(e, n) {
 
 const ISLET = Object.freeze({ e: 2600, n: 7400, r: 230 });
 
-const densityCount = (density, [lo, mid, hi]) => ({ light: lo, moderate: mid, heavy: hi }[density] ?? mid);
+export const densityCount = (density, [lo, mid, hi]) => ({ light: lo, moderate: mid, heavy: hi }[density] ?? mid);
 
 /** Route through a lane at fraction k of the half-width (positive = east). */
 function straitLane(k, n0, n1, step = 450) {
@@ -788,7 +788,7 @@ function straitLane(k, n0, n1, step = 450) {
  * A waypoint index whose distance from own ship lies in [min, max]: the
  * first such point along the route (`first`) or a random one.
  */
-function pointInWindow(route, own, min, max, rng = null) {
+export function pointInWindow(route, own, min, max, rng = null) {
   const ok = [];
   for (let i = 0; i < route.length - 1; i++) {
     const d = Math.hypot(route[i][0] - own.e, route[i][1] - own.n);
@@ -798,7 +798,7 @@ function pointInWindow(route, own, min, max, rng = null) {
 }
 
 /** Anchors a ship at the first sampled position clear of other traffic. */
-function anchorClear(ctx, add, sample) {
+export function anchorClear(ctx, add, sample) {
   const { rng } = ctx;
   for (let tries = 0; tries < 16; tries++) {
     const [e, n, heading] = sample();
@@ -811,11 +811,11 @@ function anchorClear(ctx, add, sample) {
 }
 
 /** True when no traffic vessel lies within r metres of (e, n). */
-function clearOf(ctx, e, n, r) {
+export function clearOf(ctx, e, n, r) {
   return !ctx.ships.some((s) => Math.hypot(s.e - e, s.n - n) < r + s.spec.L / 2);
 }
 
-const COMMERCIAL = [['container', 26], ['tanker', 18], ['bulk', 20], ['lng', 5], ['coaster', 16], ['cruise', 5], ['ferry', 4], ['tow', 6]];
+export const COMMERCIAL = [['container', 26], ['tanker', 18], ['bulk', 20], ['lng', 5], ['coaster', 16], ['cruise', 5], ['ferry', 4], ['tow', 6]];
 
 export const SCENARIOS = Object.freeze({
   strait: {
@@ -1243,7 +1243,7 @@ export const SCENARIO_IDS = Object.freeze(Object.keys(SCENARIOS));
 /* ── Traffic ───────────────────────────────────────────────────────────── */
 
 /** A traffic vessel in navigation coordinates. */
-function entity(type, rng, o = {}) {
+export function entity(type, rng, o = {}) {
   const spec = o.spec ?? makeShipSpec(type, rng, { L: o.L });
   const t = SHIP_TYPES[type];
   const speedKn = o.speedKn ?? between(rng, t.speed[0], t.speed[1]);
@@ -1262,7 +1262,7 @@ function entity(type, rng, o = {}) {
 }
 
 /** Puts a route-following vessel at waypoint index i, heading for i + 1. */
-function setAt(s, i) {
+export function setAt(s, i) {
   const r = s.route;
   const a = r[Math.min(i, r.length - 2)];
   const b = r[Math.min(i + 1, r.length - 1)];
@@ -1271,7 +1271,7 @@ function setAt(s, i) {
 }
 
 /** Puts a vessel a fraction of the way along its route's first leg set. */
-function placeAlong(s, fraction) {
+export function placeAlong(s, fraction) {
   const r = s.route;
   const legs = r.length - (s.loop === 'loop' ? 0 : 1);
   const x = clamp(fraction, 0, 0.999) * legs;
@@ -1284,7 +1284,7 @@ function placeAlong(s, fraction) {
 }
 
 /** A tug with a barge on a hawser, sharing one route. */
-function spawnTow(ctx, add, route, index, routeKey, speedKn) {
+export function spawnTow(ctx, add, route, index, routeKey, speedKn) {
   const { rng } = ctx;
   const tug = add(entity('tug', rng, { status: 'towing', mode: 'route', loop: 'once', route, routeKey, speedKn: speedKn ?? between(rng, 6, 8) }));
   setAt(tug, index);
