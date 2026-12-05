@@ -1001,19 +1001,33 @@ test('Imazu drill: the situations, and targets that hold course and speed', () =
   assert.ok(hit > 1500 && hit < 1800, `collision at ${hit} s`);
   assert.equal(scenario.done(own), false);
 
-  // Clear of own ship, the targets of each case still never meet one another.
+  // Clear of own ship, every target of every case holds course and speed, through the others
+  // if need be as in the paper, and is at the meeting point when own ship would have been.
+  const drillSpeed = telegraphEntry(imazuTelegraph(spec)).frac * spec.maxSpeedKn * KN;
   for (let n = 1; n <= IMAZU_CASE_COUNT; n++) {
+    const { meetIn } = imazuLayout(n, drillSpeed);
+    // Own ship stopped 1.8 nm from the meeting point, off every target's track and near enough
+    // that none is dropped as past and opening before she gets there.
     const away = createOwnShip(spec, scenario.start(spec));
-    away.speed = 0; away.telegraph = 0; away.e -= 4000;
+    away.speed = 0; away.telegraph = 0; away.e = -3000; away.n = -1300;
     const tr = createTraffic(scenario, { seed: n, own: away, drillCase: n });
-    for (let t = 0; t < 2400; t += 0.5) {
+    const start = tr.ships.map((s) => ({ heading: s.heading, speed: s.speed, closest: Infinity, at: null }));
+    for (let t = 0.5; t <= 2400; t += 0.5) {
       tr.step(0.5, away);
-      const s = tr.ships;
-      for (let i = 0; i < s.length; i++) for (let j = i + 1; j < s.length; j++) {
-        assert.equal(shipsCollide(s[i], s[j]), false, `case ${n}: ${s[i].spec.name} and ${s[j].spec.name} at ${t} s`);
-      }
+      tr.ships.forEach((s, i) => {
+        assert.ok(Math.abs(s.heading - start[i].heading) < 1e-9 && Math.abs(s.speed - start[i].speed) < 1e-9, `case ${n}: ship ${i + 1} held on at ${t} s`);
+        const d = Math.hypot(s.e, s.n);
+        if (d < start[i].closest) Object.assign(start[i], { closest: d, at: t });
+      });
     }
+    start.forEach((s, i) => {
+      assert.ok(s.closest < 5, `case ${n}: ship ${i + 1} passes ${s.closest.toFixed(1)} m from the meeting point`);
+      assert.ok(Math.abs(s.at - meetIn) <= 1, `case ${n}: ship ${i + 1} there at ${s.at} s, own ship at ${meetIn.toFixed(0)} s`);
+    });
   }
+  // Arrival is at the waypoint, not anywhere on its latitude.
+  assert.equal(scenario.done({ e: 2 * NM, n: 6 * NM }), false);
+  assert.equal(scenario.done({ e: 0.2 * NM, n: 5.7 * NM }), true);
   // The drill case is a stored preference like the rest.
   assert.equal(sanitiseVoyagePrefs({ scenario: 'imazu', drill: 17 }).drill, 17);
   assert.equal(sanitiseVoyagePrefs({ scenario: 'imazu', drill: 23 }).drill, VOYAGE_DEFAULTS.drill);
@@ -1044,6 +1058,14 @@ test('ship domain: four quarter-ellipses, scaled by ship and by narrow water', (
   assert.ok(sd('container', false) > sd('coaster', false) && sd('coaster', false) >= sd('tug', false));
   for (const type of Object.keys(OWN_SHIPS)) assert.ok(sd(type, true) < sd(type, false) / 2, `${type}: narrow`);
   assert.equal(safeDistance({ L: 32 }, { fixed: IMAZU_SAFE }), 0.5 * NM);
+  // Leaving the harbour it eases out to open water instead of jumping at the limit.
+  const container = makeShipSpec('container', mulberry32(1), { L: OWN_SHIPS.container.L });
+  const harbour = SCENARIOS.harbour;
+  const at = (n) => safeDistance(container, { narrow: harbour.narrowness(0, n) });
+  assert.equal(at(-3000), sd('container', true));
+  assert.ok(Math.abs(at(-3299) - at(-3301)) < 2, 'no step at the harbour limit');
+  assert.ok(at(-3600) > at(-3300) && at(-3600) < sd('container', false), 'still easing at the fairway buoy');
+  assert.equal(at(-5000), sd('container', false));
 });
 
 /** Imazu drill with debrief, own ship driven by `orders(time, own)`. */
@@ -1053,7 +1075,7 @@ function drill(caseNo, orders = () => {}, { seconds = 2600, visualRange = 0 } = 
   const own = createOwnShip(spec, scenario.start(spec));
   const traffic = createTraffic(scenario, { seed: 2, own, drillCase: caseNo });
   const log = createEncounterLog();
-  const ctx = { riskCpa: 926, safeDistance: scenario.safeDistance, visualRange };
+  const ctx = { riskCpa: 926, safeDistance: scenario.safeDistance, pickup: scenario.pickup, visualRange };
   let time = 0, clock = 0, hit = null;
   for (let i = 0; i < seconds * 4 && !hit; i++) {
     orders(time, own);
@@ -1141,4 +1163,45 @@ test('debrief score: head-on, stand-on, overtaking and restricted visibility (Im
   const summary = scoreSummary([starboard, port, fog]);
   assert.equal(summary.count, 3);
   assert.equal(summary.lowest, Math.min(starboard.score.total, port.score.total, fog.score.total));
+});
+
+test('debrief score: early action seen from the start, the swing each way, a small wrong turn on radar, drift as stand-on', () => {
+  // The drill's head-on target starts 12 nm off: a turn at five minutes still makes a card.
+  const early = drill(1, alter(300, 1, 30)).rows;
+  assert.equal(early.length, 1);
+  assert.equal(early[0].score.basis, 'headon');
+  assert.equal(early[0].score.total, 100);
+
+  // Head-on: 11° to starboard, then 40° to port. The starboard turn does not earn the port swing.
+  const back = drill(1, (time, s) => {
+    if (time === 900) s.helm = 20;
+    if (s.helm === 20 && s.heading > 11 && s.heading < 180) s.helm = 0;
+    if (time === 1000) s.helm = -20;
+    if (s.helm === -20 && s.heading < 331 && s.heading > 180) s.helm = 0;
+  }).rows[0];
+  assert.equal(part(back, 'alteration'), 0);
+  assert.ok(back.notes.some((n) => n.includes('Rule 14(a)')));
+
+  // Crossing: a turn to port is marked down by this exercise's guide, not as a Rule 15 requirement.
+  const crossingPort = drill(2, alter(600, -1, 310)).rows[0];
+  assert.equal(part(crossingPort, 'alteration'), 0);
+  assert.ok(crossingPort.notes.some((n) => n.includes('Rule 15 names no side') && n.includes('this exercise looks for a turn to starboard')));
+
+  // Fog: a short port order for a target ahead, too small to count as an alteration, is still the wrong way.
+  const nudge = drill(2, (time, s) => {
+    if (time === 600) s.helm = -10;
+    if (time === 610) s.helm = 0;
+  }, { visualRange: 560 }).rows[0];
+  assert.equal(nudge.score.basis, 'radar');
+  assert.ok(nudge.notes.some((n) => n.includes('Rule 19(d)(i)')));
+  assert.equal(part(nudge, 'avoid'), 0);
+
+  // Stand-on with no order: a swing she did not check is not holding course.
+  const drift = drill(4, (time, s) => { if (time === 300) s.heading = 15; }).rows[0];
+  assert.equal(drift.score.basis, 'standon');
+  assert.equal(drift.action, null);
+  assert.equal(part(drift, 'held'), 0.5);
+  assert.ok(drift.notes.some((n) => n.includes("more than holding course and speed by this exercise's guide")), drift.notes.join(' | '));
+  const steady = drill(4, () => {}, { seconds: 1200 }).rows[0];
+  assert.equal(part(steady, 'held'), 1);
 });

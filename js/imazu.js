@@ -33,6 +33,8 @@ export const IMAZU_SOURCE = Object.freeze({
 export const IMAZU_RUN = 6;
 /** The paper's safe passing distance for ships up to about 300 m (m). */
 export const IMAZU_SAFE = 0.5 * NM;
+/** Own ship has arrived within this of the waypoint (m): this exercise's guide. */
+export const IMAZU_ARRIVE = 0.5 * NM;
 
 /**
  * Table 4 as printed: per case, each target's [X, Y, ψ] with X north and

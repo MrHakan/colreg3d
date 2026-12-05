@@ -45,7 +45,9 @@ export const GUIDES = Object.freeze({
   /** This many small alterations before a real one is nibbling. */
   nibbles: 2,
   /** A stand-on vessel's passage counts as safe while she stays this far out in the domain. */
-  standOnSafe: 0.8
+  standOnSafe: 0.8,
+  /** A stand-on vessel with no order still holds on while her speed changes by less than this fraction. */
+  heldSpeed: 0.2
 });
 
 /** Score weights by role: this exercise's guides, after the captv89 rubric. */
@@ -144,7 +146,7 @@ function newContact(s, a, own, time, ctx, riskCpa) {
     rule: a.rule, situation: a.situation, role: roleOf(a), relBearing: a.relBearing,
     cpa0: a.cpa, tcpa0: a.tcpa, heading0: own.heading, speed0: Math.max(0, own.speed), tgtHeading0: s.heading,
     tgtSpeed0: Math.max(0, s.speed ?? 0), cpaLog: [], track: null, action: null, orders: 0, response: null,
-    maxTurn: 0, maxSlow: 0, maxGain: 0, sightAt: null, unseen: false,
+    maxTurn: 0, maxStbd: 0, maxPort: 0, maxSlow: 0, maxGain: 0, sightAt: null, unseen: false,
     minRange: Infinity, minClear: Infinity, minClearAt: time, openSince: null, passedAt: null,
     lost: false, collided: false, firstTurn: null, minDomain: Infinity, domainAt: null
   };
@@ -204,6 +206,7 @@ function flushOrders(log) {
  */
 export function trackEncounters(log, own, ships, time, ctx = {}) {
   const riskCpa = ctx.riskCpa ?? 926;
+  const pickup = ctx.pickup ?? PICKUP;   // the drill sees her targets from the start
   const safe = ctx.safeDistance ?? safeDistance(own.spec, { narrow: !!ctx.narrow });
   flushOrders(log);
   noteTurns(log, own, time);
@@ -216,10 +219,10 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
     const range = distance(own, s);
     const ended = c && (c.passedAt != null || c.lost);
     const fresh = !c || ended;
-    if (fresh && range > PICKUP && !log.overtaking.has(s.id)) continue;
+    if (fresh && range > pickup && !log.overtaking.has(s.id)) continue;
     const a = assessTarget(own, s, { ...ctx, overtaking: memo });
     updateOvertaking(log, own, s, a, range, time);   // the memory is kept beyond pickup range
-    if (fresh && range > PICKUP) continue;
+    if (fresh && range > pickup) continue;
     const risk = a.closing && a.tcpa > 0 && a.cpa < riskCpa;
     if (ended) {
       if (!risk) continue;
@@ -260,6 +263,8 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
     const turn = angleDelta(c.heading0, own.heading);   // + = to starboard
     const slow = c.speed0 > 0.5 * KN ? 1 - Math.max(0, own.speed) / c.speed0 : 0;
     if (Math.abs(turn) > Math.abs(c.maxTurn)) c.maxTurn = turn;
+    c.maxStbd = Math.max(c.maxStbd, turn);
+    c.maxPort = Math.max(c.maxPort, -turn);
     c.maxSlow = Math.max(c.maxSlow, slow);
     c.maxGain = Math.max(c.maxGain, (Math.max(0, own.speed) - c.speed0) / Math.max(c.speed0, KN));
     if (!c.response && (Math.abs(turn) >= ANSWER_TURN || slow >= ANSWER_SLOW)) c.response = { time, turn, slow, tcpa: left };
@@ -356,7 +361,6 @@ function scoreCard(c, k, log) {
   const big = turns.findIndex((t) => Math.abs(t.delta) >= g.minTurn);
   const nibbles = (big < 0 ? turns : turns.slice(0, big)).length;
   const nibbling = nibbles >= g.nibbles;
-  const ft = c.firstTurn;
   const parts = {};
   if ('early' in weights) {
     // When the ship answered: by the order if she answered it within three minutes, else by the answer.
@@ -365,20 +369,19 @@ function scoreCard(c, k, log) {
     parts.early = left == null ? 0 : left >= early ? 1 : left >= late ? 0.5 : 0;
   }
   if ('alteration' in weights) {
-    let v = 0;
-    // Rules 14 and 15 want starboard; keeping out of the way under Rule 18 may go either side.
+    // Rule 14 wants starboard, and so does this exercise in a Rule 15 crossing; keeping out of the
+    // way under Rules 13 and 18 may go either side. Graded on how far she swung from her heading at
+    // the risk on each side, so a turn one way cannot be credited with a larger swing the other way.
     const starboardOnly = /^Rule 1[45]/.test(k.rule);
-    if (ft) v = ft.dir > 0 || !starboardOnly ? (Math.abs(c.maxTurn) >= g.apparentTurn ? 1 : 0.5) : 0;
-    else if (basis === 'giveway') v = c.maxSlow >= g.apparentSlow ? 1 : c.maxSlow >= ANSWER_SLOW ? 0.5 : 0;
+    const swing = starboardOnly ? (c.maxPort >= g.minTurn ? 0 : c.maxStbd) : Math.max(c.maxStbd, c.maxPort);
+    let v = swing >= g.apparentTurn ? 1 : swing >= g.minTurn ? 0.5 : 0;
+    if (!v && basis === 'giveway' && !(starboardOnly && c.maxPort >= g.minTurn)) {
+      v = c.maxSlow >= g.apparentSlow ? 1 : c.maxSlow >= ANSWER_SLOW ? 0.5 : 0;
+    }
     parts.alteration = nibbling ? Math.max(0, v - 0.5) : v;
   }
-  if ('avoid' in weights) {
-    const rel = k.graded?.relBearing ?? ft?.rel ?? c.track.rel;
-    const forward = rel < 90 || rel > 270;
-    const dir = ft?.dir ?? 0;
-    const wrong = forward ? dir < 0 && k.graded?.overtaking !== 'own' : (rel < 180 && dir > 0) || (rel > 180 && dir < 0);
-    parts.avoid = wrong ? 0 : 1;
-  }
+  // The same reading as the Rule 19(d) note: the order's side against her bearing when it was given.
+  if ('avoid' in weights) parts.avoid = k.wrongWay ? 0 : 1;
   if ('held' in weights) parts.held = k.held;
   parts.domain = domain ?? 1;
   let total = 0;
@@ -430,7 +433,7 @@ export function summariseEncounters(log) {
     const substantial = Math.abs(c.maxTurn) >= g.apparentTurn || c.maxSlow >= g.apparentSlow;
     const quiet = Math.abs(c.maxTurn) < 5 && c.maxSlow < 0.1 && c.maxGain < 0.1;
     let timing = 'none';
-    let held = 1;
+    let held = 1, wrongWay = false;
     if (action?.preRisk || c.unseen) {
       // Nothing to grade: the order came before the risk, or she was never a contact.
     } else if (role === 'radar') {
@@ -439,8 +442,14 @@ export function summariseEncounters(log) {
       } else {
         const rel = action.relBearing;
         const forward = rel < 90 || rel > 270;
-        if (forward && dir < 0 && action.overtaking !== 'own') notes.push('Altered to port for a vessel forward of the beam detected by radar only (Rule 19(d)(i)).');
-        if (!forward && ((rel < 180 && dir > 0) || (rel > 180 && dir < 0))) notes.push('Altered towards a vessel abeam or abaft the beam (Rule 19(d)(ii)).');
+        if (forward && dir < 0 && action.overtaking !== 'own') {
+          wrongWay = true;
+          notes.push('Altered to port for a vessel forward of the beam detected by radar only (Rule 19(d)(i)).');
+        }
+        if (!forward && ((rel < 180 && dir > 0) || (rel > 180 && dir < 0))) {
+          wrongWay = true;
+          notes.push('Altered towards a vessel abeam or abaft the beam (Rule 19(d)(ii)).');
+        }
       }
     } else if (role === 'giveway') {
       if (!action) {
@@ -450,11 +459,20 @@ export function summariseEncounters(log) {
         if (timing === 'late') notes.push(`Action came with under ${late / 60} minutes to the CPA, late by this exercise's guide (Rule 16: early and substantial action).`);
         if (!substantial) notes.push(`A small alteration is hard to see from the other ship (Rule 8(b)); this exercise looks for ${g.apparentTurn}° or more, or half speed.`);
       }
-      if (/^Rule 14/.test(rule) && c.firstTurn?.dir < 0) notes.push('Altered to port in a head-on situation: Rule 14(a) has each vessel alter course to starboard.');
+      if (/^Rule 14/.test(rule) && c.maxPort >= g.minTurn) notes.push('Altered to port in a head-on situation: Rule 14(a) has each vessel alter course to starboard.');
+      if (/^Rule 15/.test(rule) && c.maxPort >= g.minTurn) {
+        notes.push('Altered to port as the give-way vessel in a crossing. Rule 15 names no side, only that you avoid crossing ahead of her; '
+          + 'this exercise looks for a turn to starboard, which takes you under her stern.');
+      }
     } else if (role === 'standon') {
       if (!action) {
+        // No order, but she is judged on what she did: a swing or speed change of the exercise's size is not holding on.
+        const drifted = Math.abs(c.maxTurn) >= g.minTurn || c.maxSlow >= g.heldSpeed || c.maxGain >= g.heldSpeed;
+        if (drifted) held = 0.5;
         notes.push(quiet ? 'Kept course and speed as the stand-on vessel (Rule 17(a)(i)).'
-          : 'No order given, though your heading or speed still changed (set, wind or swing).');
+          : drifted ? `No order given, but your heading or speed changed by ${g.minTurn}° or ${Math.round(g.heldSpeed * 100)}% or more, `
+            + 'more than holding course and speed by this exercise\'s guide (Rule 17(a)(i)).'
+            : 'No order given, though your heading or speed still changed (set, wind or swing).');
       } else {
         const crossingFromPort = /^Crossing/.test(action.situation ?? '') && action.relBearing > 180;
         const closeQuarters = action.tcpa < 120 && action.cpa < c.riskCpa / 2;
@@ -482,7 +500,7 @@ export function summariseEncounters(log) {
     else if (action?.shared) notes.push(`The same order was also the first for ${action.shared} other contact${action.shared > 1 ? 's' : ''}.`);
     const outcome = c.collided ? 'collision' : c.lost ? 'lost' : c.passedAt != null ? 'passed' : 'open';
     const passing = Number.isFinite(c.minRange) ? c.minRange : null;
-    const score = scoreCard(c, { role, rule, graded, held }, log);
+    const score = scoreCard(c, { role, rule, graded, held, wrongWay }, log);
     if (score.nibbling && !c.unseen && ['giveway', 'headon', 'radar'].includes(score.basis)) {
       // One note for small alterations: this one says more than the general one.
       const general = notes.findIndex((n) => n.startsWith('A small alteration is hard to see'));

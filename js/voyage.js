@@ -438,6 +438,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     // The wind keeps one direction for the voyage (to the nearest 10°); the sea state sets its strength.
     own.env = {
       current: scenario.current ?? null, windFrom: Math.round(mulberry32(seed ^ 0x3d1)() * 36) * 10 % 360, windKn: 0,
+      leeway: scenario.leeway !== false,
       depthAt: session.depthAt, isLand: (e, n) => scenario.isLand(e, n)
     };
     session.ownVisual = createVisual(own, true);
@@ -550,9 +551,12 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   function assessContext() {
     const { own, scenario, vis } = session;
     const narrow = scenario.narrowAt(own.e, own.n);
+    // The safe distance eases between narrow and open water where the scenario says how.
+    const narrowness = scenario.narrowness ? scenario.narrowness(own.e, own.n) : narrow;
     return {
       narrow, visualRange: vis.restricted ? vis.visual : 0, riskCpa: narrow ? 250 : 926,
-      safeDistance: safeDistance(own.spec, { narrow, fixed: scenario.safeDistance }),
+      safeDistance: safeDistance(own.spec, { narrow: narrowness, fixed: scenario.safeDistance }),
+      pickup: scenario.pickup,
       overtaking: overtakingView(session.encounters)
     };
   }

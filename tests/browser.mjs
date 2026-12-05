@@ -221,7 +221,12 @@ try {
       cards: document.querySelectorAll('#voy-debrief-encounters .voy-enc').length,
       none: document.getElementById('voy-debrief-none').hidden,
       outcome: first?.dataset.outcome ?? null,
-      facts: [...(first?.querySelectorAll('.voy-enc__fact dt') ?? [])].map((dt) => dt.textContent)
+      facts: [...(first?.querySelectorAll('.voy-enc__fact dt') ?? [])].map((dt) => dt.textContent),
+      score: first?.querySelector('.voy-enc__head .voy-enc__score')?.textContent ?? null,
+      band: first?.querySelector('.voy-enc__score')?.dataset.band ?? null,
+      parts: [...(first?.querySelectorAll('.voy-enc__parts .voy-enc__part') ?? [])].length,
+      scoreLine: document.getElementById('voy-debrief-score').hidden ? null : document.getElementById('voy-debrief-score').textContent,
+      guide: !document.getElementById('voy-debrief-guide').hidden
     };
   });
   assert.equal(debrief.result, 'collision');
@@ -234,6 +239,14 @@ try {
   assert.equal(debrief.none, true);
   assert.equal(debrief.outcome, 'collision');
   assert.deepEqual(debrief.facts, ['Risk seen', 'Your order', 'Ship answered', 'Largest change', 'Collision']);
+  // The card shows her score out of 100 and its parts; the dialog the mean and the guide line.
+  assert.equal(debrief.rows[0].score.total, 0);
+  assert.equal(debrief.score, '0 / 100');
+  assert.equal(debrief.band, 'poor');
+  assert.equal(debrief.parts, debrief.rows[0].score.parts.length);
+  assert.ok(debrief.parts > 0);
+  assert.match(debrief.scoreLine ?? '', /^Mean score \d+ over \d+ encounters? · lowest 0$/);
+  assert.equal(debrief.guide, true);
   await page.evaluate(() => __COLREG__.voyage.start({ scenario: 'strait', ship: 'container', visibility: 'fog', seed: 5 }));
   assert.equal(await page.evaluate(() => __COLREG__.voyage.settings.visibility), 'fog');
   await page.waitForFunction(() => [...document.querySelectorAll('.voy-alert')].some((alert) => /Rule (6|19)/.test(alert.textContent)));

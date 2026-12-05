@@ -225,9 +225,12 @@ ships each, with the coordinates of Table 4 in Sawada, Sato and Majima (2021),
 The paper's frame (its Fig. 8) has X north, Y east and ψ clockwise from X, so
 its numbers are already nautical: north = X, east = Y, course = ψ mod 360.
 Own ship starts 6 nm south of the meeting point at the ahead order nearest
-12 knots; every target heads for the meeting point at the speed that brings her
-there with own ship, and holds course and speed whatever own ship does. As
-printed, case 8 repeats case 5 and case 22 repeats case 15.
+12 knots and is done within half a mile of the waypoint 6 nm north of it. Every
+target heads for the meeting point at the speed that brings her there with own
+ship and holds course and speed whatever own ship does; as in the paper, the
+targets also ignore one another, so with own ship clear they cross the meeting
+point together. Wind sets no leeway on own ship in the drill, so the geometry
+stays the paper's. As printed, case 8 repeats case 5 and case 22 repeats case 15.
 
 **Debrief score.** Each risk vessel's card is scored out of 100 after the
 rubric in captv89/autonomous-vessel-navigation (`src/evaluation/colregs.py`):

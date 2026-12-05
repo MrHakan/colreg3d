@@ -34,13 +34,15 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 /**
  * The safe distance own ship should keep, in metres.
  * @param {{L: number}} spec own ship's particulars
- * @param {{narrow?: boolean, fixed?: number}} [where] narrow waters, or a
- *   scenario's fixed figure (the Imazu drill uses the paper's 0.5 nm)
+ * @param {{narrow?: boolean|number, fixed?: number}} [where] narrow waters
+ *   (true, or 0–1 to taper between open and narrow at the edge of a fairway),
+ *   or a scenario's fixed figure (the Imazu drill uses the paper's 0.5 nm)
  */
 export function safeDistance(spec, { narrow = false, fixed } = {}) {
   if (Number.isFinite(fixed) && fixed > 0) return fixed;
-  const g = narrow ? SAFE_DISTANCE.narrow : SAFE_DISTANCE.open;
-  return clamp(g.perLength * (spec?.L ?? 0), g.min, g.max);
+  const of = (g) => clamp(g.perLength * (spec?.L ?? 0), g.min, g.max);
+  const t = clamp(Number(narrow) || 0, 0, 1);
+  return of(SAFE_DISTANCE.open) + (of(SAFE_DISTANCE.narrow) - of(SAFE_DISTANCE.open)) * t;
 }
 
 /**
