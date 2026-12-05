@@ -8,9 +8,14 @@ import {
   mountLights, lightRangeNm, parseCharacter, characterOn, createOwnShip, stepOwnShip, assessTarget,
   rudderRate, PIVOT_AHEAD, handlingOf, engineReversing, underKeel, overGround, LEEWAY, SQUAT_K, NM, STRAIT,
   createTraffic, shipsCollide, groundingPoints, closestApproach, distance, bankProximity, hullClearance,
-  BANK_SUCTION, BANK_SHEER
+  BANK_SUCTION, BANK_SHEER, imazuTelegraph, telegraphEntry
 } from '../js/sim-core.js';
-import { createEncounterLog, noteOrders, trackEncounters, summariseEncounters, recordCollision, overtakingView } from '../js/debrief.js';
+import {
+  createEncounterLog, noteOrders, trackEncounters, summariseEncounters, recordCollision, overtakingView,
+  scoreSummary, SCORE_WEIGHTS
+} from '../js/debrief.js';
+import { DOMAIN_SHAPE, safeDistance, domainRange, domainOutline, domainWhere } from '../js/domain.js';
+import { IMAZU_TABLE, IMAZU_CASE_COUNT, IMAZU_SAFE, imazuLayout, imazuSituations, imazuLabel } from '../js/imazu.js';
 import { buildShip, createShipMaterials, DESIGN_TYPES } from '../js/ship-models.js';
 import { buildWorld } from '../js/sim-world.js';
 import { sanitiseVoyagePrefs, formatClock, VOYAGE_DEFAULTS, VISIBILITY } from '../js/voyage.js';
@@ -538,10 +543,16 @@ test('3D worlds build headless with terrain that matches the scenario chart', ()
       meshes++;
       assert.ok(node.geometry.attributes.position.array.every(Number.isFinite), `${id}: finite geometry`);
     });
-    assert.ok(meshes > 0);
     const spec = makeShipSpec('container', mulberry32(1), { L: 220 });
     const start = scenario.start(spec);
     assert.ok(world.groundAt(start.e, start.n) < 0, `${id}: own ship starts over water`);
+    if (!scenario.terrain) {
+      // Open sea with nothing charted: no land anywhere, and no scenery to build.
+      assert.equal(world.seabed, null, `${id}: no seabed texture without a chart`);
+      world.dispose();
+      continue;
+    }
+    assert.ok(meshes > 0);
     const rng = mulberry32(9);
     const { e0, e1, n0, n1 } = scenario.terrain;
     let agree = 0, samples = 0;
@@ -914,4 +925,220 @@ test('debrief: stand-on notes read her action by its effect, and own speed gaine
   trackEncounters(log2, slowOwn, [her2], 2, { riskCpa: 926 });
   const [row2] = summariseEncounters(log2);
   assert.ok(!row2.notes.includes('Kept course and speed as the stand-on vessel (Rule 17(a)(i)).'), row2.notes.join(' | '));
+});
+
+test('Imazu table: 22 cases of one to three ships, all on collision courses for the same moment', () => {
+  assert.equal(IMAZU_CASE_COUNT, 22);
+  const sizes = IMAZU_TABLE.map((c) => c.length);
+  assert.deepEqual([1, 2, 3].map((k) => sizes.filter((n) => n === k).length), [4, 8, 10]);
+  assert.deepEqual(IMAZU_TABLE[7], IMAZU_TABLE[4], 'case 8 repeats case 5, as printed');
+  assert.deepEqual(IMAZU_TABLE[21], IMAZU_TABLE[14], 'case 22 repeats case 15, as printed');
+  const speed = 12 * KN;
+  for (let n = 1; n <= 22; n++) {
+    const layout = imazuLayout(n, speed);
+    assert.ok(Math.abs(layout.meetIn - 1800) < 1, 'own ship meets them in 30 minutes at 12 knots');
+    for (const t of layout.targets) {
+      // Heading for the meeting point, and there when own ship is.
+      const toOrigin = (Math.atan2(-t.e, -t.n) * 180 / Math.PI + 360) % 360;
+      assert.ok(Math.abs(((t.heading - toOrigin + 540) % 360) - 180) < 0.2, `case ${n}: course ${t.heading} for the meeting point`);
+      assert.ok(Math.abs(t.range / t.speed - layout.meetIn) < 1e-6);
+      const own = { e: layout.own.e, n: layout.own.n, heading: 0, speed };
+      const { cpa, tcpa } = closestApproach(own, { e: t.e, n: t.n, heading: t.heading, speed: t.speed });
+      assert.ok(cpa < 15 && Math.abs(tcpa - layout.meetIn) < 1, `case ${n}: CPA ${cpa.toFixed(0)} m at ${tcpa.toFixed(0)} s`);
+    }
+  }
+  // Paper frame (Sawada et al. 2021, Fig. 8): X north, Y east, ψ clockwise from X. Spot checks
+  // against Table 4, in this app's frame.
+  const at = (n, i) => imazuLayout(n, speed).targets[i];
+  assert.deepEqual([at(1, 0).e, at(1, 0).n / NM, at(1, 0).heading], [0, 6, 180], 'case 1: right ahead, heading 180');
+  assert.deepEqual([at(2, 0).e / NM, at(2, 0).n, at(2, 0).heading], [6, 0, 270], 'case 2: from starboard, heading 270');
+  assert.deepEqual([at(3, 0).e, at(3, 0).n / NM, at(3, 0).heading], [0, -4.2, 0], 'case 3: ahead of own ship, same course');
+  assert.equal(at(4, 0).heading, 45, 'case 4: from the port quarter, heading 045');
+  assert.equal(at(11, 0).heading, 90, 'case 11: from port, heading 090');
+  assert.equal(at(18, 0).heading, 225, 'case 18: ψ −135 is 225');
+  assert.ok(Math.abs(at(16, 0).range / NM - 4.2) < 0.001 && at(16, 0).speed < at(16, 1).speed, 'case 16: the near ship is slower');
+});
+
+test('Imazu drill: the situations, and targets that hold course and speed', () => {
+  const scenario = SCENARIOS.imazu;
+  const spec = makeShipSpec('container', mulberry32(1), { L: 220 });
+  // Every own ship gets the drill order nearest the paper's 12 knots.
+  for (const def of Object.values(OWN_SHIPS)) {
+    const s = makeShipSpec(def.type, mulberry32(1), { L: def.L });
+    assert.ok(Math.abs(telegraphEntry(imazuTelegraph(s)).frac * s.maxSpeedKn - 12) < 2, `${def.type} drill speed`);
+  }
+  const roles = (n) => {
+    const own = createOwnShip(spec, scenario.start(spec));
+    const traffic = createTraffic(scenario, { seed: 4, own, drillCase: n });
+    return traffic.ships.map((s) => { const a = assessTarget(own, s); return `${a.rule.split(' ').slice(0, 2).join(' ')}:${a.ownRole}`; });
+  };
+  assert.deepEqual(roles(1), ['Rule 14(a):giveway']);
+  assert.deepEqual(roles(2), ['Rule 15:giveway']);
+  assert.deepEqual(roles(3), ['Rule 13(a):giveway']);
+  assert.deepEqual(roles(4), ['Rule 15:standon']);
+  assert.deepEqual(roles(11), ['Rule 15:standon', 'Rule 15:giveway']);
+  // The case list's labels agree with the simulator's own assessment in every case.
+  const situation = (a) => (/^Rule 14/.test(a.rule) ? 'head-on' : /^Rule 13/.test(a.rule) ? (a.ownRole === 'giveway' ? 'overtaking' : 'overtaken')
+    : a.ownRole === 'giveway' ? 'crossing from starboard' : 'crossing from port');
+  for (let n = 1; n <= IMAZU_CASE_COUNT; n++) {
+    const own = createOwnShip(spec, scenario.start(spec));
+    const traffic = createTraffic(scenario, { seed: n, own, drillCase: n });
+    assert.deepEqual(traffic.ships.map((s) => situation(assessTarget(own, s))), imazuSituations(n), `case ${n}`);
+  }
+  assert.equal(imazuLabel(13), 'Case 13 · 3 ships: head-on, crossing from port ×2');
+
+  // Own ship carries on and does nothing: the target holds on to the collision.
+  const own = createOwnShip(spec, scenario.start(spec));
+  const traffic = createTraffic(scenario, { seed: 4, own, drillCase: 2 });
+  const [ship] = traffic.ships;
+  const h0 = ship.heading, v0 = ship.speed;
+  let hit = null;
+  for (let t = 0; t < 2400 && !hit; t += 0.5) {
+    stepOwnShip(own, 0.5); traffic.step(0.5, own);
+    assert.ok(Math.abs(ship.heading - h0) < 1e-9 && Math.abs(ship.speed - v0) < 1e-9, `she held on at ${t} s`);
+    if (shipsCollide(own, ship)) hit = t;
+  }
+  assert.ok(hit > 1500 && hit < 1800, `collision at ${hit} s`);
+  assert.equal(scenario.done(own), false);
+
+  // Clear of own ship, the targets of each case still never meet one another.
+  for (let n = 1; n <= IMAZU_CASE_COUNT; n++) {
+    const away = createOwnShip(spec, scenario.start(spec));
+    away.speed = 0; away.telegraph = 0; away.e -= 4000;
+    const tr = createTraffic(scenario, { seed: n, own: away, drillCase: n });
+    for (let t = 0; t < 2400; t += 0.5) {
+      tr.step(0.5, away);
+      const s = tr.ships;
+      for (let i = 0; i < s.length; i++) for (let j = i + 1; j < s.length; j++) {
+        assert.equal(shipsCollide(s[i], s[j]), false, `case ${n}: ${s[i].spec.name} and ${s[j].spec.name} at ${t} s`);
+      }
+    }
+  }
+  // The drill case is a stored preference like the rest.
+  assert.equal(sanitiseVoyagePrefs({ scenario: 'imazu', drill: 17 }).drill, 17);
+  assert.equal(sanitiseVoyagePrefs({ scenario: 'imazu', drill: 23 }).drill, VOYAGE_DEFAULTS.drill);
+  assert.equal(sanitiseVoyagePrefs({ drill: '5' }).drill, VOYAGE_DEFAULTS.drill);
+});
+
+test('ship domain: four quarter-ellipses, scaled by ship and by narrow water', () => {
+  assert.deepEqual({ ...DOMAIN_SHAPE }, { fore: 1.5, aft: 0.5, starboard: 1.2, port: 0.8 });
+  const own = { e: 100, n: -50, heading: 90 };
+  const safe = 500;
+  // Her edge in each direction, with own ship heading east.
+  const edge = (ahead, stbd) => domainRange(own, { e: own.e + ahead, n: own.n - stbd }, safe).r;
+  assert.ok(Math.abs(edge(750, 0) - 1) < 1e-9, 'fore 1.5');
+  assert.ok(Math.abs(edge(-250, 0) - 1) < 1e-9, 'aft 0.5');
+  assert.ok(Math.abs(edge(0, 600) - 1) < 1e-9, 'starboard 1.2');
+  assert.ok(Math.abs(edge(0, -400) - 1) < 1e-9, 'port 0.8');
+  assert.ok(Math.abs(edge(375, 300) - Math.SQRT1_2 * 1) < 1e-9, 'inside the starboard bow quadrant');
+  assert.ok(edge(0, 500) < 1 && edge(0, -500) > 1, 'wider to starboard than to port');
+  for (const [x, y] of domainOutline(safe)) {
+    // Outline points sit on the boundary (outline is [starboard, ahead]).
+    const r = domainRange({ e: 0, n: 0, heading: 0 }, { e: x, n: y }, safe).r;
+    assert.ok(Math.abs(r - 1) < 1e-9);
+  }
+  assert.equal(domainWhere({ ahead: 0.2 * NM, starboard: 0.2 * NM }), '0.28 nm on the starboard bow');
+  assert.equal(domainWhere({ ahead: -0.1 * NM, starboard: -0.001 }), '0.10 nm right astern');
+  // Bigger ships keep more room; the narrow strait allows less; the drill fixes the paper's 0.5 nm.
+  const sd = (type, narrow) => safeDistance(makeShipSpec(type, mulberry32(1), { L: OWN_SHIPS[type].L }), { narrow });
+  assert.ok(sd('container', false) > sd('coaster', false) && sd('coaster', false) >= sd('tug', false));
+  for (const type of Object.keys(OWN_SHIPS)) assert.ok(sd(type, true) < sd(type, false) / 2, `${type}: narrow`);
+  assert.equal(safeDistance({ L: 32 }, { fixed: IMAZU_SAFE }), 0.5 * NM);
+});
+
+/** Imazu drill with debrief, own ship driven by `orders(time, own)`. */
+function drill(caseNo, orders = () => {}, { seconds = 2600, visualRange = 0 } = {}) {
+  const scenario = SCENARIOS.imazu;
+  const spec = makeShipSpec('container', mulberry32(3), { L: 220 });
+  const own = createOwnShip(spec, scenario.start(spec));
+  const traffic = createTraffic(scenario, { seed: 2, own, drillCase: caseNo });
+  const log = createEncounterLog();
+  const ctx = { riskCpa: 926, safeDistance: scenario.safeDistance, visualRange };
+  let time = 0, clock = 0, hit = null;
+  for (let i = 0; i < seconds * 4 && !hit; i++) {
+    orders(time, own);
+    noteOrders(log, own, time);
+    stepOwnShip(own, 0.25);
+    traffic.step(0.25, own, overtakingView(log));
+    time += 0.25; clock += 0.25;
+    if (clock >= 1) { clock = 0; trackEncounters(log, own, traffic.ships, time, ctx); }
+    for (const s of traffic.ships) if (shipsCollide(own, s)) { recordCollision(log, own, s, time, ctx); hit = s; break; }
+  }
+  return { rows: summariseEncounters(log), hit };
+}
+
+/** Helm `side` 20° at `at` seconds until the head passes `until`, then midships. */
+const alter = (at, side, until) => (time, s) => {
+  if (time === at) s.helm = 20 * side;
+  const past = side > 0 ? s.heading > until && s.heading < 180 : s.heading < until && s.heading > 180;
+  if (s.helm === 20 * side && past) s.helm = 0;
+};
+const part = (row, key) => row.score.parts.find((p) => p.key === key)?.value;
+
+test('debrief score: give-way early and bold, late, idle and nibbling (Imazu case 2)', () => {
+  const bold = drill(2, alter(600, 1, 50)).rows[0];
+  assert.equal(bold.score.basis, 'giveway');
+  assert.equal(bold.score.total, 100);
+  assert.equal(bold.closePass, false);
+  assert.ok(bold.domain.r > 1);
+
+  const late = drill(2, alter(1450, 1, 50)).rows[0];
+  assert.equal(part(late, 'early'), 0);
+  assert.equal(part(late, 'alteration'), 1);
+  assert.ok(late.closePass && late.domain.r < 1, 'she came inside the domain');
+  assert.ok(late.score.total < 70);
+  assert.ok(late.notes.some((n) => /inside your ship domain, 0\.\d\d nm on the port bow/.test(n) && n.includes("exercise's guide")), late.notes.join(' | '));
+
+  const idle = drill(2);
+  assert.ok(idle.hit, 'no action ends in collision: the target holds on');
+  assert.equal(idle.rows[0].score.total, 0);
+
+  // Three small alterations a hundred seconds apart, none of 10°.
+  const nibbles = drill(2, (time, s) => {
+    for (const at of [600, 700, 800]) {
+      if (time === at) s.helm = 10;
+      if (time === at + 30) s.helm = 0;
+    }
+  }).rows[0];
+  assert.equal(nibbles.score.nibbling, true);
+  assert.ok(nibbles.score.nibbles >= 2);
+  assert.equal(part(nibbles, 'alteration'), 0);
+  assert.ok(nibbles.notes.some((n) => /small alterations of under 10° each, and no clear one/.test(n)), nibbles.notes.join(' | '));
+  assert.ok(!nibbles.notes.some((n) => n.startsWith('A small alteration is hard to see')), 'one note for small alterations');
+  assert.deepEqual(Object.keys(SCORE_WEIGHTS.giveway), ['early', 'alteration', 'domain']);
+});
+
+test('debrief score: head-on, stand-on, overtaking and restricted visibility (Imazu cases 1, 3 and 4)', () => {
+  const starboard = drill(1, alter(900, 1, 30)).rows[0];
+  const port = drill(1, alter(900, -1, 330)).rows[0];
+  assert.equal(starboard.score.basis, 'headon');
+  assert.equal(starboard.score.total, 100);
+  assert.equal(part(port, 'alteration'), 0);
+  assert.ok(port.score.total <= 50);
+  assert.ok(port.notes.some((n) => n.includes('Rule 14(a)')));
+
+  // Stand-on: altering with 27 minutes to go is not yet 17(a)(ii); waiting until it is apparent is.
+  const tooSoon = drill(4, alter(300, 1, 60)).rows[0];
+  const apparent = drill(4, alter(1300, 1, 60)).rows[0];
+  assert.equal(tooSoon.score.basis, 'standon');
+  assert.equal(part(tooSoon, 'held'), 0.4);
+  assert.ok(tooSoon.notes.some((n) => n.includes("not yet apparent, by this exercise's guide")));
+  assert.equal(part(apparent, 'held'), 1);
+  assert.ok(apparent.score.total > tooSoon.score.total);
+
+  const overtaking = drill(3, alter(300, 1, 25)).rows[0];
+  assert.equal(overtaking.score.basis, 'overtaking');
+  assert.equal(overtaking.score.total, 100);
+
+  // Fog: she is forward of the beam on radar only, and own ship turns to port.
+  const fog = drill(2, alter(600, -1, 320), { visualRange: 560 }).rows[0];
+  assert.equal(fog.score.basis, 'radar');
+  assert.equal(part(fog, 'avoid'), 0);
+  assert.ok(fog.notes.some((n) => n.includes('Rule 19(d)(i)')));
+  const fogStarboard = drill(2, alter(600, 1, 50), { visualRange: 560 }).rows[0];
+  assert.equal(part(fogStarboard, 'avoid'), 1);
+
+  const summary = scoreSummary([starboard, port, fog]);
+  assert.equal(summary.count, 3);
+  assert.equal(summary.lowest, Math.min(starboard.score.total, port.score.total, fog.score.total));
 });

@@ -23,7 +23,9 @@ import {
   colregEntryId, RUDDER_MAX, distance
 } from './sim-core.js';
 import { createShipMaterials, buildShip } from './ship-models.js';
-import { createEncounterLog, noteOrders, trackEncounters, summariseEncounters, recordCollision, overtakingView } from './debrief.js';
+import { createEncounterLog, noteOrders, trackEncounters, summariseEncounters, recordCollision, overtakingView, scoreSummary } from './debrief.js';
+import { safeDistance } from './domain.js';
+import { IMAZU_CASE_NUMBERS, imazuCaseNumber, imazuLabel } from './imazu.js';
 import { buildWorld } from './sim-world.js';
 import { makeGlowTexture, LIGHT_COLOURS } from './lights.js';
 import { visibilityAt, bearingOfLocal, norm360, angleDelta } from './navigation.js';
@@ -54,7 +56,7 @@ export const SEA_STATES = Object.freeze({
   rough: { label: 'Rough', chop: 2, clouds: 0.8, windKn: 28 }
 });
 export const DENSITIES = Object.freeze(['light', 'moderate', 'heavy']);
-export const VOYAGE_DEFAULTS = Object.freeze({ scenario: 'strait', ship: 'container', density: 'moderate', visibility: 'clear', sea: 'moderate' });
+export const VOYAGE_DEFAULTS = Object.freeze({ scenario: 'strait', ship: 'container', density: 'moderate', visibility: 'clear', sea: 'moderate', drill: 1 });
 
 const ROLE_TEXT = { standon: 'Stand-on', giveway: 'Give-way', none: 'No role yet' };
 const TYPE_SHORT = {
@@ -84,7 +86,8 @@ export function sanitiseVoyagePrefs(value) {
     ship: ok('ship', Object.keys(OWN_SHIPS)),
     density: ok('density', DENSITIES),
     visibility: ok('visibility', Object.keys(VISIBILITY)),
-    sea: ok('sea', Object.keys(SEA_STATES))
+    sea: ok('sea', Object.keys(SEA_STATES)),
+    drill: IMAZU_CASE_NUMBERS.includes(v.drill) ? v.drill : VOYAGE_DEFAULTS.drill
   };
 }
 
@@ -402,13 +405,14 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     own.id = -1;
     own.status = 'underway';
     own.entryId = colregEntryId(spec, 'underway');
-    const traffic = createTraffic(scenario, { seed, density: settings.density, own });
+    const drill = scenario.id === 'imazu' ? settings.drill : null;
+    const traffic = createTraffic(scenario, { seed, density: settings.density, own, drillCase: drill ?? 1 });
     session = {
       seed, scenario, own, traffic, time: 0, acc: 0, warpIndex: 0, paused: false, result: null, completed: false,
       vis: VISIBILITY[settings.visibility], sea: SEA_STATES[settings.sea],
       stats: { distance: 0, closest: Infinity, closestName: '', alerts: new Map() },
       active: new Map(), log: [], alerts: [], warnClock: 0, panelClock: 0, radarClock: 0, landClock: 0, hudClock: 0,
-      label: `${scenario.label} · ${shipDef.label}`, ownKey: settings.ship, density: settings.density,
+      label: `${scenario.label}${drill ? ` · case ${drill}` : ''} · ${shipDef.label}`, ownKey: settings.ship, density: settings.density, drill,
       depthAt: (e, n) => (scenario.seabedAt ?? scenario.heightAt).call(scenario, e, n), ukc: null,
       encounters: createEncounterLog(), encounterClock: 0, bankClock: -Infinity
     };
@@ -423,7 +427,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     applyConditions();
     applyView();
     hideDebrief();
-    log(`${scenario.label}: ${scenario.objective}`);
+    log(`${scenario.label}${drill ? ` case ${drill}` : ''}: ${scenario.objective}`);
     if (session.vis.restricted) log('Restricted visibility: Rule 19 applies to vessels not in sight. Sound the signals of Rule 35.');
     updateSetupUi();
     updatePanel(true);
@@ -500,7 +504,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       session.completed = true;
       finish('success', scenario.id === 'harbour' ? 'Fairway buoy reached: departure complete.'
         : scenario.id === 'strait' ? 'Northern entrance cleared: strait transit complete.'
-          : 'Eight miles made good: passage complete.');
+          : scenario.id === 'imazu' ? `Waypoint reached: Imazu case ${session.drill} complete.`
+            : 'Eight miles made good: passage complete.');
     }
   }
 
@@ -529,6 +534,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     const narrow = scenario.narrowAt(own.e, own.n);
     return {
       narrow, visualRange: vis.restricted ? vis.visual : 0, riskCpa: narrow ? 250 : 926,
+      safeDistance: safeDistance(own.spec, { narrow, fixed: scenario.safeDistance }),
       overtaking: overtakingView(session.encounters)
     };
   }
@@ -1641,7 +1647,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
 
   /* ── Setup panel ───────────────────────────────────────────────────── */
 
-  const selects = { ship: $('ship'), density: $('density'), visibility: $('visibility'), sea: $('sea') };
+  const selects = { ship: $('ship'), density: $('density'), visibility: $('visibility'), sea: $('sea'), drill: $('drill') };
   const scenarioButtons = [...document.querySelectorAll('[data-voy-scenario]')];
 
   function persist() {
@@ -1649,12 +1655,21 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     savePrefs?.();
   }
 
+  // The drill cases, labelled with what own ship meets in each.
+  if (selects.drill && !selects.drill.options.length) {
+    for (const n of IMAZU_CASE_NUMBERS) selects.drill.add(new Option(imazuLabel(n), String(n)));
+  }
+
   function updateSetupUi() {
     for (const btn of scenarioButtons) btn.setAttribute('aria-checked', String(btn.dataset.voyScenario === settings.scenario));
-    for (const [key, el] of Object.entries(selects)) if (el && el.value !== settings[key]) el.value = settings[key];
+    const drillField = $('drill-field');
+    if (drillField) drillField.hidden = settings.scenario !== 'imazu';
+    for (const [key, el] of Object.entries(selects)) if (el && el.value !== String(settings[key])) el.value = String(settings[key]);
     const sc = SCENARIOS[settings.scenario];
     hudText('brief', sc.brief);
-    const pending = session && (session.scenario.id !== settings.scenario || session.ownKey !== settings.ship || session.density !== settings.density);
+    const drillPending = settings.scenario === 'imazu' && session?.drill !== settings.drill;
+    const pending = session && (session.scenario.id !== settings.scenario || session.ownKey !== settings.ship
+      || session.density !== settings.density || drillPending);
     if (startButton) startButton.textContent = !session ? 'Start voyage' : pending ? 'Start with these settings' : 'Restart voyage';
     hudText('objective', session ? session.scenario.objective : sc.objective);
   }
@@ -1668,7 +1683,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   }
   for (const [key, el] of Object.entries(selects)) {
     on(el, 'change', () => {
-      settings[key] = el.value;
+      settings[key] = key === 'drill' ? imazuCaseNumber(el.value) : el.value;
       persist();
       if (key === 'visibility' || key === 'sea') {
         applyConditions();
@@ -1745,6 +1760,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     assess: () => (session ? assessAll().list : []),
     /** Encounter debrief rows so far, closest passing first. */
     encounters: () => (session ? summariseEncounters(session.encounters) : []),
+    /** The mean of the encounter scores so far. */
+    score: () => scoreSummary(session ? summariseEncounters(session.encounters) : []),
     /** Advances the simulation by `seconds` at once (tests). */
     advance(seconds) {
       if (!session) return;

@@ -1,4 +1,5 @@
 /** Persistence is optional. Validate every value crossing the storage boundary. */
+import { IMAZU_CASE_NUMBERS } from './imazu.js';
 export const PREFERENCES_KEY = 'colreg3d:prefs';
 export const PROGRESS_KEY = 'colreg3d:quiz';
 
@@ -20,11 +21,12 @@ const choice = (value, allowed, fallback) => allowed.includes(value) ? value : f
 
 /** Simulation-mode setup; option lists mirror voyage.js. */
 export const VOYAGE_CHOICES = Object.freeze({
-  scenario: ['strait', 'harbour', 'open'],
+  scenario: ['strait', 'harbour', 'open', 'imazu'],
   ship: ['container', 'ferry', 'coaster', 'tug'],
   density: ['moderate', 'light', 'heavy'],
   visibility: ['clear', 'haze', 'fog'],
-  sea: ['moderate', 'calm', 'rough']
+  sea: ['moderate', 'calm', 'rough'],
+  drill: IMAZU_CASE_NUMBERS
 });
 
 function loadVoyage(value) {

@@ -11,11 +11,20 @@
  * meant for: an order given before the risk showed, or while several
  * contacts were open, is shown as observed, not as a proven response. The
  * timing and size thresholds are this exercise's guides, not COLREG numbers.
+ *
+ * Each card also carries a score out of 100, after the rubric of
+ * captv89/autonomous-vessel-navigation (src/evaluation/colregs.py, MIT; see
+ * THIRD_PARTY_NOTICES): early and readily apparent action as the give-way
+ * vessel, a turn to starboard head-on, course and speed held as the stand-on
+ * vessel, no turn to port for a radar-only contact forward of the beam, and
+ * the passing distance judged against own ship's domain (domain.js). The
+ * weights are this exercise's guides too.
  * Pure module: no DOM and no Three.js, so it runs under node tests.
  */
 
 import { assessTarget, hullClearance, distance, telegraphEntry, NM, KN } from './sim-core.js';
 import { angleDelta } from './navigation.js';
+import { safeDistance, domainRange, domainWhere, DOMAIN_SHAPE } from './domain.js';
 
 const RAD = Math.PI / 180;
 /** Orders this long before the risk first showed are shown, as given before risk (s). */
@@ -30,11 +39,59 @@ const OPEN_HOLD = 60;
 const ANSWER_TURN = 10, ANSWER_SLOW = 0.2;
 /** Exercise guides: early and late action by minutes to CPA, and a readily apparent alteration. */
 export const GUIDES = Object.freeze({
-  earlyMin: 8, lateMin: 4, earlyMinNarrow: 4, lateMinNarrow: 2, apparentTurn: 30, apparentSlow: 0.5
+  earlyMin: 8, lateMin: 4, earlyMinNarrow: 4, lateMinNarrow: 2, apparentTurn: 30, apparentSlow: 0.5,
+  /** The smallest alteration of course the score counts (deg). */
+  minTurn: 10,
+  /** This many small alterations before a real one is nibbling. */
+  nibbles: 2,
+  /** A stand-on vessel's passage counts as safe while she stays this far out in the domain. */
+  standOnSafe: 0.8
 });
 
+/** Score weights by role: this exercise's guides, after the captv89 rubric. */
+export const SCORE_WEIGHTS = Object.freeze({
+  giveway: Object.freeze({ early: 0.3, alteration: 0.3, domain: 0.4 }),
+  headon: Object.freeze({ alteration: 0.5, domain: 0.5 }),
+  overtaking: Object.freeze({ domain: 1 }),
+  standon: Object.freeze({ held: 0.4, domain: 0.6 }),
+  radar: Object.freeze({ early: 0.3, avoid: 0.3, domain: 0.4 }),
+  other: Object.freeze({ domain: 1 })
+});
+
+/* An alteration is under way while the rate of turn is at least TURNING (deg/s); a pause of
+   TURN_GAP (s) ends it, and one under TURN_MIN (deg) is steering, not an alteration. */
+const TURNING = 0.05, TURN_GAP = 20, TURN_MIN = 2;
+
 export function createEncounterLog() {
-  return { contacts: new Map(), list: [], orders: [], cursor: 0, overtaking: new Map(), last: null };
+  return {
+    contacts: new Map(), list: [], orders: [], cursor: 0, overtaking: new Map(), last: null,
+    turns: [], turn: null, heading: null
+  };
+}
+
+function closeTurn(log) {
+  const t = log.turn;
+  log.turn = null;
+  const delta = angleDelta(t.from, t.to);
+  if (Math.abs(delta) >= TURN_MIN) log.turns.push({ start: t.start, end: t.end, delta });
+}
+
+/* Own ship's alterations of course, from her rate of turn. */
+function noteTurns(log, own, time) {
+  const rot = own.rot ?? 0;
+  const t = log.turn;
+  if (Math.abs(rot) >= TURNING) {
+    const dir = Math.sign(rot);
+    if (t && t.dir === dir) { t.end = time; t.to = own.heading; }
+    else {
+      if (t) closeTurn(log);
+      log.turn = { dir, start: time, end: time, from: log.heading ?? own.heading, to: own.heading };
+    }
+  } else if (t && time - t.end > TURN_GAP) {
+    t.to = own.heading;   // the swing carries on while the turn dies away
+    closeTurn(log);
+  }
+  log.heading = own.heading;
 }
 
 /**
@@ -89,8 +146,17 @@ function newContact(s, a, own, time, ctx, riskCpa) {
     tgtSpeed0: Math.max(0, s.speed ?? 0), cpaLog: [], track: null, action: null, orders: 0, response: null,
     maxTurn: 0, maxSlow: 0, maxGain: 0, sightAt: null, unseen: false,
     minRange: Infinity, minClear: Infinity, minClearAt: time, openSince: null, passedAt: null,
-    lost: false, collided: false
+    lost: false, collided: false, firstTurn: null, minDomain: Infinity, domainAt: null
   };
+}
+
+/* The deepest she came into own ship's domain. */
+function noteDomain(c, own, s, safe, time) {
+  const d = domainRange(own, s, safe);
+  if (d.r < c.minDomain) {
+    c.minDomain = d.r;
+    c.domainAt = { time, r: d.r, ahead: d.ahead, starboard: d.starboard, safe };
+  }
 }
 
 function sample(a, s, time) {
@@ -133,11 +199,14 @@ function flushOrders(log) {
 
 /**
  * Updates the contacts. Call about once a simulated second.
- * @param {{narrow?: boolean, visualRange?: number, riskCpa?: number}} ctx as for assessTarget
+ * @param {{narrow?: boolean, visualRange?: number, riskCpa?: number, safeDistance?: number}} ctx
+ *   as for assessTarget; `safeDistance` sizes own ship's domain (m), else domain.js picks it
  */
 export function trackEncounters(log, own, ships, time, ctx = {}) {
   const riskCpa = ctx.riskCpa ?? 926;
+  const safe = ctx.safeDistance ?? safeDistance(own.spec, { narrow: !!ctx.narrow });
   flushOrders(log);
+  noteTurns(log, own, time);
   const memo = overtakingView(log);
   const seen = new Set();
   for (const s of ships) {
@@ -182,6 +251,8 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
     } else if (role === 'giveway' && c.role !== 'giveway' && c.role !== 'radar') {
       c.role = 'giveway'; c.rule = a.rule; c.situation = a.situation;
     }
+    // Minutes left to the CPA had nobody acted, read just before this sample.
+    const left = Math.max(0, c.track.tcpa - (time - c.track.time));
     c.track = sample(a, s, time);
     c.cpaLog.push([time, a.cpa]);
     while (c.cpaLog.length && c.cpaLog[0][0] < time - TREND - 1) c.cpaLog.shift();
@@ -191,8 +262,10 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
     if (Math.abs(turn) > Math.abs(c.maxTurn)) c.maxTurn = turn;
     c.maxSlow = Math.max(c.maxSlow, slow);
     c.maxGain = Math.max(c.maxGain, (Math.max(0, own.speed) - c.speed0) / Math.max(c.speed0, KN));
-    if (!c.response && (Math.abs(turn) >= ANSWER_TURN || slow >= ANSWER_SLOW)) c.response = { time, turn, slow };
+    if (!c.response && (Math.abs(turn) >= ANSWER_TURN || slow >= ANSWER_SLOW)) c.response = { time, turn, slow, tcpa: left };
+    if (!c.firstTurn && Math.abs(turn) >= GUIDES.minTurn) c.firstTurn = { time, dir: Math.sign(turn), tcpa: left, rel: c.track.rel };
     c.minRange = Math.min(c.minRange, range);
+    noteDomain(c, own, s, safe, time);
     const clear = hullClearance(own, s);
     if (clear < c.minClear) { c.minClear = clear; c.minClearAt = time; }
     // Passed once the range has kept opening and the hulls are well apart.
@@ -224,11 +297,109 @@ export function recordCollision(log, own, other, time, ctx = {}) {
   c.minClear = 0;
   c.minClearAt = time;
   c.minRange = Math.min(c.minRange, distance(own, other));
+  noteDomain(c, own, other, ctx.safeDistance ?? safeDistance(own.spec, { narrow: !!ctx.narrow }), time);
   c.passedAt = null;
 }
 
 const helmWords = (deg) => (deg === 0 ? 'Midships' : `${deg > 0 ? 'Starboard' : 'Port'} ${Math.abs(deg)}°`);
 const orderWords = (o) => (o.kind === 'helm' ? helmWords(o.value) : telegraphEntry(o.value).label);
+const clamp01 = (v) => Math.min(1, Math.max(0, v));
+const times = (k) => `${k}×`;
+
+/** Plain words for the domain: the guide behind a "too close" note. */
+export function domainGuide(safe) {
+  const d = DOMAIN_SHAPE;
+  return `${(safe / NM).toFixed(2)} nm safe distance, reaching ${times(d.fore)} ahead, ${times(d.starboard)} to starboard, `
+    + `${times(d.port)} to port and ${times(d.aft)} astern`;
+}
+
+export const SCORE_LABELS = Object.freeze({
+  early: 'Early action',
+  alteration: 'Readily apparent alteration',
+  held: 'Course and speed held',
+  avoid: 'No turn the wrong way',
+  domain: 'Clear of the ship domain'
+});
+
+/** Which part of the rubric a card is scored under. */
+function scoreBasis(role, rule) {
+  if (role === 'radar') return 'radar';
+  if (role === 'standon') return 'standon';
+  if (role !== 'giveway') return 'other';
+  if (/^Rule 14/.test(rule)) return 'headon';
+  if (/^Rule 13/.test(rule)) return 'overtaking';
+  if (/^Rule 1[58]/.test(rule)) return 'giveway';
+  return 'other';
+}
+
+/* Own ship's alterations while she was a contact, the one still under way included. */
+function turnsFor(log, c) {
+  const from = c.firstRisk - LEAD, to = c.passedAt ?? Infinity;
+  const open = log.turn && { start: log.turn.start, end: log.turn.end, delta: angleDelta(log.turn.from, log.heading ?? log.turn.to) };
+  const all = open ? [...log.turns, open] : log.turns;
+  return all.filter((t) => t.start >= from && t.start <= to && Math.abs(t.delta) >= TURN_MIN);
+}
+
+/**
+ * The card's score out of 100 with its parts, each 0–1. A collision scores 0.
+ * @param {object} c the contact
+ * @param {object} k what the summary worked out: role, rule, graded order, turn direction
+ */
+function scoreCard(c, k, log) {
+  const g = GUIDES;
+  const basis = scoreBasis(k.role, k.rule);
+  const weights = SCORE_WEIGHTS[basis];
+  const early = (c.narrow ? g.earlyMinNarrow : g.earlyMin) * 60, late = (c.narrow ? g.lateMinNarrow : g.lateMin) * 60;
+  const domain = c.domainAt ? clamp01(c.minDomain) : null;
+  // Nibbling: small alterations before the first one of the counted size.
+  const turns = turnsFor(log, c);
+  const big = turns.findIndex((t) => Math.abs(t.delta) >= g.minTurn);
+  const nibbles = (big < 0 ? turns : turns.slice(0, big)).length;
+  const nibbling = nibbles >= g.nibbles;
+  const ft = c.firstTurn;
+  const parts = {};
+  if ('early' in weights) {
+    // When the ship answered: by the order if she answered it within three minutes, else by the answer.
+    const g0 = k.graded;
+    const left = g0 && c.response && c.response.time - g0.time <= 180 ? g0.tcpa : c.response?.tcpa;
+    parts.early = left == null ? 0 : left >= early ? 1 : left >= late ? 0.5 : 0;
+  }
+  if ('alteration' in weights) {
+    let v = 0;
+    // Rules 14 and 15 want starboard; keeping out of the way under Rule 18 may go either side.
+    const starboardOnly = /^Rule 1[45]/.test(k.rule);
+    if (ft) v = ft.dir > 0 || !starboardOnly ? (Math.abs(c.maxTurn) >= g.apparentTurn ? 1 : 0.5) : 0;
+    else if (basis === 'giveway') v = c.maxSlow >= g.apparentSlow ? 1 : c.maxSlow >= ANSWER_SLOW ? 0.5 : 0;
+    parts.alteration = nibbling ? Math.max(0, v - 0.5) : v;
+  }
+  if ('avoid' in weights) {
+    const rel = k.graded?.relBearing ?? ft?.rel ?? c.track.rel;
+    const forward = rel < 90 || rel > 270;
+    const dir = ft?.dir ?? 0;
+    const wrong = forward ? dir < 0 && k.graded?.overtaking !== 'own' : (rel < 180 && dir > 0) || (rel > 180 && dir < 0);
+    parts.avoid = wrong ? 0 : 1;
+  }
+  if ('held' in weights) parts.held = k.held;
+  parts.domain = domain ?? 1;
+  let total = 0;
+  let used = weights;
+  // A stand-on vessel that was not kept clear may act as she must: only the passing counts.
+  if (basis === 'standon' && domain != null && domain < g.standOnSafe) used = { domain: 1 };
+  for (const [key, w] of Object.entries(used)) total += w * parts[key];
+  if (c.collided) total = 0;
+  return {
+    total: Math.round(total * 100), basis, nibbles, nibbling, clearTurn: big >= 0,
+    parts: Object.entries(used).map(([key, weight]) => ({ key, label: SCORE_LABELS[key], weight, value: parts[key] }))
+  };
+}
+
+/** Mean score over the cards that have one. */
+export function scoreSummary(rows) {
+  const scored = rows.filter((r) => r.score && Number.isFinite(r.score.total));
+  if (!scored.length) return { count: 0, mean: null, lowest: null };
+  const totals = scored.map((r) => r.score.total);
+  return { count: scored.length, mean: Math.round(totals.reduce((a, b) => a + b, 0) / totals.length), lowest: Math.min(...totals) };
+}
 
 /**
  * One row per encounter, a collision first, then the closest passing first,
@@ -259,6 +430,7 @@ export function summariseEncounters(log) {
     const substantial = Math.abs(c.maxTurn) >= g.apparentTurn || c.maxSlow >= g.apparentSlow;
     const quiet = Math.abs(c.maxTurn) < 5 && c.maxSlow < 0.1 && c.maxGain < 0.1;
     let timing = 'none';
+    let held = 1;
     if (action?.preRisk || c.unseen) {
       // Nothing to grade: the order came before the risk, or she was never a contact.
     } else if (role === 'radar') {
@@ -278,6 +450,7 @@ export function summariseEncounters(log) {
         if (timing === 'late') notes.push(`Action came with under ${late / 60} minutes to the CPA, late by this exercise's guide (Rule 16: early and substantial action).`);
         if (!substantial) notes.push(`A small alteration is hard to see from the other ship (Rule 8(b)); this exercise looks for ${g.apparentTurn}° or more, or half speed.`);
       }
+      if (/^Rule 14/.test(rule) && c.firstTurn?.dir < 0) notes.push('Altered to port in a head-on situation: Rule 14(a) has each vessel alter course to starboard.');
     } else if (role === 'standon') {
       if (!action) {
         notes.push(quiet ? 'Kept course and speed as the stand-on vessel (Rule 17(a)(i)).'
@@ -288,14 +461,20 @@ export function summariseEncounters(log) {
         if (closeQuarters) {
           notes.push('Acted at close quarters as the stand-on vessel: Rule 17(b) requires the action that best aids avoiding collision.');
         } else if (crossingFromPort && dir < 0) {
+          held = 0;
           notes.push('Altered to port for a vessel on your port side: Rule 17(c) says avoid this if the circumstances allow.');
         } else if ((Math.abs(action.targetTurn) >= 10 || action.targetSlow >= 0.2)
           && action.cpa > c.cpa0 + 0.1 * NM && action.cpa >= action.cpaPeak - 1 && action.cpa >= c.riskCpa / 2) {
+          held = 0.4;
           notes.push('She was already acting and the CPA was opening when you acted; as the stand-on vessel keep course and speed (Rule 17(a)(i)).');
         } else if (Math.abs(action.targetTurn) >= 10 || action.targetSlow >= 0.2) {
           notes.push('She had altered course or speed but the CPA was not opening: Rule 17(a)(ii) allows you to act. If in doubt, give the Rule 34(d) signal.');
         } else {
           notes.push('You acted before she did: Rule 17(a)(ii) allows it once it is apparent she is not taking appropriate action. If in doubt, give the Rule 34(d) signal.');
+          if (action.tcpa >= early) {
+            held = 0.4;
+            notes.push(`With ${early / 60} minutes or more to the CPA that was not yet apparent, by this exercise's guide.`);
+          }
         }
       }
     }
@@ -303,8 +482,18 @@ export function summariseEncounters(log) {
     else if (action?.shared) notes.push(`The same order was also the first for ${action.shared} other contact${action.shared > 1 ? 's' : ''}.`);
     const outcome = c.collided ? 'collision' : c.lost ? 'lost' : c.passedAt != null ? 'passed' : 'open';
     const passing = Number.isFinite(c.minRange) ? c.minRange : null;
-    const closePass = !c.collided && passing != null && passing < c.riskCpa / 2;
-    if (closePass) notes.push(`Passed inside ${(c.riskCpa / 2 / NM).toFixed(2)} nm.`);
+    const score = scoreCard(c, { role, rule, graded, held }, log);
+    if (score.nibbling && !c.unseen && ['giveway', 'headon', 'radar'].includes(score.basis)) {
+      // One note for small alterations: this one says more than the general one.
+      const general = notes.findIndex((n) => n.startsWith('A small alteration is hard to see'));
+      if (general >= 0) notes.splice(general, 1);
+      notes.push(`${score.nibbles} small alterations of under ${g.minTurn}° each${score.clearTurn ? ' came before a clear one' : ', and no clear one'}: `
+        + `one early, substantial alteration shows the other ship what you are doing (Rule 8(b)). This exercise counts ${g.minTurn}° or more, and looks for ${g.apparentTurn}°.`);
+    }
+    const closePass = !c.collided && c.domainAt != null && c.minDomain < 1;
+    if (closePass) {
+      notes.push(`She came inside your ship domain, ${domainWhere(c.domainAt)} (${c.minDomain.toFixed(2)} of the way out to its edge). This exercise's guide: ${domainGuide(c.domainAt.safe)}.`);
+    }
     if (c.lost) notes.push('Track lost before she was past and clear.');
     if (c.sightAt != null && c.role === 'radar') {
       notes.push(graded?.inSight ? 'She came into sight only at close quarters; your order was given in sight.'
@@ -317,7 +506,8 @@ export function summariseEncounters(log) {
       action, timing, response: c.response ? { ...c.response, after: action ? c.response.time - action.time : null } : null,
       turned: Math.round(c.maxTurn), slowed: Math.round(c.maxSlow * 100), substantial,
       passing, clearance: Number.isFinite(c.minClear) ? c.minClear : null,
-      outcome, passed: outcome === 'passed', closePass, notes
+      outcome, passed: outcome === 'passed', closePass, notes,
+      domain: c.domainAt ? { ...c.domainAt } : null, score
     };
   });
   return rows.sort((p, q) => (q.outcome === 'collision') - (p.outcome === 'collision')
