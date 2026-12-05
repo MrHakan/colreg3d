@@ -24,7 +24,7 @@ import {
 } from './sim-core.js';
 import { createShipMaterials, buildShip } from './ship-models.js';
 import { createEncounterLog, noteOrders, trackEncounters, summariseEncounters, recordCollision, overtakingView, scoreSummary } from './debrief.js';
-import { safeDistance } from './domain.js';
+import { safeDistance, domainOutline, domainRange } from './domain.js';
 import { IMAZU_CASE_NUMBERS, imazuCaseNumber, imazuLabel } from './imazu.js';
 import { buildWorld } from './sim-world.js';
 import { makeGlowTexture, LIGHT_COLOURS } from './lights.js';
@@ -198,6 +198,23 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   );
   towLines.frustumCulled = false;
   root.add(towLines);
+
+  // Own ship's domain outline on the water, shown only in overhead view (skipped in Lite FX).
+  const domainUnitPts = domainOutline(1).slice(0, -1);
+  const domainPos = new Float32Array(domainUnitPts.length * 3);
+  for (let i = 0; i < domainUnitPts.length; i++) {
+    domainPos[i * 3] = -domainUnitPts[i][0];     // starboard is -X in the scene frame
+    domainPos[i * 3 + 1] = 0;
+    domainPos[i * 3 + 2] = domainUnitPts[i][1];  // ahead is +Z in the scene frame
+  }
+  const domainRing = new THREE.LineLoop(
+    new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(domainPos, 3)),
+    new THREE.LineBasicMaterial({ color: 0x62cfe9, transparent: true, opacity: 0.42, depthWrite: false, fog: false })
+  );
+  domainRing.renderOrder = 3;
+  domainRing.frustumCulled = false;
+  domainRing.visible = false;
+  root.add(domainRing);
 
   let world = null;
   let session = null;
@@ -391,6 +408,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     for (const v of visuals.values()) disposeVisual(v);
     visuals.clear();
     if (session.ownVisual) disposeVisual(session.ownVisual);
+    domainRing.visible = false;
     session = null;
     selectedId = null;
   }
@@ -836,6 +854,27 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     pos.needsUpdate = true;
   }
 
+  function isDomainIntruded(own, ships, safe) {
+    for (const s of ships) {
+      if (s.towedBy || s.alive === false || s.status === 'moored') continue;
+      if (domainRange(own, s, safe).r < 1) return true;
+    }
+    return false;
+  }
+
+  function updateDomainRing() {
+    if (view !== 'overhead' || scene.lite) { domainRing.visible = false; return; }
+    const safe = assessContext().safeDistance;
+    const at = poseOf(session.own);
+    const intruded = isDomainIntruded(session.own, session.traffic.ships, safe);
+    domainRing.visible = true;
+    domainRing.position.set(-at.e, 0.45 + session.sea.chop * 0.35, at.n);
+    domainRing.rotation.y = -at.heading * RAD;
+    domainRing.scale.set(safe, 1, safe);
+    domainRing.material.color.setHex(intruded ? 0xe2a33e : 0x62cfe9);
+    domainRing.material.opacity = intruded ? 0.85 : 0.42;
+  }
+
   /* ── Frame ─────────────────────────────────────────────────────────── */
 
   let syncMark = 0;
@@ -863,6 +902,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     updateCamera();
     updateShipLights(f.dt);
     updateTowLines();
+    updateDomainRing();
     world?.update(session.time, {
       camera, dayMix: scene.dayMix ?? 0, fogFar: session.vis.fogFar, restricted: session.vis.restricted,
       chop: session.sea.chop, lineOfSight, glowScale, frameDt: f.dt, lite: !!scene.lite
@@ -1086,6 +1126,32 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       g.fillStyle = grad;
       g.fillRect(0, 0, size, size);
     }
+    // Own ship's domain outline (dashed, rotated to own heading; warn colour while intruded).
+    const h = own.heading * RAD;
+    const sinH = Math.sin(h), cosH = Math.cos(h);
+    const safe = assessContext().safeDistance;
+    const domainIntruded = isDomainIntruded(own, traffic.ships, safe);
+    const domainPts = domainOutline(safe);
+    g.save();
+    g.beginPath();
+    for (let i = 0; i < domainPts.length; i++) {
+      const [stbd, fwd] = domainPts[i];
+      const de = fwd * sinH + stbd * cosH;
+      const dn = fwd * cosH - stbd * sinH;
+      const [x, y] = toScreen(own.e + de, own.n + dn);
+      if (i === 0) g.moveTo(x, y);
+      else g.lineTo(x, y);
+    }
+    g.closePath();
+    if (domainIntruded) {
+      g.fillStyle = 'rgba(226, 163, 62, 0.14)';
+      g.fill();
+    }
+    g.setLineDash([4, 3]);
+    g.lineWidth = domainIntruded ? 1.6 : 1.1;
+    g.strokeStyle = domainIntruded ? 'rgba(226, 163, 62, 0.92)' : 'rgba(98, 207, 233, 0.48)';
+    g.stroke();
+    g.restore();
     // Aids to navigation.
     g.fillStyle = 'rgba(160, 230, 255, 0.85)';
     for (const aid of world?.aids ?? []) {
@@ -1094,9 +1160,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       g.fillRect(x - 1.2, y - 1.2, 2.4, 2.4);
     }
     // Heading line and own vector.
-    const h = own.heading * RAD;
     g.strokeStyle = 'rgba(235, 245, 240, 0.75)';
-    g.beginPath(); g.moveTo(c, c); g.lineTo(c + Math.sin(h) * R, c - Math.cos(h) * R); g.stroke();
+    g.beginPath(); g.moveTo(c, c); g.lineTo(c + sinH * R, c - cosH * R); g.stroke();
     const vecT = 360;     // six-minute true vectors
     // Targets.
     const danger = new Set((session.alerts ?? []).filter((a) => a.level >= 2).map((a) => a.id.split(':')[1]));
@@ -1332,12 +1397,27 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     return parts.join(', ');
   };
 
+  const scoreBand = (n) => (n >= 80 ? 'good' : n >= 50 ? 'fair' : 'poor');
+
   /* One card per encounter: risk, your order, the ship's answer and the passing distance. */
   function renderEncounters(rows) {
     const list = $('debrief-encounters');
     const none = $('debrief-none');
     const more = $('debrief-more');
+    const scoreLine = $('debrief-score');
+    const guideLine = $('debrief-guide');
     if (!list) return;
+    const summary = scoreSummary(rows);
+    if (scoreLine) {
+      scoreLine.hidden = summary.count === 0;
+      if (summary.count > 0) {
+        scoreLine.textContent = `Mean score ${summary.mean} over ${summary.count} encounter${summary.count === 1 ? '' : 's'} · lowest ${summary.lowest}`;
+        scoreLine.dataset.band = scoreBand(summary.mean);
+      } else {
+        delete scoreLine.dataset.band;
+      }
+    }
+    if (guideLine) guideLine.hidden = summary.count === 0;
     if (none) none.hidden = rows.length > 0;
     if (more) {
       more.hidden = rows.length <= DEBRIEF_CARDS;
@@ -1357,6 +1437,13 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       li.dataset.outcome = r.outcome;
       const head = el('div', 'voy-enc__head');
       head.append(el('span', 'voy-enc__name', r.name), el('span', 'voy-enc__rule', `${r.rule} · ${ROLE_WORDS[r.role] ?? r.role}`));
+      if (r.score && Number.isFinite(r.score.total)) {
+        const band = scoreBand(r.score.total);
+        const badge = el('span', 'voy-enc__score', `${r.score.total} / 100`);
+        badge.dataset.band = band;
+        badge.setAttribute('aria-label', `Score ${r.score.total} out of 100, ${band}`);
+        head.append(badge);
+      }
       const facts = el('dl', 'voy-enc__facts');
       const fact = (k, val) => {
         const row = el('div', 'voy-enc__fact');
@@ -1387,6 +1474,26 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       bar.style.setProperty('--ach', ((r.passing ?? 0) / scale).toFixed(3));
       bar.append(el('span', 'voy-enc__pred'), el('span', 'voy-enc__ach'));
       li.append(head, el('p', 'voy-enc__situation', r.situation), facts, bar);
+      if (r.score?.parts?.length) {
+        const parts = el('ul', 'voy-enc__parts');
+        parts.setAttribute('aria-label', 'Score breakdown');
+        for (const p of r.score.parts) {
+          const pct = Math.round(clamp(p.value, 0, 1) * 100);
+          const wt = Math.round(p.weight * 100);
+          const item = el('li', 'voy-enc__part');
+          item.dataset.band = scoreBand(pct);
+          const label = el('span', 'voy-enc__part-label', p.label);
+          label.append(el('span', 'voy-enc__part-wt', ` (${wt}%)`));
+          const track = el('span', 'voy-enc__part-bar');
+          track.setAttribute('aria-hidden', 'true');
+          const fill = el('i');
+          fill.style.width = `${pct}%`;
+          track.append(fill);
+          item.append(label, track, el('span', 'voy-enc__part-val', `${pct}%`));
+          parts.append(item);
+        }
+        li.append(parts);
+      }
       if (r.notes.length) {
         const notes = el('ul', 'voy-enc__notes');
         notes.append(...r.notes.map((t) => el('li', null, t)));
@@ -1775,6 +1882,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       world?.dispose();
       root.removeFromParent();
       towLines.geometry.dispose(); towLines.material.dispose();
+      domainRing.geometry.dispose(); domainRing.material.dispose();
       glowTexture.dispose(); wakeTexture.dispose(); wakeGeo.dispose();
       shapeMat.dispose(); Object.values(shapeGeo).forEach((g) => g.dispose());
       materials.dispose();
