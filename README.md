@@ -5,7 +5,7 @@ a two-vessel encounter explorer and a ship-handling simulation with random
 traffic. Three.js is vendored; the application makes no third-party requests and
 works on GitHub Pages project paths.
 
-**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.7.0
+**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.8.0
 
 ![Night passage in the ship-handling simulation: a container ship under way at half ahead with the conning panel and radar](docs/night-passage.jpg)
 
@@ -119,6 +119,9 @@ controllers. Pure modules can be tested in Node without a browser or WebGL.
 | `js/scene.js` | Renderer, ocean, lighting, camera, and frame lifecycle |
 | `js/ship-models.js` | Procedural hulls and superstructures for 13 vessel types plus the trainer vessel, with Annex I light mounts |
 | `js/sim-core.js` | Pure simulation: ship specs and statuses, light mounting, light characters, own-ship manoeuvring, target assessment (Rules 13–19), scenarios, AI traffic |
+| `js/imazu.js` | The 22 Imazu encounter cases (Sawada et al. 2021, Table 4) and their layout in this app's frame |
+| `js/domain.js` | Own ship's four-quadrant ship domain and the safe distance it is scaled from |
+| `js/debrief.js` | Encounter log, debrief notes and the per-encounter score |
 | `js/sim-world.js` | Strait, harbour and open-sea terrain, towns, the bridge, port, lighthouses and buoys |
 | `js/voyage.js` | Simulation mode: ships, lights, wakes, cameras, radar, HUD, alerts and debrief |
 | `js/main.js` | Boot orchestration, mode switching, preferences, PWA, and shell UI |
@@ -214,6 +217,34 @@ flash metadata through the data-to-scene adapter.
 The simulation is a training aid with simplified ship dynamics and an
 autonomous traffic model; it is not a type-approved bridge simulator.
 
+**Imazu drill.** The fourth scenario runs one of the 22 Imazu encounter
+situations (H. Imazu, 1987, PhD thesis, University of Tokyo), one to three
+ships each, with the coordinates of Table 4 in Sawada, Sato and Majima (2021),
+*J. Mar. Sci. Technol.* 26:509–524,
+[doi:10.1007/s00773-020-00755-0](https://doi.org/10.1007/s00773-020-00755-0).
+The paper's frame (its Fig. 8) has X north, Y east and ψ clockwise from X, so
+its numbers are already nautical: north = X, east = Y, course = ψ mod 360.
+Own ship starts 6 nm south of the meeting point at the ahead order nearest
+12 knots and is done within half a mile of the waypoint 6 nm north of it. Every
+target heads for the meeting point at the speed that brings her there with own
+ship and holds course and speed whatever own ship does; as in the paper, the
+targets also ignore one another, so with own ship clear they cross the meeting
+point together. Wind sets no leeway on own ship in the drill, so the geometry
+stays the paper's. As printed, case 8 repeats case 5 and case 22 repeats case 15.
+
+**Debrief score.** Each risk vessel's card is scored out of 100 after the
+rubric in captv89/autonomous-vessel-navigation (`src/evaluation/colregs.py`):
+early and readily apparent action as the give-way vessel, with a string of
+small alterations (nibbling) marked down; an alteration to starboard head-on;
+course and speed held as the stand-on vessel until Rule 17(a)(ii) or 17(b)
+applies; no alteration to port for a radar-only contact forward of the beam;
+and the passing distance judged against own ship's domain. The domain is four
+quarter-ellipses reaching 1.5× a safe distance ahead, 0.5× astern, 1.2× to
+starboard and 0.8× to port; the safe distance grows with own ship's length and
+shrinks in the narrow strait (the drill uses the paper's 0.5 nm). The weights,
+the 10° smallest counted alteration and every distance are this exercise's
+guides, not COLREG numbers.
+
 The encounter explorer is a **stateless, constant-course teaching model for two
 power-driven vessels in sight of each other**. Overtaking is tested before
 head-on/crossing, with closing range rather than scalar speed alone establishing
@@ -230,6 +261,14 @@ The dataset summarizes the rules; it does not replace the official publication.
 Primary reference: [USCG Navigation Rules, International and Inland](https://www.navcen.uscg.gov/navigation-rules-amalgamated).
 Lights, shapes, and a common hull are exaggerated for legibility; this is not a
 photometric or vessel-size simulator. Do not use it for navigation.
+
+## License
+
+colreg3d is free software under the GNU General Public License, version 3
+(see `LICENSE`). Third-party material and its notices are listed in
+`THIRD_PARTY_NOTICES`: Three.js (MIT, `vendor/three/LICENSE`) and the Imazu
+case data, domain shape and scoring rubric adapted from
+captv89/autonomous-vessel-navigation (MIT).
 
 ## Deployment and dependencies
 

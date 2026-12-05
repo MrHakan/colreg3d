@@ -5,14 +5,14 @@ import { readFile, mkdir } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright');
 const root = resolve(new URL('..', import.meta.url).pathname);
-let revision = '1.7.0';
+let revision = '1.8.0';
 const server = createServer(async (request, response) => {
   try {
     const pathname = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).replace(/^\/colreg3d/, '') || '/';
     const path = resolve(root, `.${pathname === '/' ? '/index.html' : pathname}`);
     if (!path.startsWith(`${root}/`)) { response.writeHead(403).end(); return; }
     let content = await readFile(path);
-    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.7.0'", `APP_VERSION = '${revision}'`));
+    if (path.endsWith('/sw.js')) content = Buffer.from(content.toString().replace("APP_VERSION = '1.8.0'", `APP_VERSION = '${revision}'`));
     response.setHeader('Content-Type', ({ '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' })[extname(path)] || 'application/octet-stream');
     response.setHeader('Cache-Control', 'no-store'); response.end(content);
   } catch { response.writeHead(404).end(); }
@@ -221,7 +221,12 @@ try {
       cards: document.querySelectorAll('#voy-debrief-encounters .voy-enc').length,
       none: document.getElementById('voy-debrief-none').hidden,
       outcome: first?.dataset.outcome ?? null,
-      facts: [...(first?.querySelectorAll('.voy-enc__fact dt') ?? [])].map((dt) => dt.textContent)
+      facts: [...(first?.querySelectorAll('.voy-enc__fact dt') ?? [])].map((dt) => dt.textContent),
+      score: first?.querySelector('.voy-enc__head .voy-enc__score')?.textContent ?? null,
+      band: first?.querySelector('.voy-enc__score')?.dataset.band ?? null,
+      parts: [...(first?.querySelectorAll('.voy-enc__parts .voy-enc__part') ?? [])].length,
+      scoreLine: document.getElementById('voy-debrief-score').hidden ? null : document.getElementById('voy-debrief-score').textContent,
+      guide: !document.getElementById('voy-debrief-guide').hidden
     };
   });
   assert.equal(debrief.result, 'collision');
@@ -234,6 +239,14 @@ try {
   assert.equal(debrief.none, true);
   assert.equal(debrief.outcome, 'collision');
   assert.deepEqual(debrief.facts, ['Risk seen', 'Your order', 'Ship answered', 'Largest change', 'Collision']);
+  // The card shows her score out of 100 and its parts; the dialog the mean and the guide line.
+  assert.equal(debrief.rows[0].score.total, 0);
+  assert.equal(debrief.score, '0 / 100');
+  assert.equal(debrief.band, 'poor');
+  assert.equal(debrief.parts, debrief.rows[0].score.parts.length);
+  assert.ok(debrief.parts > 0);
+  assert.match(debrief.scoreLine ?? '', /^Mean score \d+ over \d+ encounters? · lowest 0$/);
+  assert.equal(debrief.guide, true);
   await page.evaluate(() => __COLREG__.voyage.start({ scenario: 'strait', ship: 'container', visibility: 'fog', seed: 5 }));
   assert.equal(await page.evaluate(() => __COLREG__.voyage.settings.visibility), 'fog');
   await page.waitForFunction(() => [...document.querySelectorAll('.voy-alert')].some((alert) => /Rule (6|19)/.test(alert.textContent)));
@@ -246,6 +259,35 @@ try {
   await page.waitForFunction(() => __COLREG__.scene.dayMix < 0.05 && __COLREG__.scene.waterLamps > 0, null, { timeout: 15000 });
   assert.equal(await page.evaluate(() => __COLREG__.scene.haze), 0);
   if (daylight === 'day') await page.click('#btn-daylight');
+  // Imazu drill: the case list, one case's ships, and a score on her debrief row.
+  const drillUi = await page.evaluate(() => {
+    document.querySelector('[data-voy-scenario="imazu"]').click();
+    const field = document.getElementById('voy-drill-field'), select = document.getElementById('voy-drill');
+    select.value = '13'; select.dispatchEvent(new Event('change'));
+    return { hidden: field.hidden, options: select.options.length, label: select.options[12].textContent, setting: __COLREG__.voyage.settings.drill };
+  });
+  assert.deepEqual(drillUi, { hidden: false, options: 22, label: 'Case 13 · 3 ships: head-on, crossing from port ×2', setting: 13 });
+  const drill = await page.evaluate(() => {
+    const v = __COLREG__.voyage;
+    const s = v.start({ scenario: 'imazu', drill: 2, ship: 'container', visibility: 'clear', seed: 4 });
+    const ships = s.traffic.ships.length;
+    v.advance(600);
+    s.own.helm = 20;
+    for (let i = 0; i < 300 && s.own.heading < 50; i++) v.advance(1);
+    s.own.helm = 0;
+    v.advance(1500);
+    return {
+      ships, label: s.label, result: s.result?.kind ?? null, mean: v.score().mean,
+      rows: v.encounters().map((r) => ({ basis: r.score.basis, total: r.score.total, close: r.closePass }))
+    };
+  });
+  assert.equal(drill.ships, 1);
+  assert.match(drill.label, /^Imazu drill · case 2 · /);
+  assert.notEqual(drill.result, 'collision');
+  assert.equal(drill.rows.length, 1);
+  assert.deepEqual(drill.rows[0], { basis: 'giveway', total: 100, close: false });
+  assert.equal(drill.mean, 100);
+  await page.evaluate(() => document.querySelector('[data-voy-scenario="strait"]').click());   // saved setup back to the strait
   await page.evaluate(() => __COLREG__.voyage.start({ scenario: 'strait', ship: 'container', visibility: 'fog', seed: 5 }));
   await page.reload(); await ready(page);
   assert.equal(await page.evaluate(() => [document.documentElement.dataset.mode, __COLREG__.voyage.settings.scenario]).then((v) => v.join()), 'voyage,strait');
@@ -283,7 +325,7 @@ try {
   console.log('PASS: all modes at 1440, 768, and 390 pixels');
 
   // The running worker must serve its installed snapshot even after a new install.
-  revision = '1.7.1';
+  revision = '1.8.1';
   await page.evaluate(async () => { const reg = await navigator.serviceWorker.getRegistration(); await reg.update(); });
   await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.getRegistration()).waiting));
   await page.waitForFunction(() => [...document.querySelectorAll('.toast__action')].some((button) => button.textContent === 'Reload'));
@@ -291,7 +333,7 @@ try {
     const channel = new MessageChannel();
     const status = new Promise((done) => { channel.port1.onmessage = (event) => done(event.data.appVersion); });
     navigator.serviceWorker.controller.postMessage({ type: 'GET_STATUS' }, [channel.port2]); return status;
-  }), '1.7.0');
+  }), '1.8.0');
   // The click waits for the reload it starts, so it gets the navigation timeout too.
   await Promise.all([
     page.waitForEvent('load', { timeout: 90_000 }),

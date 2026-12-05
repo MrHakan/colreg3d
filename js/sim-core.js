@@ -19,6 +19,7 @@
 
 import { norm360, angleDelta, resolveLight, STARBOARD_X } from './navigation.js';
 import { classifyEncounter } from './encounter.js';
+import { imazuLayout, imazuCaseNumber, IMAZU_RUN, IMAZU_SAFE, IMAZU_ARRIVE } from './imazu.js';
 
 export const KN = 0.514444;          // m/s per knot
 export const NM = 1852;              // metres per nautical mile
@@ -452,7 +453,7 @@ export function stepOwnShip(st, dt) {
   // Wind pushes her sideways (leeway, settling over ~20 s); current sets her bodily.
   const env = st.env;
   if (env) {
-    if (env.windKn) {
+    if (env.windKn && env.leeway !== false) {
       const to = (env.windFrom + 180) * RAD;
       const beam = (Math.sin(to) * Math.cos(h) - Math.cos(to) * Math.sin(h)) * env.windKn * KN;
       st.leeway += (LEEWAY * beam - st.leeway) * (1 - Math.exp(-dt / 20));
@@ -954,6 +955,8 @@ export const SCENARIOS = Object.freeze({
     objective: 'Unberth, clear the harbour entrance and reach the fairway buoy.',
     narrow: true,
     narrowAt: (e, n) => n > -3300 && Math.abs(e) < 1400,
+    /** 1 inside the harbour limits, easing to open water over 1500 m beyond them (safe distance). */
+    narrowness: (e, n) => clamp(1 - Math.max(-3300 - n, Math.abs(e) - 1400, 0) / 1500, 0, 1),
     harbour: HARBOUR,
     start: (spec) => ({ e: -700, n: HARBOUR.quayN - spec.B / 2 - 1.5, heading: 90, telegraph: 0 }),
     isLand: (e, n) => n > HARBOUR.coastN(e) || HARBOUR.breakwaters.some((r) => rect(e, n, r)),
@@ -1180,8 +1183,60 @@ export const SCENARIOS = Object.freeze({
       const moving = ships.filter((s) => s.routeKey === 'open' && !s.towedBy).length;
       if (moving < densityCount(ctx.density, [5, 8, 12])) this.spawnEncounter(ctx, own, add);
     }
+  },
+  imazu: {
+    id: 'imazu',
+    label: 'Imazu drill',
+    brief: 'One of the 22 Imazu encounters (Imazu 1987, as tabulated by Sawada et al. 2021): one to three ships on collision courses, all timed to meet you at the same point. They hold course and speed whatever you do.',
+    objective: 'Make good 000° to the waypoint 12 nautical miles ahead and reach it within half a mile, keeping clear as the rules require.',
+    narrow: false,
+    narrowAt: () => false,
+    /** The paper's safe passing distance, the same for every ship here. */
+    safeDistance: IMAZU_SAFE,
+    /** The debrief follows every target from the start: the farthest begins 12 nm off. */
+    pickup: (2 * IMAZU_RUN + 1) * NM,
+    /** Targets hold their tracks over the ground, so wind does not set own ship off hers either. */
+    leeway: false,
+    start: (spec) => ({ e: 0, n: -IMAZU_RUN * NM, heading: 0, telegraph: imazuTelegraph(spec) }),
+    isLand: () => false,
+    heightAt: () => -60,
+    terrain: null,
+    obstacles: [],
+    progress: (own) => clamp(1 - Math.hypot(own.e, own.n - IMAZU_RUN * NM) / (2 * IMAZU_RUN * NM), 0, 1),
+    done: (own) => Math.hypot(own.e, own.n - IMAZU_RUN * NM) < IMAZU_ARRIVE,
+    warnings: () => [],
+    aids: () => [],
+    houses: () => [],
+    /** The case's targets, timed against own ship's speed at her drill order. */
+    populate(ctx, own, add) {
+      const { rng } = ctx;
+      const start = this.start(own.spec);
+      const speed = telegraphEntry(start.telegraph).frac * own.spec.maxSpeedKn * KN;
+      const layout = imazuLayout(ctx.drillCase, speed);
+      for (const t of layout.targets) {
+        const type = weighted(rng, [['container', 4], ['bulk', 3], ['tanker', 3], ['coaster', 3], ['lng', 1]]);
+        const h = t.heading * RAD;
+        const far = [t.e + Math.sin(h) * 60000, t.n + Math.cos(h) * 60000];
+        const s = add(entity(type, rng, { status: 'underway', mode: 'route', loop: 'once', route: [[t.e, t.n], far], speedKn: t.speed / KN, heading: t.heading }));
+        s.drill = true;
+      }
+    },
+    maintain() {}
   }
 });
+
+/**
+ * The drill order for the Imazu cases: the ahead order whose speed is
+ * nearest the paper's 12 knots (6 nm in 30 minutes).
+ */
+export function imazuTelegraph(spec) {
+  let best = TELEGRAPH[TELEGRAPH.length - 1];
+  for (const t of TELEGRAPH) {
+    if (t.frac <= 0) continue;
+    if (Math.abs(t.frac * spec.maxSpeedKn - 12) < Math.abs(best.frac * spec.maxSpeedKn - 12)) best = t;
+  }
+  return best.order;
+}
 
 export const SCENARIO_IDS = Object.freeze(Object.keys(SCENARIOS));
 
@@ -1267,7 +1322,7 @@ const asUnderway = (s) => ({ e: s.e, n: s.n, heading: s.heading, speed: Math.max
  * traffic and towards own ship), retires vessels that are done or far away
  * and lets the scenario top the traffic back up.
  */
-export function createTraffic(scenario, { seed = 1, density = 'moderate', own }) {
+export function createTraffic(scenario, { seed = 1, density = 'moderate', own, drillCase = 1 }) {
   const rng = mulberry32(seed);
   const ships = [];
   const byId = new Map();
@@ -1278,7 +1333,7 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own })
   const OWN = 'own';
   let ownRef = null;
   const find = (id) => (id === OWN ? ownRef : byId.get(id));
-  const ctx = { rng, density, scenario, ships };
+  const ctx = { rng, density, scenario, ships, drillCase: imazuCaseNumber(drillCase) };
   const add = (s) => { s.id = nextId++; ships.push(s); byId.set(s.id, s); return s; };
   scenario.populate(ctx, own, add);
 
@@ -1551,6 +1606,8 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own })
       for (let j = i + 1; j < pairs.length; j++) {
         const a = pairs[i], b = pairs[j];
         if (a.tow?.barge === b.id || b.tow?.barge === a.id) continue;
+        // Drill targets keep their straight tracks even through one another, as in the paper.
+        if (a.drill && b.drill) continue;
         if (Math.abs(a.e - b.e) > 5000 || Math.abs(a.n - b.n) > 5000) continue;
         const { cpa, tcpa } = closestApproach(a, b);
         const narrow = narrowAt((a.e + b.e) / 2, (a.n + b.n) / 2);
@@ -1562,6 +1619,7 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own })
           if (!towB) lastMoment(b, a, tcpa, narrow);
           continue;
         }
+        if (a.drill || b.drill) continue;   // drill targets hold course and speed
         const ra = assessTarget(asUnderway(a), asUnderway(b));
         if (!ra.closing) continue;
         let giveA = ra.ownRole === 'giveway', giveB = ra.targetRole === 'giveway';
@@ -1613,7 +1671,7 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own })
     if (!own) return;
     // Towards own ship: strictly by the rules, so the trainee sees them work.
     for (const s of live) {
-      if (distance(s, own) > 7000) continue;
+      if (s.drill || distance(s, own) > 7000) continue;   // drill targets never give way to her
       const { cpa, tcpa } = closestApproach(s, own);
       if (!(tcpa > 0 && tcpa < 900)) continue;
       const narrow = narrowAt(s.e, s.n);
@@ -1638,6 +1696,7 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own })
       for (let j = i + 1; j < live.length; j++) {
         const a = live[i], b = live[j];
         if (a.tow?.barge === b.id || b.tow?.barge === a.id) continue;
+        if (a.drill && b.drill) continue;
         if (!shipsCollide(a, b)) continue;
         for (const s of [a, b]) if (s.prev) { s.e = s.prev[0]; s.n = s.prev[1]; }
         if (shipsCollide(a, b)) {
@@ -1682,7 +1741,8 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own })
       if (!own || !s.alive || s.mode !== 'route' || s.towedBy) continue;
       const d = distance(s, own);
       const opening = (s.e - own.e) * Math.sin(s.heading * RAD) + (s.n - own.n) * Math.cos(s.heading * RAD) > 0;
-      if (d > 16000 || (d > 11000 && opening)) s.alive = false;
+      // Drill targets start up to 12 nm off and stay until they are past and opening.
+      if ((d > 16000 && !s.drill) || (d > 11000 && opening)) s.alive = false;
     }
     for (const s of ships) {
       if (!s.alive && s.tow) { const barge = byId.get(s.tow.barge); if (barge) barge.alive = false; }

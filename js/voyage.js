@@ -23,7 +23,9 @@ import {
   colregEntryId, RUDDER_MAX, distance
 } from './sim-core.js';
 import { createShipMaterials, buildShip } from './ship-models.js';
-import { createEncounterLog, noteOrders, trackEncounters, summariseEncounters, recordCollision, overtakingView } from './debrief.js';
+import { createEncounterLog, noteOrders, trackEncounters, summariseEncounters, recordCollision, overtakingView, scoreSummary } from './debrief.js';
+import { safeDistance, domainOutline, domainRange } from './domain.js';
+import { IMAZU_CASE_NUMBERS, imazuCaseNumber, imazuLabel } from './imazu.js';
 import { buildWorld } from './sim-world.js';
 import { makeGlowTexture, LIGHT_COLOURS } from './lights.js';
 import { visibilityAt, bearingOfLocal, norm360, angleDelta } from './navigation.js';
@@ -54,7 +56,7 @@ export const SEA_STATES = Object.freeze({
   rough: { label: 'Rough', chop: 2, clouds: 0.8, windKn: 28 }
 });
 export const DENSITIES = Object.freeze(['light', 'moderate', 'heavy']);
-export const VOYAGE_DEFAULTS = Object.freeze({ scenario: 'strait', ship: 'container', density: 'moderate', visibility: 'clear', sea: 'moderate' });
+export const VOYAGE_DEFAULTS = Object.freeze({ scenario: 'strait', ship: 'container', density: 'moderate', visibility: 'clear', sea: 'moderate', drill: 1 });
 
 const ROLE_TEXT = { standon: 'Stand-on', giveway: 'Give-way', none: 'No role yet' };
 const TYPE_SHORT = {
@@ -84,7 +86,8 @@ export function sanitiseVoyagePrefs(value) {
     ship: ok('ship', Object.keys(OWN_SHIPS)),
     density: ok('density', DENSITIES),
     visibility: ok('visibility', Object.keys(VISIBILITY)),
-    sea: ok('sea', Object.keys(SEA_STATES))
+    sea: ok('sea', Object.keys(SEA_STATES)),
+    drill: IMAZU_CASE_NUMBERS.includes(v.drill) ? v.drill : VOYAGE_DEFAULTS.drill
   };
 }
 
@@ -195,6 +198,23 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   );
   towLines.frustumCulled = false;
   root.add(towLines);
+
+  // Own ship's domain outline on the water, shown only in overhead view (skipped in Lite FX).
+  const domainUnitPts = domainOutline(1).slice(0, -1);
+  const domainPos = new Float32Array(domainUnitPts.length * 3);
+  for (let i = 0; i < domainUnitPts.length; i++) {
+    domainPos[i * 3] = -domainUnitPts[i][0];     // starboard is -X in the scene frame
+    domainPos[i * 3 + 1] = 0;
+    domainPos[i * 3 + 2] = domainUnitPts[i][1];  // ahead is +Z in the scene frame
+  }
+  const domainRing = new THREE.LineLoop(
+    new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(domainPos, 3)),
+    new THREE.LineBasicMaterial({ color: 0x62cfe9, transparent: true, opacity: 0.42, depthWrite: false, fog: false })
+  );
+  domainRing.renderOrder = 3;
+  domainRing.frustumCulled = false;
+  domainRing.visible = false;
+  root.add(domainRing);
 
   let world = null;
   let session = null;
@@ -388,6 +408,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     for (const v of visuals.values()) disposeVisual(v);
     visuals.clear();
     if (session.ownVisual) disposeVisual(session.ownVisual);
+    domainRing.visible = false;
     session = null;
     selectedId = null;
   }
@@ -402,13 +423,14 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     own.id = -1;
     own.status = 'underway';
     own.entryId = colregEntryId(spec, 'underway');
-    const traffic = createTraffic(scenario, { seed, density: settings.density, own });
+    const drill = scenario.id === 'imazu' ? settings.drill : null;
+    const traffic = createTraffic(scenario, { seed, density: settings.density, own, drillCase: drill ?? 1 });
     session = {
       seed, scenario, own, traffic, time: 0, acc: 0, warpIndex: 0, paused: false, result: null, completed: false,
       vis: VISIBILITY[settings.visibility], sea: SEA_STATES[settings.sea],
       stats: { distance: 0, closest: Infinity, closestName: '', alerts: new Map() },
       active: new Map(), log: [], alerts: [], warnClock: 0, panelClock: 0, radarClock: 0, landClock: 0, hudClock: 0,
-      label: `${scenario.label} · ${shipDef.label}`, ownKey: settings.ship, density: settings.density,
+      label: `${scenario.label}${drill ? ` · case ${drill}` : ''} · ${shipDef.label}`, ownKey: settings.ship, density: settings.density, drill,
       depthAt: (e, n) => (scenario.seabedAt ?? scenario.heightAt).call(scenario, e, n), ukc: null,
       encounters: createEncounterLog(), encounterClock: 0, bankClock: -Infinity
     };
@@ -416,6 +438,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     // The wind keeps one direction for the voyage (to the nearest 10°); the sea state sets its strength.
     own.env = {
       current: scenario.current ?? null, windFrom: Math.round(mulberry32(seed ^ 0x3d1)() * 36) * 10 % 360, windKn: 0,
+      leeway: scenario.leeway !== false,
       depthAt: session.depthAt, isLand: (e, n) => scenario.isLand(e, n)
     };
     session.ownVisual = createVisual(own, true);
@@ -423,7 +446,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     applyConditions();
     applyView();
     hideDebrief();
-    log(`${scenario.label}: ${scenario.objective}`);
+    log(`${scenario.label}${drill ? ` case ${drill}` : ''}: ${scenario.objective}`);
     if (session.vis.restricted) log('Restricted visibility: Rule 19 applies to vessels not in sight. Sound the signals of Rule 35.');
     updateSetupUi();
     updatePanel(true);
@@ -500,7 +523,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       session.completed = true;
       finish('success', scenario.id === 'harbour' ? 'Fairway buoy reached: departure complete.'
         : scenario.id === 'strait' ? 'Northern entrance cleared: strait transit complete.'
-          : 'Eight miles made good: passage complete.');
+          : scenario.id === 'imazu' ? `Waypoint reached: Imazu case ${session.drill} complete.`
+            : 'Eight miles made good: passage complete.');
     }
   }
 
@@ -527,8 +551,12 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   function assessContext() {
     const { own, scenario, vis } = session;
     const narrow = scenario.narrowAt(own.e, own.n);
+    // The safe distance eases between narrow and open water where the scenario says how.
+    const narrowness = scenario.narrowness ? scenario.narrowness(own.e, own.n) : narrow;
     return {
       narrow, visualRange: vis.restricted ? vis.visual : 0, riskCpa: narrow ? 250 : 926,
+      safeDistance: safeDistance(own.spec, { narrow: narrowness, fixed: scenario.safeDistance }),
+      pickup: scenario.pickup,
       overtaking: overtakingView(session.encounters)
     };
   }
@@ -830,6 +858,27 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     pos.needsUpdate = true;
   }
 
+  function isDomainIntruded(own, ships, safe) {
+    for (const s of ships) {
+      if (s.towedBy || s.alive === false || s.status === 'moored') continue;
+      if (domainRange(own, s, safe).r < 1) return true;
+    }
+    return false;
+  }
+
+  function updateDomainRing() {
+    if (view !== 'overhead' || scene.lite) { domainRing.visible = false; return; }
+    const safe = assessContext().safeDistance;
+    const at = poseOf(session.own);
+    const intruded = isDomainIntruded(session.own, session.traffic.ships, safe);
+    domainRing.visible = true;
+    domainRing.position.set(-at.e, 0.45 + session.sea.chop * 0.35, at.n);
+    domainRing.rotation.y = -at.heading * RAD;
+    domainRing.scale.set(safe, 1, safe);
+    domainRing.material.color.setHex(intruded ? 0xe2a33e : 0x62cfe9);
+    domainRing.material.opacity = intruded ? 0.85 : 0.42;
+  }
+
   /* ── Frame ─────────────────────────────────────────────────────────── */
 
   let syncMark = 0;
@@ -857,6 +906,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     updateCamera();
     updateShipLights(f.dt);
     updateTowLines();
+    updateDomainRing();
     world?.update(session.time, {
       camera, dayMix: scene.dayMix ?? 0, fogFar: session.vis.fogFar, restricted: session.vis.restricted,
       chop: session.sea.chop, lineOfSight, glowScale, frameDt: f.dt, lite: !!scene.lite
@@ -1080,6 +1130,32 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       g.fillStyle = grad;
       g.fillRect(0, 0, size, size);
     }
+    // Own ship's domain outline (dashed, rotated to own heading; warn colour while intruded).
+    const h = own.heading * RAD;
+    const sinH = Math.sin(h), cosH = Math.cos(h);
+    const safe = assessContext().safeDistance;
+    const domainIntruded = isDomainIntruded(own, traffic.ships, safe);
+    const domainPts = domainOutline(safe);
+    g.save();
+    g.beginPath();
+    for (let i = 0; i < domainPts.length; i++) {
+      const [stbd, fwd] = domainPts[i];
+      const de = fwd * sinH + stbd * cosH;
+      const dn = fwd * cosH - stbd * sinH;
+      const [x, y] = toScreen(own.e + de, own.n + dn);
+      if (i === 0) g.moveTo(x, y);
+      else g.lineTo(x, y);
+    }
+    g.closePath();
+    if (domainIntruded) {
+      g.fillStyle = 'rgba(226, 163, 62, 0.14)';
+      g.fill();
+    }
+    g.setLineDash([4, 3]);
+    g.lineWidth = domainIntruded ? 1.6 : 1.1;
+    g.strokeStyle = domainIntruded ? 'rgba(226, 163, 62, 0.92)' : 'rgba(98, 207, 233, 0.48)';
+    g.stroke();
+    g.restore();
     // Aids to navigation.
     g.fillStyle = 'rgba(160, 230, 255, 0.85)';
     for (const aid of world?.aids ?? []) {
@@ -1088,9 +1164,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       g.fillRect(x - 1.2, y - 1.2, 2.4, 2.4);
     }
     // Heading line and own vector.
-    const h = own.heading * RAD;
     g.strokeStyle = 'rgba(235, 245, 240, 0.75)';
-    g.beginPath(); g.moveTo(c, c); g.lineTo(c + Math.sin(h) * R, c - Math.cos(h) * R); g.stroke();
+    g.beginPath(); g.moveTo(c, c); g.lineTo(c + sinH * R, c - cosH * R); g.stroke();
     const vecT = 360;     // six-minute true vectors
     // Targets.
     const danger = new Set((session.alerts ?? []).filter((a) => a.level >= 2).map((a) => a.id.split(':')[1]));
@@ -1326,12 +1401,27 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     return parts.join(', ');
   };
 
+  const scoreBand = (n) => (n >= 80 ? 'good' : n >= 50 ? 'fair' : 'poor');
+
   /* One card per encounter: risk, your order, the ship's answer and the passing distance. */
   function renderEncounters(rows) {
     const list = $('debrief-encounters');
     const none = $('debrief-none');
     const more = $('debrief-more');
+    const scoreLine = $('debrief-score');
+    const guideLine = $('debrief-guide');
     if (!list) return;
+    const summary = scoreSummary(rows);
+    if (scoreLine) {
+      scoreLine.hidden = summary.count === 0;
+      if (summary.count > 0) {
+        scoreLine.textContent = `Mean score ${summary.mean} over ${summary.count} encounter${summary.count === 1 ? '' : 's'} · lowest ${summary.lowest}`;
+        scoreLine.dataset.band = scoreBand(summary.mean);
+      } else {
+        delete scoreLine.dataset.band;
+      }
+    }
+    if (guideLine) guideLine.hidden = summary.count === 0;
     if (none) none.hidden = rows.length > 0;
     if (more) {
       more.hidden = rows.length <= DEBRIEF_CARDS;
@@ -1351,6 +1441,13 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       li.dataset.outcome = r.outcome;
       const head = el('div', 'voy-enc__head');
       head.append(el('span', 'voy-enc__name', r.name), el('span', 'voy-enc__rule', `${r.rule} · ${ROLE_WORDS[r.role] ?? r.role}`));
+      if (r.score && Number.isFinite(r.score.total)) {
+        const band = scoreBand(r.score.total);
+        const badge = el('span', 'voy-enc__score', `${r.score.total} / 100`);
+        badge.dataset.band = band;
+        badge.setAttribute('aria-label', `Score ${r.score.total} out of 100, ${band}`);
+        head.append(badge);
+      }
       const facts = el('dl', 'voy-enc__facts');
       const fact = (k, val) => {
         const row = el('div', 'voy-enc__fact');
@@ -1381,6 +1478,26 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       bar.style.setProperty('--ach', ((r.passing ?? 0) / scale).toFixed(3));
       bar.append(el('span', 'voy-enc__pred'), el('span', 'voy-enc__ach'));
       li.append(head, el('p', 'voy-enc__situation', r.situation), facts, bar);
+      if (r.score?.parts?.length) {
+        const parts = el('ul', 'voy-enc__parts');
+        parts.setAttribute('aria-label', 'Score breakdown');
+        for (const p of r.score.parts) {
+          const pct = Math.round(clamp(p.value, 0, 1) * 100);
+          const wt = Math.round(p.weight * 100);
+          const item = el('li', 'voy-enc__part');
+          item.dataset.band = scoreBand(pct);
+          const label = el('span', 'voy-enc__part-label', p.label);
+          label.append(el('span', 'voy-enc__part-wt', ` (${wt}%)`));
+          const track = el('span', 'voy-enc__part-bar');
+          track.setAttribute('aria-hidden', 'true');
+          const fill = el('i');
+          fill.style.width = `${pct}%`;
+          track.append(fill);
+          item.append(label, track, el('span', 'voy-enc__part-val', `${pct}%`));
+          parts.append(item);
+        }
+        li.append(parts);
+      }
       if (r.notes.length) {
         const notes = el('ul', 'voy-enc__notes');
         notes.append(...r.notes.map((t) => el('li', null, t)));
@@ -1641,7 +1758,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
 
   /* ── Setup panel ───────────────────────────────────────────────────── */
 
-  const selects = { ship: $('ship'), density: $('density'), visibility: $('visibility'), sea: $('sea') };
+  const selects = { ship: $('ship'), density: $('density'), visibility: $('visibility'), sea: $('sea'), drill: $('drill') };
   const scenarioButtons = [...document.querySelectorAll('[data-voy-scenario]')];
 
   function persist() {
@@ -1649,12 +1766,21 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     savePrefs?.();
   }
 
+  // The drill cases, labelled with what own ship meets in each.
+  if (selects.drill && !selects.drill.options.length) {
+    for (const n of IMAZU_CASE_NUMBERS) selects.drill.add(new Option(imazuLabel(n), String(n)));
+  }
+
   function updateSetupUi() {
     for (const btn of scenarioButtons) btn.setAttribute('aria-checked', String(btn.dataset.voyScenario === settings.scenario));
-    for (const [key, el] of Object.entries(selects)) if (el && el.value !== settings[key]) el.value = settings[key];
+    const drillField = $('drill-field');
+    if (drillField) drillField.hidden = settings.scenario !== 'imazu';
+    for (const [key, el] of Object.entries(selects)) if (el && el.value !== String(settings[key])) el.value = String(settings[key]);
     const sc = SCENARIOS[settings.scenario];
     hudText('brief', sc.brief);
-    const pending = session && (session.scenario.id !== settings.scenario || session.ownKey !== settings.ship || session.density !== settings.density);
+    const drillPending = settings.scenario === 'imazu' && session?.drill !== settings.drill;
+    const pending = session && (session.scenario.id !== settings.scenario || session.ownKey !== settings.ship
+      || session.density !== settings.density || drillPending);
     if (startButton) startButton.textContent = !session ? 'Start voyage' : pending ? 'Start with these settings' : 'Restart voyage';
     hudText('objective', session ? session.scenario.objective : sc.objective);
   }
@@ -1668,7 +1794,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   }
   for (const [key, el] of Object.entries(selects)) {
     on(el, 'change', () => {
-      settings[key] = el.value;
+      settings[key] = key === 'drill' ? imazuCaseNumber(el.value) : el.value;
       persist();
       if (key === 'visibility' || key === 'sea') {
         applyConditions();
@@ -1745,6 +1871,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     assess: () => (session ? assessAll().list : []),
     /** Encounter debrief rows so far, closest passing first. */
     encounters: () => (session ? summariseEncounters(session.encounters) : []),
+    /** The mean of the encounter scores so far. */
+    score: () => scoreSummary(session ? summariseEncounters(session.encounters) : []),
     /** Advances the simulation by `seconds` at once (tests). */
     advance(seconds) {
       if (!session) return;
@@ -1758,6 +1886,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       world?.dispose();
       root.removeFromParent();
       towLines.geometry.dispose(); towLines.material.dispose();
+      domainRing.geometry.dispose(); domainRing.material.dispose();
       glowTexture.dispose(); wakeTexture.dispose(); wakeGeo.dispose();
       shapeMat.dispose(); Object.values(shapeGeo).forEach((g) => g.dispose());
       materials.dispose();

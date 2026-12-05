@@ -374,9 +374,11 @@
             <dl class="kv" id="voy-debrief-stats"></dl>
             <section class="voy-debrief__encounters" aria-labelledby="voy-debrief-enc-title">
               <h3 class="voy-debrief__subtitle" id="voy-debrief-enc-title">Encounters</h3>
+              <p class="voy-debrief__score" id="voy-debrief-score" hidden></p>
               <p class="voy-debrief__none" id="voy-debrief-none" hidden>No vessel came close enough to pose a risk of collision.</p>
               <ol class="voy-encs" id="voy-debrief-encounters"></ol>
               <p class="voy-debrief__more" id="voy-debrief-more" hidden></p>
+              <p class="voy-debrief__guide" id="voy-debrief-guide" hidden>Score weights and thresholds are this exercise’s guides, not COLREG requirements.</p>
             </section>
             <div class="panel__actions">
               <button class="btn btn--primary" type="button" id="voy-again">Restart same traffic</button>
@@ -660,8 +662,15 @@
               <button class="voy-scenario" type="button" role="radio" aria-checked="false" data-voy-scenario="open">
                 <b>Open sea</b><small>Head-on, crossing, overtaking</small>
               </button>
+              <button class="voy-scenario" type="button" role="radio" aria-checked="false" data-voy-scenario="imazu">
+                <b>Imazu drill</b><small>22 set encounters, 1–3 ships</small>
+              </button>
             </div>
             <p class="field__note" id="voy-brief"></p>
+            <label class="field voy-drill" id="voy-drill-field" hidden>
+              <span class="field__label">Drill case</span>
+              <select class="field__input" id="voy-drill"></select>
+            </label>
 
             <div class="voy-fields">
               <label class="field voy-fields__wide">
@@ -774,7 +783,7 @@
         <span class="stat__k">Cache</span>
         <span class="stat__v" id="stat-sw">checking…</span>
       </span>
-      <span class="stat stat--muted" id="stat-version">v1.7.0</span>
+      <span class="stat stat--muted" id="stat-version">v1.8.0</span>
     </footer>
   </div>
 
