@@ -19,7 +19,7 @@
 
 import { norm360, angleDelta, resolveLight, STARBOARD_X } from './navigation.js';
 import { classifyEncounter } from './encounter.js';
-import { imazuLayout, imazuCaseNumber, IMAZU_RUN, IMAZU_SAFE, IMAZU_ARRIVE } from './imazu.js';
+import { imazuLayout, imazuCaseNumber, IMAZU_RUN, IMAZU_SAFE, IMAZU_ARRIVE, IMAZU_PAST } from './imazu.js';
 
 export const KN = 0.514444;          // m/s per knot
 export const NM = 1852;              // metres per nautical mile
@@ -110,6 +110,34 @@ export function shipName(type, rng) {
   if (type === 'barge') return `Barge ${100 + Math.floor(rng() * 800)}`;
   const small = ['trawler', 'sailboat', 'motorboat'].includes(type);
   return pick(rng, small ? NAMES.small : NAMES.big) + (small && rng() < 0.5 ? ` ${1 + Math.floor(rng() * 20)}` : '');
+}
+
+/**
+ * Picks a vessel name not in `used`, keeping `preferred` when it is free and
+ * falling back to a numbered name if the name list runs out.
+ */
+export function uniqueShipName(type, rng, used, preferred = null) {
+  if (preferred && !used.has(preferred)) return preferred;
+  if (type === 'pilot' || type === 'tug' || type === 'barge') {
+    for (let i = 0; i < 24; i++) {
+      const candidate = shipName(type, rng);
+      if (!used.has(candidate)) return candidate;
+    }
+    const prefix = type === 'pilot' ? 'Pilot' : type === 'tug' ? 'Tug' : 'Barge';
+    for (let n = type === 'barge' ? 100 : 1; ; n++) {
+      const candidate = `${prefix} ${n}`;
+      if (!used.has(candidate)) return candidate;
+    }
+  }
+  const small = ['trawler', 'sailboat', 'motorboat'].includes(type);
+  const pool = small ? NAMES.small : NAMES.big;
+  const free = pool.filter((name) => !used.has(name));
+  if (free.length) return pick(rng, free);
+  const base = preferred && !/\s\d+$/.test(preferred) ? preferred : pick(rng, pool);
+  for (let n = 2; ; n++) {
+    const candidate = `${base} ${n}`;
+    if (!used.has(candidate)) return candidate;
+  }
 }
 
 /** Concrete dimensions for one vessel of a type. */
@@ -1204,6 +1232,14 @@ export const SCENARIOS = Object.freeze({
     obstacles: [],
     progress: (own) => clamp(1 - Math.hypot(own.e, own.n - IMAZU_RUN * NM) / (2 * IMAZU_RUN * NM), 0, 1),
     done: (own) => Math.hypot(own.e, own.n - IMAZU_RUN * NM) < IMAZU_ARRIVE,
+    /** Distance from the drill waypoint (m). */
+    waypointDistance: (own) => Math.hypot(own.e, own.n - IMAZU_RUN * NM),
+    /** Past the waypoint latitude outside the arrival circle (this exercise's guide). */
+    passedWaypoint: (own) => own.n >= IMAZU_RUN * NM && Math.hypot(own.e, own.n - IMAZU_RUN * NM) >= IMAZU_ARRIVE,
+    /** Clearly past the waypoint without reaching the arrival circle (this exercise's guide). */
+    missed: (own) => own.n >= IMAZU_RUN * NM + IMAZU_PAST && Math.hypot(own.e, own.n - IMAZU_RUN * NM) >= IMAZU_ARRIVE,
+    /** Further from the waypoint than at the start by IMAZU_PAST, whichever way she went (this exercise's guide). */
+    strayed: (own) => Math.hypot(own.e, own.n - IMAZU_RUN * NM) >= 2 * IMAZU_RUN * NM + IMAZU_PAST,
     warnings: () => [],
     aids: () => [],
     houses: () => [],
@@ -1334,7 +1370,17 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
   let ownRef = null;
   const find = (id) => (id === OWN ? ownRef : byId.get(id));
   const ctx = { rng, density, scenario, ships, drillCase: imazuCaseNumber(drillCase) };
-  const add = (s) => { s.id = nextId++; ships.push(s); byId.set(s.id, s); return s; };
+  // Separate PRNG for name deduplication so traffic geometry stays identical for a given seed.
+  const nameRng = mulberry32(seed ^ 0x9e3779b9);
+  const usedNames = new Set();
+  const add = (s) => {
+    s.spec.name = uniqueShipName(s.spec.type, nameRng, usedNames, s.spec.name);
+    usedNames.add(s.spec.name);
+    s.id = nextId++;
+    ships.push(s);
+    byId.set(s.id, s);
+    return s;
+  };
   scenario.populate(ctx, own, add);
 
   const precedenceOf = (s) => STATUSES[s.status]?.precedence ?? 1;

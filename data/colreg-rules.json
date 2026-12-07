@@ -461,7 +461,9 @@
       "dayShapes": [
         { "shape": "ball", "count": 1, "arrangement": "highest of three", "rule": "Rule 27(b)(ii)" },
         { "shape": "diamond", "count": 1, "arrangement": "middle of three", "rule": "Rule 27(b)(ii)" },
-        { "shape": "ball", "count": 1, "arrangement": "lowest of three", "rule": "Rule 27(b)(ii)" }
+        { "shape": "ball", "count": 1, "arrangement": "lowest of three", "rule": "Rule 27(b)(ii)" },
+        { "shape": "ball", "count": 2, "arrangement": "vertical line, obstruction side", "rule": "Rule 27(d)(i)" },
+        { "shape": "diamond", "count": 2, "arrangement": "vertical line, safe-pass side", "rule": "Rule 27(d)(ii)" }
       ],
       "quizHints": { "keySignature": "Two reds one side, two greens the other — pass on the green side.", "commonConfusions": ["ram", "diving-operations"] }
     },

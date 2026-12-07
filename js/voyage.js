@@ -25,10 +25,10 @@ import {
 import { createShipMaterials, buildShip } from './ship-models.js';
 import { createEncounterLog, noteOrders, trackEncounters, summariseEncounters, recordCollision, overtakingView, scoreSummary } from './debrief.js';
 import { safeDistance, domainOutline, domainRange } from './domain.js';
-import { IMAZU_CASE_NUMBERS, imazuCaseNumber, imazuLabel } from './imazu.js';
+import { IMAZU_CASE_NUMBERS, IMAZU_ARRIVE, IMAZU_PAST, imazuCaseNumber, imazuLabel } from './imazu.js';
 import { buildWorld } from './sim-world.js';
 import { makeGlowTexture, LIGHT_COLOURS } from './lights.js';
-import { visibilityAt, bearingOfLocal, norm360, angleDelta } from './navigation.js';
+import { visibilityAt, bearingOfLocal, norm360, angleDelta, STARBOARD_X } from './navigation.js';
 
 const RAD = Math.PI / 180;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -59,6 +59,25 @@ export const DENSITIES = Object.freeze(['light', 'moderate', 'heavy']);
 export const VOYAGE_DEFAULTS = Object.freeze({ scenario: 'strait', ship: 'container', density: 'moderate', visibility: 'clear', sea: 'moderate', drill: 1 });
 
 const ROLE_TEXT = { standon: 'Stand-on', giveway: 'Give-way', none: 'No role yet' };
+const BADGE_RADAR = Object.freeze({ role: 'radar', text: '·' });
+const BADGE_GW = Object.freeze({ role: 'giveway', text: 'GW' });
+const BADGE_SO = Object.freeze({ role: 'standon', text: 'SO' });
+const BADGE_NONE = Object.freeze({ role: 'none', text: '·' });
+
+/** Responsibility readout for the selected target panel. */
+export function responsibilityText(a) {
+  if (a.rule === 'Rule 19') return 'Rule 19: no stand-on vessel';
+  if (/^Rule 14/.test(a.rule)) return `Both alter to starboard (${a.rule})`;
+  return `You: ${ROLE_TEXT[a.ownRole] ?? '—'} · She: ${ROLE_TEXT[a.targetRole] ?? '—'}`;
+}
+
+/** Compact target-table role badge; Rule 19 radar-only contacts carry no GW badge. */
+export function roleBadge(a) {
+  if (a.rule === 'Rule 19') return BADGE_RADAR;
+  if (a.ownRole === 'giveway') return BADGE_GW;
+  if (a.ownRole === 'standon') return BADGE_SO;
+  return BADGE_NONE;
+}
 const TYPE_SHORT = {
   container: 'Container', tanker: 'Tanker', bulk: 'Bulker', lng: 'LNG', coaster: 'Cargo', cruise: 'Cruise',
   ferry: 'Ferry', tug: 'Tug', barge: 'Barge', trawler: 'Fishing', sailboat: 'Yacht', motorboat: 'Motor yacht', pilot: 'Pilot'
@@ -239,24 +258,29 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     const group = new THREE.Group();
     let y = m.top;
     const gap = Math.max(m.step ?? 1.5, d * 1.55);
-    const put = (geo, sy, flip, dy = 0) => {
+    const put = (geo, sy, flip, dy = 0, px = m.x ?? 0, py = y, pz = m.z) => {
       const mesh = new THREE.Mesh(geo, shapeMat);
       mesh.scale.set(d, d * sy, d);
-      mesh.position.set(m.x ?? 0, y + dy, m.z);
+      mesh.position.set(px, py + dy, pz);
       if (flip) mesh.rotation.x = Math.PI;
       group.add(mesh);
     };
     for (const def of defs) {
+      const sideX = def.arrangement?.includes('obstruction side') ? -STARBOARD_X * (spec.B / 2 + d)
+        : def.arrangement?.includes('safe-pass side') ? STARBOARD_X * (spec.B / 2 + d) : null;
+      let syPos = m.top;
       for (let i = 0; i < (def.count ?? 1); i++) {
-        if (def.shape === 'ball') put(shapeGeo.ball, 1, false);
-        else if (def.shape === 'cylinder') put(shapeGeo.cylinder, 1.6, false);
-        else if (def.shape === 'diamond') { put(shapeGeo.cone, 0.8, false, d * 0.4); put(shapeGeo.cone, 0.8, true, -d * 0.4); }
+        const px = sideX ?? (m.x ?? 0);
+        const py = sideX != null ? syPos : y;
+        if (def.shape === 'ball') put(shapeGeo.ball, 1, false, 0, px, py);
+        else if (def.shape === 'cylinder') put(shapeGeo.cylinder, 1.6, false, 0, px, py);
+        else if (def.shape === 'diamond') { put(shapeGeo.cone, 0.8, false, d * 0.4, px, py); put(shapeGeo.cone, 0.8, true, -d * 0.4, px, py); }
         else if (def.shape === 'cone') {
           const together = def.arrangement === 'apexes-together';
-          put(shapeGeo.cone, 1, def.arrangement === 'apex downwards' || (together && i === 0));
+          put(shapeGeo.cone, 1, def.arrangement === 'apex downwards' || (together && i === 0), 0, px, py);
           if (together && i === 0) { y -= d * 1.05; continue; }
         } else continue;
-        y -= gap;
+        if (sideX != null) syPos -= gap; else y -= gap;
       }
     }
     return group;
@@ -428,11 +452,12 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     session = {
       seed, scenario, own, traffic, time: 0, acc: 0, warpIndex: 0, paused: false, result: null, completed: false,
       vis: VISIBILITY[settings.visibility], sea: SEA_STATES[settings.sea],
-      stats: { distance: 0, closest: Infinity, closestName: '', alerts: new Map() },
+      stats: { distance: 0, closest: Infinity, closestName: '', alerts: new Map(), waypointClosest: Infinity },
       active: new Map(), log: [], alerts: [], warnClock: 0, panelClock: 0, radarClock: 0, landClock: 0, hudClock: 0,
       label: `${scenario.label}${drill ? ` · case ${drill}` : ''} · ${shipDef.label}`, ownKey: settings.ship, density: settings.density, drill,
       depthAt: (e, n) => (scenario.seabedAt ?? scenario.heightAt).call(scenario, e, n), ukc: null,
-      encounters: createEncounterLog(), encounterClock: 0, bankClock: -Infinity
+      encounters: createEncounterLog(), encounterClock: 0, bankClock: -Infinity,
+      collidedWith: new Set(), waypointWarned: false
     };
     session.stats.minUkc = Infinity;
     // The wind keeps one direction for the voyage (to the nearest 10°); the sea state sets its strength.
@@ -502,7 +527,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     for (const s of traffic.ships) {
       const d = distance(own, s);
       if (d < stats.closest) { stats.closest = d; stats.closestName = s.spec.name; }
-      if (d < (own.spec.L + s.spec.L) / 2 + 30 && shipsCollide(own, s)) {
+      if (!session.collidedWith.has(s.id) && d < (own.spec.L + s.spec.L) / 2 + 30 && shipsCollide(own, s)) {
         finish('collision', `Collision with ${s.spec.name} (${STATUS_LABEL(s)}).`, s);
         return;
       }
@@ -519,12 +544,33 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       finish('grounding', `Touched bottom in ${keel.depth.toFixed(1)} m of water: draught ${own.spec.T} m${keel.squat >= 0.1 ? `, squat ${keel.squat.toFixed(1)} m` : ''}.`);
       return;
     }
+    if (scenario.waypointDistance) {
+      stats.waypointClosest = Math.min(stats.waypointClosest, scenario.waypointDistance(own));
+    }
     if (!session.completed && scenario.done(own)) {
       session.completed = true;
       finish('success', scenario.id === 'harbour' ? 'Fairway buoy reached: departure complete.'
         : scenario.id === 'strait' ? 'Northern entrance cleared: strait transit complete.'
           : scenario.id === 'imazu' ? `Waypoint reached: Imazu case ${session.drill} complete.`
             : 'Eight miles made good: passage complete.');
+      return;
+    }
+    if (!session.completed && scenario.passedWaypoint?.(own)) {
+      const off = Math.min(stats.waypointClosest, scenario.waypointDistance(own));
+      if (!session.waypointWarned) {
+        session.waypointWarned = true;
+        log(`Passed the waypoint ${fmtNm(off)} nm off, outside the ${(IMAZU_ARRIVE / NM).toFixed(1)} nm arrival circle (the exercise's guide).`, 'warn');
+      }
+      if (scenario.missed?.(own)) {
+        session.completed = true;
+        finish('missed', `Waypoint missed: closest ${fmtNm(off)} nm, outside the ${(IMAZU_ARRIVE / NM).toFixed(1)} nm arrival circle `
+          + `(ended ${(IMAZU_PAST / NM).toFixed(0)} nm past the waypoint, the exercise's guide). Imazu case ${session.drill}.`);
+      }
+    }
+    if (!session.completed && scenario.strayed?.(own)) {
+      session.completed = true;
+      finish('missed', `Waypoint missed: ${fmtNm(scenario.waypointDistance(own))} nm from it, ${(IMAZU_PAST / NM).toFixed(0)} nm further `
+        + `than at the start (the exercise's guide). Imazu case ${session.drill}.`);
     }
   }
 
@@ -536,13 +582,16 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   };
 
   function finish(kind, text, other = null) {
-    if (kind === 'collision' && other) recordCollision(session.encounters, session.own, other, session.time, assessContext());
+    if (kind === 'collision' && other) {
+      session.collidedWith.add(other.id);
+      recordCollision(session.encounters, session.own, other, session.time, assessContext());
+    }
     session.result = { kind, text, other: other?.spec.name ?? null, time: session.time };
-    if (kind !== 'success') {
+    if (kind !== 'success' && kind !== 'missed') {
       session.own.speed = 0; session.own.rot = 0;
     }
-    log(text, kind === 'success' ? 'good' : 'bad');
-    if (kind !== 'success') soundHorn(1.2);
+    log(text, kind === 'success' ? 'good' : kind === 'missed' ? 'warn' : 'bad');
+    if (kind !== 'success' && kind !== 'missed') soundHorn(1.2);
     showDebrief();
   }
 
@@ -623,9 +672,11 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       now.add(al.id);
       if (!session.active.has(al.id)) {
         session.active.set(al.id, session.time);
-        const key = al.rule;
-        stats.alerts.set(key, (stats.alerts.get(key) ?? 0) + 1);
-        if (al.level >= 2) log(`${al.rule}: ${al.text}`, al.level >= 3 ? 'bad' : 'warn');
+        if (!al.guide) {
+          const key = al.rule;
+          stats.alerts.set(key, (stats.alerts.get(key) ?? 0) + 1);
+          if (al.level >= 2) log(`${al.rule}: ${al.text}`, al.level >= 3 ? 'bad' : 'warn');
+        }
       }
     }
     for (const id of [...session.active.keys()]) if (!now.has(id)) session.active.delete(id);
@@ -927,6 +978,13 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   function scenarioWarnings() {
     const list = session.scenario.warnings(session.own) ?? [];
     session.scenarioAlerts = list.map((w) => ({ id: `sc:${w.id}`, level: 1, rule: w.rule, text: w.text }));
+    if (!session.completed && session.scenario.passedWaypoint?.(session.own)) {
+      const off = Math.min(session.stats.waypointClosest, session.scenario.waypointDistance(session.own));
+      session.scenarioAlerts.push({
+        id: 'sc:waypoint', level: 2, guide: true, rule: 'Waypoint',
+        text: `Passed the waypoint ${fmtNm(off)} nm off, outside the ${(IMAZU_ARRIVE / NM).toFixed(1)} nm arrival circle (the exercise's guide).`
+      });
+    }
     const keel = session.ukc;
     if (keel && keel.ukc < 1) {
       const squat = keel.squat >= 0.1 ? ` (squat ${keel.squat.toFixed(1)} m)` : '';
@@ -1252,11 +1310,12 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       shown.forEach((t, i) => {
         const btn = rowEl(i);
         btn.hidden = false;
+        const badge = roleBadge(t.a);
         btn.dataset.id = String(t.ship.id);
-        btn.dataset.role = t.a.ownRole;
+        btn.dataset.role = badge.role;
         btn.setAttribute('aria-pressed', String(t.ship.id === selectedId));
         const set = (cls, value) => { const el = btn.querySelector(`.voy-target__${cls}`); if (el.textContent !== value) el.textContent = value; };
-        set('role', t.a.ownRole === 'giveway' ? 'GW' : t.a.ownRole === 'standon' ? 'SO' : '·');
+        set('role', badge.text);
         set('name', `${t.ship.spec.name} · ${TYPE_SHORT[t.ship.spec.type] ?? ''}`);
         set('brg', fmtDeg(t.a.trueBearing));
         set('rng', fmtNm(t.range));
@@ -1311,11 +1370,11 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     hudText('t-motion', `${fmtDeg(s.heading)} · ${(Math.max(0, s.speed) / KN).toFixed(1)} kn · bearing ${fmtDeg(a.trueBearing)} (${fmtDeg(a.relBearing)} rel)`);
     if (key === detailKey && !force) return;
     detailKey = key;
-    if (verdict) verdict.dataset.state = a.ownRole;
+    if (verdict) verdict.dataset.state = a.rule === 'Rule 19' ? 'radar' : a.ownRole;
     hudText('rule', a.rule);
     hudText('situation', a.situation);
     hudText('t-status', STATUS_TEXT[s.status] ? STATUS_TEXT[s.status][0].toUpperCase() + STATUS_TEXT[s.status].slice(1) : s.status);
-    hudText('t-roles', `You: ${ROLE_TEXT[a.ownRole] ?? '—'} · She: ${ROLE_TEXT[a.targetRole] ?? '—'}`);
+    hudText('t-roles', responsibilityText(a));
     const lights = $('t-lights');
     if (lights) {
       lights.replaceChildren();
@@ -1361,7 +1420,9 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
     const { result, stats } = session;
     box.hidden = false;
     box.dataset.kind = result.kind;
-    hudText('debrief-title', result.kind === 'success' ? 'Voyage complete' : result.kind === 'collision' ? 'Collision' : 'Grounding');
+    hudText('debrief-title', result.kind === 'success' ? 'Voyage complete'
+      : result.kind === 'missed' ? 'Waypoint missed'
+        : result.kind === 'collision' ? 'Collision' : 'Grounding');
     hudText('debrief-text', result.text);
     const dl = $('debrief-stats');
     if (dl) {
@@ -1440,7 +1501,8 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
       li.dataset.close = String(r.closePass);
       li.dataset.outcome = r.outcome;
       const head = el('div', 'voy-enc__head');
-      head.append(el('span', 'voy-enc__name', r.name), el('span', 'voy-enc__rule', `${r.rule} · ${ROLE_WORDS[r.role] ?? r.role}`));
+      const roleWord = /^Rule 14/.test(r.rule) ? 'both alter to starboard' : (ROLE_WORDS[r.role] ?? r.role);
+      head.append(el('span', 'voy-enc__name', r.name), el('span', 'voy-enc__rule', `${r.rule} · ${roleWord}`));
       if (r.score && Number.isFinite(r.score.total)) {
         const band = scoreBand(r.score.total);
         const badge = el('span', 'voy-enc__score', `${r.score.total} / 100`);
@@ -1811,7 +1873,7 @@ export async function initVoyage({ bus, scene, data, prefs, savePrefs, toast }) 
   on($('again'), 'click', () => restart(session?.seed));
   on($('fresh'), 'click', () => restart());
   on($('resume'), 'click', () => {
-    if (!session) return;
+    if (!session || session.result?.kind !== 'success') return;
     session.result = null;
     hideDebrief();
     document.activeElement?.blur?.();

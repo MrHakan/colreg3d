@@ -8,17 +8,17 @@ import {
   mountLights, lightRangeNm, parseCharacter, characterOn, createOwnShip, stepOwnShip, assessTarget,
   rudderRate, PIVOT_AHEAD, handlingOf, engineReversing, underKeel, overGround, LEEWAY, SQUAT_K, NM, STRAIT,
   createTraffic, shipsCollide, groundingPoints, closestApproach, distance, bankProximity, hullClearance,
-  BANK_SUCTION, BANK_SHEER, imazuTelegraph, telegraphEntry
+  BANK_SUCTION, BANK_SHEER, imazuTelegraph, telegraphEntry, uniqueShipName
 } from '../js/sim-core.js';
 import {
   createEncounterLog, noteOrders, trackEncounters, summariseEncounters, recordCollision, overtakingView,
   scoreSummary, SCORE_WEIGHTS
 } from '../js/debrief.js';
 import { DOMAIN_SHAPE, safeDistance, domainRange, domainOutline, domainWhere } from '../js/domain.js';
-import { IMAZU_TABLE, IMAZU_CASE_COUNT, IMAZU_SAFE, imazuLayout, imazuSituations, imazuLabel } from '../js/imazu.js';
+import { IMAZU_TABLE, IMAZU_CASE_COUNT, IMAZU_SAFE, IMAZU_ARRIVE, IMAZU_PAST, imazuLayout, imazuSituations, imazuLabel } from '../js/imazu.js';
 import { buildShip, createShipMaterials, DESIGN_TYPES } from '../js/ship-models.js';
 import { buildWorld } from '../js/sim-world.js';
-import { sanitiseVoyagePrefs, formatClock, VOYAGE_DEFAULTS, VISIBILITY } from '../js/voyage.js';
+import { sanitiseVoyagePrefs, formatClock, VOYAGE_DEFAULTS, VISIBILITY, responsibilityText, roleBadge } from '../js/voyage.js';
 import { VOYAGE_CHOICES, loadPreferences } from '../js/storage.js';
 
 const doc = JSON.parse(readFileSync(new URL('../data/colreg-rules.json', import.meta.url)));
@@ -1204,4 +1204,185 @@ test('debrief score: early action seen from the start, the swing each way, a sma
   assert.ok(drift.notes.some((n) => n.includes("more than holding course and speed by this exercise's guide")), drift.notes.join(' | '));
   const steady = drill(4, () => {}, { seconds: 1200 }).rows[0];
   assert.equal(part(steady, 'held'), 1);
+});
+
+test('debrief: restricted visibility grades the actual alteration, not only the first order', () => {
+  // Slow ahead first, then a large turn to port for a vessel dead ahead on radar: must flag Rule 19(d)(i).
+  const slowThenPort = drill(1, (time, s) => {
+    if (time === 120) s.telegraph = 2;
+    if (time === 600) s.helm = -35;
+    if (s.helm === -35 && s.heading < 315 && s.heading > 180) s.helm = 0;
+  }, { visualRange: 560 }).rows[0];
+  assert.equal(slowThenPort.score.basis, 'radar');
+  assert.equal(part(slowThenPort, 'avoid'), 0);
+  assert.ok(slowThenPort.notes.some((n) => n.includes('Rule 19(d)(i)')), slowThenPort.notes.join(' | '));
+
+  // A brief starboard tap, then a large turn to port: must flag Rule 19(d)(i).
+  const stbdTapThenPort = drill(1, (time, s) => {
+    if (time === 120) s.helm = 5;
+    if (time === 125) s.helm = 0;
+    if (time === 600) s.helm = -35;
+    if (s.helm === -35 && s.heading < 315 && s.heading > 180) s.helm = 0;
+  }, { visualRange: 560 }).rows[0];
+  assert.equal(stbdTapThenPort.score.basis, 'radar');
+  assert.equal(part(stbdTapThenPort, 'avoid'), 0);
+  assert.ok(stbdTapThenPort.notes.some((n) => n.includes('Rule 19(d)(i)')), stbdTapThenPort.notes.join(' | '));
+
+  // A brief port tap, then a large starboard alteration: must NOT be flagged as port.
+  const portTapThenStbd = drill(1, (time, s) => {
+    if (time === 120) s.helm = -5;
+    if (time === 125) s.helm = 0;
+    if (time === 600) s.helm = 25;
+    if (s.helm === 25 && s.heading > 45 && s.heading < 180) s.helm = 0;
+  }, { visualRange: 560 }).rows[0];
+  assert.equal(portTapThenStbd.score.basis, 'radar');
+  assert.equal(part(portTapThenStbd, 'avoid'), 1);
+  assert.ok(!portTapThenStbd.notes.some((n) => n.includes('Rule 19(d)(i)')), portTapThenStbd.notes.join(' | '));
+});
+
+test('debrief: Rule 19(d) judges each swing once, on her bearing and visibility when it began', () => {
+  const RAD = Math.PI / 180;
+  const fog = { riskCpa: 926, visualRange: 100 };
+  // A vessel abaft the starboard beam on a collision course: a port alteration is away from her, and
+  // stays right when she later draws past the beam of the old heading.
+  const own = settled(12), V = own.speed, R = 3 * NM, b = 100 * RAD, close = 4;
+  const ve = -close * Math.sin(b), vn = V - close * Math.cos(b);
+  const abaft = target(5, R * Math.sin(b), R * Math.cos(b), (Math.atan2(ve, vn) / RAD + 360) % 360, Math.hypot(ve, vn) / KN);
+  const away = summariseEncounters(runEncounter(own, [abaft], 1500, fog, (time, s) => {
+    if (time === 600) s.helm = -20;
+    if (s.helm === -20 && s.heading < 340 && s.heading > 180) s.helm = 0;
+  }))[0];
+  assert.equal(away.role, 'radar');
+  assert.ok(!away.notes.some((n) => /Rule 19\(d\)\((i|ii)\)/.test(n)), away.notes.join(' | '));
+
+  // Haze, head-on: a hard port order given while she is radar only, the swing growing after she
+  // comes into sight, is still a port alteration for a vessel ahead on radar.
+  const port = drill(1, (time, s) => {
+    if (time === 1355) s.helm = -35;
+    if (time === 1378) s.helm = 0;
+  }, { visualRange: 3700, seconds: 1700 }).rows[0];
+  assert.ok(port.notes.some((n) => n.includes('Rule 19(d)(i)')), port.notes.join(' | '));
+  // The order just before she comes into sight (the swing's first degree comes after): still radar.
+  const justBefore = drill(1, (time, s) => {
+    if (time === 1382) s.helm = -35;
+    if (time === 1405) s.helm = 0;
+  }, { visualRange: 3700, seconds: 1700 }).rows[0];
+  assert.ok(justBefore.notes.some((n) => n.includes('Rule 19(d)(i)')), justBefore.notes.join(' | '));
+  // Just after: graded in sight, head-on.
+  const justAfter = drill(1, (time, s) => {
+    if (time === 1384) s.helm = -35;
+    if (time === 1407) s.helm = 0;
+  }, { visualRange: 3700, seconds: 1700 }).rows[0];
+  assert.ok(!justAfter.notes.some((n) => /Rule 19\(d\)/.test(n)), justAfter.notes.join(' | '));
+  assert.ok(justAfter.notes.some((n) => n.includes('Rule 14(a)')), justAfter.notes.join(' | '));
+
+  // Starboard first, then a port order on radar that takes over 60 s to unwind the swing: the port
+  // swing is still judged at that order.
+  const reversed = drill(1, (time, s) => {
+    if (time === 1200) s.helm = 20;
+    if (s.helm === 20 && s.heading > 28 && s.heading < 180) s.helm = 0;
+    if (time === 1330) s.helm = -35;
+    if (s.helm === -35 && s.heading < 320 && s.heading > 180) s.helm = 0;
+  }, { visualRange: 3700, seconds: 1800 }).rows[0];
+  assert.ok(reversed.notes.some((n) => n.includes('Rule 19(d)(i)')), reversed.notes.join(' | '));
+
+  // Overtaking her on radar: a port order just before she comes into sight keeps Rule 13's exemption.
+  for (const at of [800, 830]) {
+    const me = settled(12), ahead = target(6, 0, 3 * NM, 0, me.speed / KN - 4 / KN);
+    const row = summariseEncounters(runEncounter(me, [ahead], 1500, { riskCpa: 926, visualRange: 2000 }, (time, s) => {
+      if (time === at) s.helm = -20;
+      if (s.helm === -20 && s.heading < 330 && s.heading > 180) s.helm = 0;
+    }))[0];
+    assert.ok(!row.notes.some((n) => n.includes('Rule 19(d)(i)')), `port at ${at}: ${row.notes.join(' | ')}`);
+  }
+
+  // A round turn to starboard past 180° is still a starboard turn, not a port one.
+  const round = drill(1, (time, s) => {
+    if (time === 600) s.helm = 35;
+    if (time === 1020) s.helm = 0;
+  }, { visualRange: 100, seconds: 2200 }).rows[0];
+  assert.ok(!round.notes.some((n) => n.includes('Rule 19(d)(i)')), round.notes.join(' | '));
+});
+
+test('debrief: stand-on collision cites Rule 17(b), and head-on return to port names time and heading', () => {
+  // Stand-on holding course into a collision must cite Rule 17(b), not only approve Rule 17(a)(i).
+  const standOnHit = drill(4);
+  assert.ok(standOnHit.hit, 'Imazu case 4 with no orders ends in collision');
+  const [hitRow] = standOnHit.rows;
+  assert.equal(hitRow.score.total, 0);
+  assert.ok(hitRow.notes.some((n) => n.includes('Rule 17(b)')), hitRow.notes.join(' | '));
+  assert.ok(!hitRow.notes.includes('Kept course and speed as the stand-on vessel (Rule 17(a)(i)).'));
+  // An early small order, then holding on into the collision, still cites Rule 17(b).
+  const tapped = drill(4, (time, s) => {
+    if (time === 100) s.helm = 5;
+    if (time === 104) s.helm = 0;
+  });
+  assert.ok(tapped.hit, 'still a collision after a small tap');
+  assert.ok(tapped.rows[0].notes.some((n) => n.includes('Rule 17(b)')), tapped.rows[0].notes.join(' | '));
+
+  // Head-on: starboard alteration, then resuming to port of 000° before past and clear.
+  const returned = drill(1, (time, s) => {
+    if (time === 500) s.helm = 25;
+    if (s.helm === 25 && s.heading > 45 && s.heading < 180) s.helm = 0;
+    if (time === 950) s.helm = -25;
+    if (s.helm === -25 && s.heading < 348 && s.heading > 180) s.helm = 0;
+  }).rows[0];
+  assert.equal(part(returned, 'alteration'), 0);
+  assert.ok(
+    returned.notes.some((n) => /At \d{2}:\d{2}:\d{2} you came back to \d{3}°, port of the original 000°, before the other vessel was past and clear/.test(n) && n.includes('Rule 14(a)')),
+    returned.notes.join(' | ')
+  );
+});
+
+test('target panel responsibility labels and badges for Rule 19 and Rule 14', () => {
+  const spec = makeShipSpec('container', mulberry32(1), { L: 200 });
+  const own = { e: 0, n: 0, heading: 0, speed: 12 * KN, spec };
+  const targetAhead = { e: 0, n: 4000, heading: 180, speed: 12 * KN, status: 'underway', spec };
+  const radar = assessTarget(own, targetAhead, { visualRange: VISIBILITY.fog.visual, riskCpa: 926 });
+  assert.equal(responsibilityText(radar), 'Rule 19: no stand-on vessel');
+  assert.equal(roleBadge(radar).role, 'radar');
+  assert.notEqual(roleBadge(radar).text, 'GW');
+
+  const headOn = assessTarget(own, targetAhead);
+  assert.equal(responsibilityText(headOn), 'Both alter to starboard (Rule 14(a))');
+
+  const crossing = assessTarget(own, { e: 3000, n: 3000, heading: 270, speed: 12 * KN, status: 'underway', spec });
+  assert.equal(roleBadge(crossing).text, 'GW');
+  assert.equal(responsibilityText(crossing), 'You: Give-way · She: Stand-on');
+});
+
+test('Imazu drill detects passing and missing the waypoint outside the arrival circle', () => {
+  const imazu = SCENARIOS.imazu;
+  assert.equal(imazu.passedWaypoint({ e: 0.87 * NM, n: 6 * NM }), true);
+  assert.equal(imazu.missed({ e: 0.87 * NM, n: 6 * NM }), false);
+  assert.equal(imazu.missed({ e: 0.87 * NM, n: 6 * NM + IMAZU_PAST }), true);
+  assert.equal(imazu.passedWaypoint({ e: 0.2 * NM, n: 6 * NM }), false);
+  assert.equal(imazu.missed({ e: 0.2 * NM, n: 6 * NM }), false);
+  assert.equal(IMAZU_ARRIVE, 0.5 * NM);
+  // Steering away from it: off the drill once further than at the start (12 nm) by IMAZU_PAST.
+  assert.equal(imazu.strayed({ e: 4.9 * NM, n: -6 * NM }), false);
+  assert.equal(imazu.strayed({ e: 5.1 * NM, n: -6 * NM }), true);
+  assert.equal(imazu.strayed({ e: 0, n: 6 * NM }), false);
+});
+
+test('no duplicate ship names in any scenario, with numbered fallback when the list runs out', () => {
+  for (const id of SCENARIO_IDS) {
+    const scenario = SCENARIOS[id];
+    for (const seed of [1, 2, 3, 4, 5]) {
+      const spec = makeShipSpec('container', mulberry32(seed), { L: 220 });
+      const own = createOwnShip(spec, scenario.start(spec));
+      const traffic = createTraffic(scenario, { seed, density: 'heavy', own });
+      const names = traffic.ships.map((s) => s.spec.name);
+      assert.equal(new Set(names).size, names.length, `${id} seed ${seed}: duplicate name in ${JSON.stringify(names)}`);
+    }
+  }
+  const rng = mulberry32(7);
+  const used = new Set();
+  for (let i = 0; i < 40; i++) {
+    const name = uniqueShipName('container', rng, used);
+    assert.equal(used.has(name), false, `duplicate generated name: ${name}`);
+    used.add(name);
+  }
+  assert.equal(used.size, 40);
+  assert.ok([...used].some((name) => /\s\d+$/.test(name)), 'falls back to numbered names once the pool is exhausted');
 });

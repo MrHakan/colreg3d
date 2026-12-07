@@ -22,12 +22,12 @@
 
 import { emptyProgress, loadProgress, writeStored, PROGRESS_KEY } from './storage.js';
 import { inSector } from './navigation.js';
-import { createQuestion, describeShapes, phraseLight, describeLights } from './quiz-core.js';
+import { createQuestion, describeShapes, phraseLight, describeLights, isParentRule } from './quiz-core.js';
 
 const MODE_LABELS = {
-  A: 'Mode A · Identify the aspect',
-  B: 'Mode B · Night → day matching',
-  C: 'Mode C · Rule reference'
+  A: 'Identify the aspect',
+  B: 'Night → day matching',
+  C: 'Rule reference'
 };
 
 /* Scoring: a correct answer is worth 100 × multiplier, where the multiplier
@@ -125,7 +125,11 @@ export async function initQuiz(ctx) {
       correct.summary ?? ''
     ];
     if (chosen && chosen.id !== correct.id) {
-      lines.push(`${chosen.text} covers a ${chosen.entry.name.toLowerCase()} instead.`);
+      if (isParentRule(chosen.text, correct.rule.citation)) {
+        lines.push(`${correct.rule.citation} is part of ${chosen.text}.`);
+      } else {
+        lines.push(`${chosen.text} covers a ${chosen.entry.name.toLowerCase()} instead.`);
+      }
     }
     if (correct.quizHints?.keySignature) {
       lines.push(`Remember: ${correct.quizHints.keySignature}`);
@@ -209,7 +213,8 @@ export async function initQuiz(ctx) {
 
       const key = document.createElement('span');
       key.className = 'answer__key';
-      key.textContent = String.fromCharCode(65 + i);
+      key.setAttribute('aria-hidden', 'true');
+      key.textContent = String(i + 1);
 
       const text = document.createElement('span');
       text.textContent = opt.text;
@@ -245,7 +250,8 @@ export async function initQuiz(ctx) {
     answered = true;
 
     const chosen = current.options[selected];
-    const isCorrect = chosen.id === current.correctId;
+    const parentMatch = current.mode === 'C' && isParentRule(chosen.text, current.entry.rule.citation);
+    const isCorrect = chosen.id === current.correctId || parentMatch;
     const ruleNo = String(current.entry.rule.number);
 
     // Score and streak
@@ -271,7 +277,7 @@ export async function initQuiz(ctx) {
     $$('#quiz-answers .answer').forEach((btn, j) => {
       const opt = current.options[j];
       btn.disabled = true;
-      if (opt.id === current.correctId) btn.dataset.result = 'correct';
+      if (opt.id === current.correctId || (j === selected && parentMatch)) btn.dataset.result = 'correct';
       else if (j === selected) btn.dataset.result = 'wrong';
     });
 
@@ -379,12 +385,25 @@ export async function initQuiz(ctx) {
     if (!answered) selectAnswer(next);
   });
 
-  /* N advances, but only while the quiz is the visible mode. */
+  /* 1–4 pick answers and N advances, only while the quiz is the visible mode. */
   document.addEventListener('keydown', (ev) => {
-    if (document.documentElement.dataset.mode !== 'quiz') return;
+    if (ev.defaultPrevented || document.documentElement.dataset.mode !== 'quiz') return;
     if (ev.ctrlKey || ev.metaKey || ev.altKey || document.querySelector('#help-dialog')?.open) return;
     const tag = ev.target?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || ev.target?.isContentEditable) return;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ev.target?.isContentEditable) return;
+
+    if (ev.key >= '1' && ev.key <= '4') {
+      const idx = Number(ev.key) - 1;
+      const buttons = $$('#quiz-answers .answer');
+      if (idx < buttons.length) {
+        ev.preventDefault();
+        if (!answered) {
+          selectAnswer(idx);
+          buttons[idx].focus();
+        }
+      }
+      return;
+    }
 
     if ((ev.key === 'n' || ev.key === 'N') && !el.next?.disabled) {
       ev.preventDefault();

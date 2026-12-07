@@ -23,7 +23,7 @@
  */
 
 import { assessTarget, hullClearance, distance, telegraphEntry, NM, KN } from './sim-core.js';
-import { angleDelta } from './navigation.js';
+import { angleDelta, norm360 } from './navigation.js';
 import { safeDistance, domainRange, domainWhere, DOMAIN_SHAPE } from './domain.js';
 
 const RAD = Math.PI / 180;
@@ -37,6 +37,10 @@ const PICKUP = 6 * NM;
 const OPEN_HOLD = 60;
 /** A turn this large, or this much speed lost, is the ship answering (deg, fraction). */
 const ANSWER_TURN = 10, ANSWER_SLOW = 0.2;
+/** A swing off the base course begins at this many degrees (deg). */
+const SWING_START = 1;
+/** A helm order this long before a swing began is taken as the order that started it (s). */
+const SWING_ORDER = 60;
 /** Exercise guides: early and late action by minutes to CPA, and a readily apparent alteration. */
 export const GUIDES = Object.freeze({
   earlyMin: 8, lateMin: 4, earlyMinNarrow: 4, lateMinNarrow: 2, apparentTurn: 30, apparentSlow: 0.5,
@@ -144,11 +148,11 @@ function newContact(s, a, own, time, ctx, riskCpa) {
   return {
     id: s.id, name: s.spec.name, firstRisk: time, narrow: !!ctx.narrow, riskCpa,
     rule: a.rule, situation: a.situation, role: roleOf(a), relBearing: a.relBearing,
-    cpa0: a.cpa, tcpa0: a.tcpa, heading0: own.heading, speed0: Math.max(0, own.speed), tgtHeading0: s.heading,
+    cpa0: a.cpa, tcpa0: a.tcpa, heading0: own.heading, lastHeading: own.heading, turnSum: 0, speed0: Math.max(0, own.speed), tgtHeading0: s.heading,
     tgtSpeed0: Math.max(0, s.speed ?? 0), cpaLog: [], track: null, action: null, orders: 0, response: null,
     maxTurn: 0, maxStbd: 0, maxPort: 0, maxSlow: 0, maxGain: 0, sightAt: null, unseen: false,
     minRange: Infinity, minClear: Infinity, minClearAt: time, openSince: null, passedAt: null,
-    lost: false, collided: false, firstTurn: null, minDomain: Infinity, domainAt: null
+    lost: false, collided: false, firstTurn: null, portAt: null, radarWrong: null, swing: null, minDomain: Infinity, domainAt: null
   };
 }
 
@@ -260,7 +264,11 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
     c.cpaLog.push([time, a.cpa]);
     while (c.cpaLog.length && c.cpaLog[0][0] < time - TREND - 1) c.cpaLog.shift();
 
-    const turn = angleDelta(c.heading0, own.heading);   // + = to starboard
+    // Heading change from the base course, + = to starboard, summed tick by tick so a round turn
+    // past 180° still reads as the side she turned to.
+    c.turnSum += angleDelta(c.lastHeading, own.heading);
+    c.lastHeading = own.heading;
+    const turn = c.turnSum;
     const slow = c.speed0 > 0.5 * KN ? 1 - Math.max(0, own.speed) / c.speed0 : 0;
     if (Math.abs(turn) > Math.abs(c.maxTurn)) c.maxTurn = turn;
     c.maxStbd = Math.max(c.maxStbd, turn);
@@ -269,6 +277,39 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
     c.maxGain = Math.max(c.maxGain, (Math.max(0, own.speed) - c.speed0) / Math.max(c.speed0, KN));
     if (!c.response && (Math.abs(turn) >= ANSWER_TURN || slow >= ANSWER_SLOW)) c.response = { time, turn, slow, tcpa: left };
     if (!c.firstTurn && Math.abs(turn) >= GUIDES.minTurn) c.firstTurn = { time, dir: Math.sign(turn), tcpa: left, rel: c.track.rel };
+    // The first time she went to port of the base course by minTurn: later creep does not move it.
+    if (-turn >= GUIDES.minTurn) c.portAt ??= { time, heading: own.heading };
+    // Rule 19(d): each swing off the base course is judged once, when it reaches minTurn, on the
+    // target's bearing from the base course and whether she was radar only and closing when the
+    // swing began: at the helm order that started it, if one came shortly before, else at its first
+    // degree. Later ticks of the same swing are not re-tested.
+    const side = turn <= -SWING_START ? -1 : turn >= SWING_START ? 1 : 0;
+    if (side !== (c.swing?.dir ?? 0)) {
+      c.swing = null;
+      if (side) {
+        // Look back from the start of the turn that carries her this way (unwinding a swing the
+        // other way first can take longer than SWING_ORDER), else from now.
+        let at = time;
+        const from = log.turn?.dir === side ? Math.min(log.turn.start, time) : time;
+        for (let i = log.orders.length - 1; i >= 0 && log.orders[i].time >= from - SWING_ORDER; i--) {
+          const o = log.orders[i];
+          if (o.kind === 'helm' && Math.sign(o.value) === side) { at = o.time; break; }
+        }
+        const radar = role === 'radar' || (c.sightAt != null && at < c.sightAt);
+        // In sight the assessment drops the overtaking field; Rule 13(d)'s memory still has it.
+        c.swing = { dir: side, judged: false, radar: radar && a.closing && a.tcpa > 0, rel: norm360(a.trueBearing - c.heading0), overtaking: a.overtaking ?? memo.get(s.id) ?? null };
+      }
+    }
+    if (c.swing && !c.swing.judged && Math.abs(turn) >= GUIDES.minTurn) {
+      c.swing.judged = true;
+      const { rel, radar, overtaking } = c.swing;
+      const forward = rel < 90 || rel > 270;
+      if (radar && side < 0 && forward && overtaking !== 'own') {
+        c.radarWrong ??= 'port-forward';
+      } else if (radar && !forward && ((rel < 180 && side > 0) || (rel > 180 && side < 0))) {
+        c.radarWrong ??= 'towards-abaft';
+      }
+    }
     c.minRange = Math.min(c.minRange, range);
     noteDomain(c, own, s, safe, time);
     const clear = hullClearance(own, s);
@@ -308,6 +349,12 @@ export function recordCollision(log, own, other, time, ctx = {}) {
 
 const helmWords = (deg) => (deg === 0 ? 'Midships' : `${deg > 0 ? 'Starboard' : 'Port'} ${Math.abs(deg)}°`);
 const orderWords = (o) => (o.kind === 'helm' ? helmWords(o.value) : telegraphEntry(o.value).label);
+const deg3 = (d) => `${String(Math.round(norm360(d)) % 360).padStart(3, '0')}°`;
+function clock(seconds) {
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
 const clamp01 = (v) => Math.min(1, Math.max(0, v));
 const times = (k) => `${k}×`;
 
@@ -380,7 +427,7 @@ function scoreCard(c, k, log) {
     }
     parts.alteration = nibbling ? Math.max(0, v - 0.5) : v;
   }
-  // The same reading as the Rule 19(d) note: the order's side against her bearing when it was given.
+  // The same reading as the Rule 19(d) note: the alteration the ship made against her bearing at the time.
   if ('avoid' in weights) parts.avoid = k.wrongWay ? 0 : 1;
   if ('held' in weights) parts.held = k.held;
   parts.domain = domain ?? 1;
@@ -436,17 +483,31 @@ export function summariseEncounters(log) {
     let held = 1, wrongWay = false;
     if (action?.preRisk || c.unseen) {
       // Nothing to grade: the order came before the risk, or she was never a contact.
+      if (c.collided && role === 'standon' && !c.unseen) {
+        notes.push('The ships collided: once the give-way vessel alone could no longer avoid a collision, Rule 17(b) required the action that best aids to avoid it.');
+      }
     } else if (role === 'radar') {
-      if (!action) {
+      if (!action && !c.radarWrong) {
         if (c.cpa0 < c.riskCpa / 2) notes.push('Radar only and no avoiding action: Rule 19(d) asks for action in ample time when a close-quarters situation is developing.');
-      } else {
+      } else if (c.maxStbd >= g.minTurn || c.maxPort >= g.minTurn) {
+        // Judge the alteration the ship actually made, not only the first order.
+        if (c.radarWrong === 'port-forward') {
+          wrongWay = true;
+          notes.push('Altered to port for a vessel forward of the beam detected by radar only (Rule 19(d)(i)).');
+        } else if (c.radarWrong === 'towards-abaft') {
+          wrongWay = true;
+          notes.push('Altered towards a vessel abeam or abaft the beam (Rule 19(d)(ii)).');
+        }
+      } else if (action) {
+        // No counted alteration of minTurn or more: read the small swing she made, else the helm order.
+        const smallDir = Math.abs(c.maxTurn) >= 0.5 ? Math.sign(c.maxTurn) : dir;
         const rel = action.relBearing;
         const forward = rel < 90 || rel > 270;
-        if (forward && dir < 0 && action.overtaking !== 'own') {
+        if (forward && smallDir < 0 && action.overtaking !== 'own') {
           wrongWay = true;
           notes.push('Altered to port for a vessel forward of the beam detected by radar only (Rule 19(d)(i)).');
         }
-        if (!forward && ((rel < 180 && dir > 0) || (rel > 180 && dir < 0))) {
+        if (!forward && ((rel < 180 && smallDir > 0) || (rel > 180 && smallDir < 0))) {
           wrongWay = true;
           notes.push('Altered towards a vessel abeam or abaft the beam (Rule 19(d)(ii)).');
         }
@@ -459,7 +520,13 @@ export function summariseEncounters(log) {
         if (timing === 'late') notes.push(`Action came with under ${late / 60} minutes to the CPA, late by this exercise's guide (Rule 16: early and substantial action).`);
         if (!substantial) notes.push(`A small alteration is hard to see from the other ship (Rule 8(b)); this exercise looks for ${g.apparentTurn}° or more, or half speed.`);
       }
-      if (/^Rule 14/.test(rule) && c.maxPort >= g.minTurn) notes.push('Altered to port in a head-on situation: Rule 14(a) has each vessel alter course to starboard.');
+      if (/^Rule 14/.test(rule) && c.maxPort >= g.minTurn) {
+        if (c.firstTurn?.dir > 0 && c.maxStbd >= g.minTurn && c.portAt) {
+          notes.push(`At ${clock(c.portAt.time)} you came back to ${deg3(c.portAt.heading)}, port of the original ${deg3(c.heading0)}, before the other vessel was past and clear (Rule 14(a) has each vessel alter course to starboard).`);
+        } else {
+          notes.push('Altered to port in a head-on situation: Rule 14(a) has each vessel alter course to starboard.');
+        }
+      }
       if (/^Rule 15/.test(rule) && c.maxPort >= g.minTurn) {
         notes.push('Altered to port as the give-way vessel in a crossing. Rule 15 names no side, only that you avoid crossing ahead of her; '
           + 'this exercise looks for a turn to starboard, which takes you under her stern.');
@@ -469,10 +536,15 @@ export function summariseEncounters(log) {
         // No order, but she is judged on what she did: a swing or speed change of the exercise's size is not holding on.
         const drifted = Math.abs(c.maxTurn) >= g.minTurn || c.maxSlow >= g.heldSpeed || c.maxGain >= g.heldSpeed;
         if (drifted) held = 0.5;
-        notes.push(quiet ? 'Kept course and speed as the stand-on vessel (Rule 17(a)(i)).'
-          : drifted ? `No order given, but your heading or speed changed by ${g.minTurn}° or ${Math.round(g.heldSpeed * 100)}% or more, `
-            + 'more than holding course and speed by this exercise\'s guide (Rule 17(a)(i)).'
-            : 'No order given, though your heading or speed still changed (set, wind or swing).');
+        if (c.collided) {
+          held = 0;
+          notes.push('Held course and speed into a collision: Rule 17(b) required action that best aids to avoid collision once the give-way vessel alone could no longer avoid it.');
+        } else {
+          notes.push(quiet ? 'Kept course and speed as the stand-on vessel (Rule 17(a)(i)).'
+            : drifted ? `No order given, but your heading or speed changed by ${g.minTurn}° or ${Math.round(g.heldSpeed * 100)}% or more, `
+              + 'more than holding course and speed by this exercise\'s guide (Rule 17(a)(i)).'
+              : 'No order given, though your heading or speed still changed (set, wind or swing).');
+        }
       } else {
         const crossingFromPort = /^Crossing/.test(action.situation ?? '') && action.relBearing > 180;
         const closeQuarters = action.tcpa < 120 && action.cpa < c.riskCpa / 2;
@@ -493,6 +565,10 @@ export function summariseEncounters(log) {
             held = 0.4;
             notes.push(`With ${early / 60} minutes or more to the CPA that was not yet apparent, by this exercise's guide.`);
           }
+        }
+        // A collision after an order: Rule 17(b) still applied, unless the close-quarters note cites it.
+        if (c.collided && !closeQuarters) {
+          notes.push('The ships collided: once the give-way vessel alone could no longer avoid a collision, Rule 17(b) required the action that best aids to avoid it.');
         }
       }
     }
