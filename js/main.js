@@ -34,7 +34,7 @@ import { initQuiz }       from './quiz.js';
 import { initSimulator }  from './simulator.js';
 import { initVoyage }     from './voyage.js';
 
-const APP_VERSION = '1.8.1';
+const APP_VERSION = '1.9.0';
 
 /** App-wide event bus. Modules listen instead of importing each other. */
 export const bus = new EventTarget();
