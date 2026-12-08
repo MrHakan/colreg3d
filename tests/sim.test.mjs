@@ -1302,6 +1302,24 @@ test('debrief: Rule 19(d) judges each swing once, on her bearing and visibility 
     if (time === 1020) s.helm = 0;
   }, { visualRange: 100, seconds: 2200 }).rows[0];
   assert.ok(!round.notes.some((n) => n.includes('Rule 19(d)(i)')), round.notes.join(' | '));
+  // A full round turn to starboard, then on round to port of the base course: that is to port.
+  let swung = 0, last = null;
+  const roundThenPort = drill(1, (time, s) => {
+    if (last != null) swung += ((s.heading - last + 540) % 360) - 180;
+    last = s.heading;
+    if (time === 600) s.helm = 35;
+    if (s.helm === 35 && swung >= 360) s.helm = -35;
+    if (s.helm === -35 && swung <= 279) s.helm = 0;
+  }, { visualRange: 100, seconds: 2200 }).rows[0];
+  assert.ok(roundThenPort.notes.some((n) => n.includes('Rule 19(d)(i)')), roundThenPort.notes.join(' | '));
+
+  // Easing the helm after she comes into sight does not move the order that began the swing.
+  const eased = drill(1, (time, s) => {
+    if (time === 1378) s.helm = -35;
+    if (time === 1385) s.helm = -30;
+    if (time === 1405) s.helm = 0;
+  }, { visualRange: 3700, seconds: 1700 }).rows[0];
+  assert.ok(eased.notes.some((n) => n.includes('Rule 19(d)(i)')), eased.notes.join(' | '));
 });
 
 test('debrief: stand-on collision cites Rule 17(b), and head-on return to port names time and heading', () => {
@@ -1319,6 +1337,40 @@ test('debrief: stand-on collision cites Rule 17(b), and head-on return to port n
   });
   assert.ok(tapped.hit, 'still a collision after a small tap');
   assert.ok(tapped.rows[0].notes.some((n) => n.includes('Rule 17(b)')), tapped.rows[0].notes.join(' | '));
+  // A tap before she is even picked up is not counted as a response, and the collision still cites 17(b).
+  {
+    const own = settled(12), V = own.speed, b = 300 * Math.PI / 180, close = 16 * KN, R = 6.05 * NM;
+    const ve = -close * Math.sin(b), vn = V - close * Math.cos(b);
+    const tgt = target(5, R * Math.sin(b), R * Math.cos(b), (Math.atan2(ve, vn) * 180 / Math.PI + 360) % 360, Math.hypot(ve, vn) / KN);
+    const log = createEncounterLog(), ctx = { riskCpa: 926 };
+    let time = 0, clock = 0, hit = false;
+    for (let i = 0; i < 4000 * 4 && !hit; i++) {
+      if (time === 0) own.helm = 5;
+      if (time === 3) own.helm = 0;
+      noteOrders(log, own, time);
+      stepOwnShip(own, 0.25);
+      tgt.e += Math.sin(tgt.heading * Math.PI / 180) * tgt.speed * 0.25;
+      tgt.n += Math.cos(tgt.heading * Math.PI / 180) * tgt.speed * 0.25;
+      time += 0.25; clock += 0.25;
+      if (clock >= 1) {
+        clock = 0;
+        // She keeps re-aiming at own ship, so only own ship's action could avoid her.
+        const dx = own.e - tgt.e, dy = own.n - tgt.n, h = own.heading * Math.PI / 180;
+        const ox = own.speed * Math.sin(h), oy = own.speed * Math.cos(h);
+        const A = ox * ox + oy * oy - tgt.speed ** 2, B2 = 2 * (dx * ox + dy * oy), C = dx * dx + dy * dy, disc = B2 * B2 - 4 * A * C;
+        if (disc >= 0) {
+          const t = [(-B2 - Math.sqrt(disc)) / (2 * A), (-B2 + Math.sqrt(disc)) / (2 * A)].filter((x) => x > 0).sort((p, q) => p - q)[0];
+          if (t) tgt.heading = (Math.atan2(dx + ox * t, dy + oy * t) * 180 / Math.PI + 360) % 360;
+        }
+        trackEncounters(log, own, [tgt], time, ctx);
+      }
+      if (shipsCollide(own, tgt)) { recordCollision(log, own, tgt, time, ctx); hit = true; }
+    }
+    const [row] = summariseEncounters(log);
+    assert.ok(hit, `the re-aimed crossing vessel hits her (t ${time}, ${Math.hypot(own.e - tgt.e, own.n - tgt.n).toFixed(0)} m, own ${own.heading.toFixed(0)}° ${(own.speed / KN).toFixed(1)} kn, her ${tgt.heading.toFixed(0)}° ${(tgt.speed / KN).toFixed(1)} kn)`);
+    assert.equal(row.action?.preRisk, true);
+    assert.ok(row.notes.some((n) => n.includes('Rule 17(b)')), row.notes.join(' | '));
+  }
 
   // Head-on: starboard alteration, then resuming to port of 000° before past and clear.
   const returned = drill(1, (time, s) => {

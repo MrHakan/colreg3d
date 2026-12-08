@@ -267,6 +267,8 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
     // Heading change from the base course, + = to starboard, summed tick by tick so a round turn
     // past 180° still reads as the side she turned to.
     c.turnSum += angleDelta(c.lastHeading, own.heading);
+    // A full round turn is back on the base course: a turn the other way after it reads as that side.
+    if (Math.abs(c.turnSum) >= 360) c.turnSum -= 360 * Math.sign(c.turnSum);
     c.lastHeading = own.heading;
     const turn = c.turnSum;
     const slow = c.speed0 > 0.5 * KN ? 1 - Math.max(0, own.speed) / c.speed0 : 0;
@@ -291,9 +293,19 @@ export function trackEncounters(log, own, ships, time, ctx = {}) {
         // other way first can take longer than SWING_ORDER), else from now.
         let at = time;
         const from = log.turn?.dir === side ? Math.min(log.turn.start, time) : time;
-        for (let i = log.orders.length - 1; i >= 0 && log.orders[i].time >= from - SWING_ORDER; i--) {
+        // The first order of the run of helm orders this way (easing or adding helm does not move
+        // it), back to an order the other way. While the helm is still over that holds however long
+        // ago it came (a big ship slow ahead can take over a minute to swing 1°); once the run went
+        // through midships, only within SWING_ORDER of the turn's start.
+        let run = Math.sign(log.last?.helm ?? 0) === side;
+        for (let i = log.orders.length - 1; i >= 0; i--) {
           const o = log.orders[i];
-          if (o.kind === 'helm' && Math.sign(o.value) === side) { at = o.time; break; }
+          if (o.kind !== 'helm') continue;
+          const way = Math.sign(o.value);
+          if (way === -side) break;
+          if (way === 0) run = false;
+          if (!run && o.time < from - SWING_ORDER) break;
+          if (way === side) at = o.time;
         }
         const radar = role === 'radar' || (c.sightAt != null && at < c.sightAt);
         // In sight the assessment drops the overtaking field; Rule 13(d)'s memory still has it.

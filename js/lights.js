@@ -548,13 +548,13 @@ export function dayShapeLayout(def, index = 0) {
     }
     /* Rule 27(d)(i)/(ii): two balls on the obstruction side (port here, matching
        obstruction-upper/lower) and two diamonds on the safe-pass side (starboard),
-       3 m inboard of and 2 m abaft the lights on those sides, so the lights do not
-       glow around them from any bearing. */
+       outboard of the wheelhouse and above the lights on those sides, so the house
+       does not hide them and the lights do not glow on them. */
     if (def.arrangement?.includes('obstruction side')) {
-      return { position: [-STARBOARD_X * (VESSEL.beam / 2 - 1), 15 - i * 4, 0], rotation: 0 };
+      return { position: [-STARBOARD_X * (VESSEL.beam / 2 + 2), 23 - i * 4, 2], rotation: 0 };
     }
     if (def.arrangement?.includes('safe-pass side')) {
-      return { position: [STARBOARD_X * (VESSEL.beam / 2 - 1), 15 - i * 4, 0], rotation: 0 };
+      return { position: [STARBOARD_X * (VESSEL.beam / 2 + 2), 23 - i * 4, 2], rotation: 0 };
     }
     const paired = def.shape === 'cone' && def.arrangement === 'apexes-together';
     const rotation = def.shape === 'cone' &&
