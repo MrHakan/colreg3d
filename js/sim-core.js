@@ -846,6 +846,25 @@ export function clearOf(ctx, e, n, r) {
   return !ctx.ships.some((s) => Math.hypot(s.e - e, s.n - n) < (s.mode === 'helmed' ? Math.max(r, HELMED_JOIN_CLEAR) : r) + s.spec.L / 2);
 }
 
+/**
+ * Where a vessel joins a route out of sight: the first point min–max metres from own ship. When a
+ * helmed vessel lies on that point, the first point at least min from own ship and every helmed
+ * vessel and within max of one of them, so a trainee's ship holding station there never closes a lane.
+ */
+export function joinPoint(ctx, route, own, min, max) {
+  const index = pointInWindow(route, own, min, max);
+  const helmed = ctx.ships.filter((s) => s.mode === 'helmed');
+  if (index < 0 || !helmed.length) return index;
+  const [e, n] = route[index];
+  if (!helmed.some((h) => Math.hypot(h.e - e, h.n - n) < HELMED_JOIN_CLEAR + h.spec.L / 2)) return index;
+  const humans = [own, ...helmed];
+  for (let i = 0; i < route.length - 1; i++) {
+    const d = humans.map((h) => Math.hypot(route[i][0] - h.e, route[i][1] - h.n));
+    if (d.every((x) => x >= min) && d.some((x) => x <= max)) return i;
+  }
+  return -1;
+}
+
 export const COMMERCIAL = [['container', 26], ['tanker', 18], ['bulk', 20], ['lng', 5], ['coaster', 16], ['cruise', 5], ['ferry', 4], ['tow', 6]];
 
 export const SCENARIOS = Object.freeze({
@@ -960,7 +979,7 @@ export const SCENARIOS = Object.freeze({
       const { rng } = ctx;
       const k = dir * between(rng, 0.22, 0.58);
       const route = dir > 0 ? straitLane(k, -16000, 16000) : straitLane(k, 16000, -16000);
-      const index = initial ? pointInWindow(route, own, 1500, 10500, rng) : pointInWindow(route, own, 7000, 10500);
+      const index = initial ? pointInWindow(route, own, 1500, 10500, rng) : joinPoint(ctx, route, own, 7000, 10500);
       if (index < 0 || !clearOf(ctx, route[index][0], route[index][1], 900)) return null;
       const kind = weighted(rng, COMMERCIAL);
       if (kind === 'tow') return spawnTow(ctx, add, route, index, `lane${dir}`);

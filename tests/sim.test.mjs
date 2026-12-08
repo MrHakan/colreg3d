@@ -681,6 +681,7 @@ test('a vessel overtaking a helmed vessel stays the overtaking vessel until past
 
 test('new vessels join out of sight of a helmed vessel, as of own ship', () => {
   let least = Infinity;
+  const lanes = {};
   for (let seed = 1; seed <= 3; seed++) {
     const scenario = SCENARIOS.strait;
     const spec = makeShipSpec('container', mulberry32(seed), { L: 220 });
@@ -688,18 +689,22 @@ test('new vessels join out of sight of a helmed vessel, as of own ship', () => {
     const traffic = createTraffic(scenario, { seed, density: 'heavy', own });
     const h = own.heading * Math.PI / 180;
     const her = traffic.add(Object.assign(createOwnShip(makeShipSpec('container', mulberry32(seed + 9), { L: 220 }),
-      { e: own.e + Math.sin(h) * 8500, n: own.n + Math.cos(h) * 8500, heading: own.heading }), { mode: 'helmed', status: 'underway' }));
+      { e: own.e + Math.sin(h) * 8500, n: own.n + Math.cos(h) * 8500, heading: own.heading, telegraph: own.telegraph }), { mode: 'helmed', status: 'underway' }));
     const known = new Set(traffic.ships.map((s) => s.id));
     for (let t = 0; t < 3600; t += 0.5) {
       stepOwnShip(own, 0.5); stepOwnShip(her, 0.5); traffic.step(0.5, own);
       for (const s of traffic.ships) {
         if (known.has(s.id)) continue;
         known.add(s.id);
-        if (!s.towedBy) least = Math.min(least, distance(s, her));
+        if (s.towedBy) continue;
+        least = Math.min(least, distance(s, her));
+        if (s.routeKey) lanes[s.routeKey] = (lanes[s.routeKey] ?? 0) + 1;
       }
     }
   }
   assert.ok(least > 2000, `a vessel joined ${Math.round(least)} m from her`);
+  // Her holding the point where one lane's traffic would join must not close that lane.
+  assert.ok(lanes.lane1 >= 5 && lanes['lane-1'] >= 25, `joins by lane: ${JSON.stringify(lanes)}`);
 });
 
 test('a helmed vessel far off changes nothing in the traffic around own ship', () => {
