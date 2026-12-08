@@ -1357,6 +1357,11 @@ const asUnderway = (s) => ({ e: s.e, n: s.n, heading: s.heading, speed: Math.max
  * routes, makes the vessel that the rules make give way act (towards other
  * traffic and towards own ship), retires vessels that are done or far away
  * and lets the scenario top the traffic back up.
+ *
+ * `add` puts a vessel in the traffic; one with `mode: 'helmed'` is steered
+ * from outside (another trainee's ship): the caller moves her, and the
+ * traffic treats her like own ship (gives way to her by the rules, never
+ * retires her, and keeps vessels near her alive). `remove` takes a vessel out.
  */
 export function createTraffic(scenario, { seed = 1, density = 'moderate', own, drillCase = 1 }) {
   const rng = mulberry32(seed);
@@ -1374,7 +1379,8 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
   const nameRng = mulberry32(seed ^ 0x9e3779b9);
   const usedNames = new Set();
   const add = (s) => {
-    s.spec.name = uniqueShipName(s.spec.type, nameRng, usedNames, s.spec.name);
+    // A helmed vessel keeps the name she was given; the traffic's names keep clear of it.
+    if (s.mode !== 'helmed') s.spec.name = uniqueShipName(s.spec.type, nameRng, usedNames, s.spec.name);
     usedNames.add(s.spec.name);
     s.id = nextId++;
     ships.push(s);
@@ -1382,6 +1388,20 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
     return s;
   };
   scenario.populate(ctx, own, add);
+
+  const remove = (id) => {
+    const s = byId.get(id);
+    if (!s) return false;
+    s.alive = false;
+    byId.delete(id);
+    ships.splice(ships.indexOf(s), 1);
+    return true;
+  };
+  /** Own ship and the helmed vessels: the ones the traffic keeps clear of by the rules. */
+  const humans = (own) => {
+    const list = ships.filter((s) => s.mode === 'helmed' && s.alive !== false);
+    return own ? [own, ...list] : list;
+  };
 
   const precedenceOf = (s) => STATUSES[s.status]?.precedence ?? 1;
   const narrowAt = (e, n) => (scenario.narrowAt ? scenario.narrowAt(e, n) : !!scenario.narrow);
@@ -1690,7 +1710,7 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
     for (const s of live) {
       const h = s.heading * RAD;
       for (const o of ships) {
-        if (o.mode !== 'anchored') continue;
+        if (o.mode !== 'anchored' && !(o.mode === 'helmed' && o.status === 'anchored')) continue;
         const de = o.e - s.e, dn = o.n - s.n;
         const ahead = de * Math.sin(h) + dn * Math.cos(h);
         const lateral = de * Math.cos(h) - dn * Math.sin(h);
@@ -1714,21 +1734,22 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
         }
       }
     }
-    if (!own) return;
-    // Towards own ship: strictly by the rules, so the trainee sees them work.
-    for (const s of live) {
-      if (s.drill || distance(s, own) > 7000) continue;   // drill targets never give way to her
-      const { cpa, tcpa } = closestApproach(s, own);
-      if (!(tcpa > 0 && tcpa < 900)) continue;
-      const narrow = narrowAt(s.e, s.n);
-      if (cpa < (s.spec.L + own.spec.L) / 2 + 30 && tcpa < 90) { lastMoment(s, own, tcpa, narrow); continue; }
-      if (cpa > 600) continue;
-      // Rule 13(d) memory, shared with own ship's assessment with the roles reversed.
-      const memo = overtaking?.get(s.id);
-      const fromHer = assessTarget(asUnderway(s), { ...asUnderway(own), id: 'own' },
-        memo ? { overtaking: new Map([['own', memo === 'own' ? 'target' : 'own']]) } : {});
-      const herPriority = precedenceOf(s) > 1 && !fromHer.rule.startsWith('Rule 13');
-      if (fromHer.ownRole === 'giveway' && !herPriority && fromHer.closing) giveWay(s, own, fromHer.rule, tcpa, narrow);
+    // Towards own ship and the helmed vessels: strictly by the rules, so the trainees see them work.
+    for (const human of humans(own)) {
+      for (const s of live) {
+        if (s.drill || distance(s, human) > 7000) continue;   // drill targets never give way to her
+        const { cpa, tcpa } = closestApproach(s, human);
+        if (!(tcpa > 0 && tcpa < 900)) continue;
+        const narrow = narrowAt(s.e, s.n);
+        if (cpa < (s.spec.L + human.spec.L) / 2 + 30 && tcpa < 90) { lastMoment(s, human, tcpa, narrow); continue; }
+        if (cpa > 600) continue;
+        // Rule 13(d) memory, shared with own ship's assessment with the roles reversed.
+        const memo = human === own ? overtaking?.get(s.id) : null;
+        const fromHer = assessTarget(asUnderway(s), { ...asUnderway(human), id: 'own' },
+          memo ? { overtaking: new Map([['own', memo === 'own' ? 'target' : 'own']]) } : {});
+        const herPriority = precedenceOf(s) > 1 && !fromHer.rule.startsWith('Rule 13');
+        if (fromHer.ownRole === 'giveway' && !herPriority && fromHer.closing) giveWay(s, human, fromHer.rule, tcpa, narrow);
+      }
     }
   }
 
@@ -1783,12 +1804,16 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
     for (const s of ships) if (s.tow) towAlong(s, dt);
     separate(dt);
     interact(own, overtaking);
+    const near = humans(own);
     for (const s of ships) {
-      if (!own || !s.alive || s.mode !== 'route' || s.towedBy) continue;
-      const d = distance(s, own);
-      const opening = (s.e - own.e) * Math.sin(s.heading * RAD) + (s.n - own.n) * Math.cos(s.heading * RAD) > 0;
+      if (!near.length || !s.alive || s.mode !== 'route' || s.towedBy) continue;
+      // Retired only when done with every trainee's ship.
       // Drill targets start up to 12 nm off and stay until they are past and opening.
-      if ((d > 16000 && !s.drill) || (d > 11000 && opening)) s.alive = false;
+      s.alive = !near.every((h) => {
+        const d = distance(s, h);
+        const opening = (s.e - h.e) * Math.sin(s.heading * RAD) + (s.n - h.n) * Math.cos(s.heading * RAD) > 0;
+        return (d > 16000 && !s.drill) || (d > 11000 && opening);
+      });
     }
     for (const s of ships) {
       if (!s.alive && s.tow) { const barge = byId.get(s.tow.barge); if (barge) barge.alive = false; }
@@ -1797,11 +1822,12 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
       if (!ships[i].alive) { byId.delete(ships[i].id); ships.splice(i, 1); }
     }
     maintainClock += dt;
-    if (maintainClock > 6 && own) {
+    const centre = own ?? near[0];
+    if (maintainClock > 6 && centre) {
       maintainClock = 0;
-      scenario.maintain(ctx, own, add, ships);
+      scenario.maintain(ctx, centre, add, ships);
     }
   }
 
-  return { ships, step, get time() { return time; }, byId: (id) => byId.get(id) };
+  return { ships, step, add, remove, get time() { return time; }, byId: (id) => byId.get(id) };
 }

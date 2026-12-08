@@ -5,7 +5,7 @@ a two-vessel encounter explorer and a ship-handling simulation with random
 traffic. Three.js is vendored; the application makes no third-party requests and
 works on GitHub Pages project paths.
 
-**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.8.1
+**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.9.0
 
 ![Night passage in the ship-handling simulation: a container ship under way at half ahead with the conning panel and radar](docs/night-passage.jpg)
 
@@ -53,7 +53,10 @@ finally past and clear (Rule 13(d)), for the own ship and the traffic alike.
 Traffic vessels follow lanes, channels and ferry routes, keep out of each
 other's way under Rules 13–18 (including the own ship, which they treat as a
 power-driven vessel underway), take avoiding action early and in ample time
-(Rule 8) and fall back on Rule 17(b) action at close quarters. Their lights come
+(Rule 8) and fall back on Rule 17(b) action at close quarters. A vessel added to
+the traffic with `mode: 'helmed'` (another trainee's ship, steered from outside,
+as in a multiplayer bridge) is treated like the own ship: given way to by the
+rules, never retired, and the traffic around her is kept. The vessels' lights come
 straight from the rule database: each status maps to a configuration (for
 example `constrained-by-draught`, `fishing-trawling`, `towing-under-200m`) whose
 lights are placed on the hull per Annex I and shown to their Rule 22 ranges.
