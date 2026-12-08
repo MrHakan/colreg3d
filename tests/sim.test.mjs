@@ -7,7 +7,7 @@ import {
   KN, SHIP_TYPES, OWN_SHIPS, STATUSES, SCENARIOS, SCENARIO_IDS, mulberry32, makeShipSpec, colregEntryId,
   mountLights, lightRangeNm, parseCharacter, characterOn, createOwnShip, stepOwnShip, assessTarget,
   rudderRate, PIVOT_AHEAD, handlingOf, engineReversing, underKeel, overGround, LEEWAY, SQUAT_K, NM, STRAIT,
-  createTraffic, shipsCollide, groundingPoints, closestApproach, distance, bankProximity, hullClearance,
+  createTraffic, entity, shipsCollide, groundingPoints, closestApproach, distance, bankProximity, hullClearance,
   BANK_SUCTION, BANK_SHEER, imazuTelegraph, telegraphEntry, uniqueShipName
 } from '../js/sim-core.js';
 import {
@@ -542,17 +542,19 @@ test('a helmed vessel: the traffic gives way to her by the rules, as to own ship
     const spec = makeShipSpec('container', mulberry32(seed), { L: 220 });
     const own = createOwnShip(spec, scenario.start(spec));
     const traffic = createTraffic(scenario, { seed, density: 'moderate', own });
+    // Added as a caller would: no `alive` of her own.
     const helmed = Object.assign(createOwnShip(makeShipSpec('container', mulberry32(seed + 50), { L: 220 }), scenario.start(spec)),
-      { mode: 'helmed', status: 'underway', alive: true });
+      { mode: 'helmed', status: 'underway' });
     helmed.spec.name = 'Trainee Two';
     traffic.add(helmed);
     assert.equal(helmed.spec.name, 'Trainee Two', 'she keeps the name she was given');
     assert.equal(traffic.byId(helmed.id), helmed);
     const seen = new Map();
     for (let t = 0; t < 1800; t += 0.5) {
-      const at = [helmed.e, helmed.n];
-      stepOwnShip(helmed, 0.5); traffic.step(0.5, null);
-      if (t === 0) assert.ok(Math.hypot(helmed.e - at[0], helmed.n - at[1]) < 10, 'the traffic does not move her');
+      stepOwnShip(helmed, 0.5);
+      const before = [helmed.e, helmed.n, helmed.heading, helmed.speed, helmed.rudder, helmed.telegraph];
+      traffic.step(0.5, null);
+      assert.deepEqual([helmed.e, helmed.n, helmed.heading, helmed.speed, helmed.rudder, helmed.telegraph], before, 'the traffic does not move her');
       assert.ok(traffic.ships.includes(helmed), `she is never retired (${t} s)`);
       for (const ship of traffic.ships) {
         if (ship === helmed || ship.mode !== 'route' || ship.towedBy || ship.tow) continue;
@@ -578,20 +580,126 @@ test('a helmed vessel keeps the traffic around her; removed, she is gone and it 
   const own = createOwnShip(spec, scenario.start(spec));
   const traffic = createTraffic(scenario, { seed: 3, density: 'moderate', own });
   const helmed = Object.assign(createOwnShip(makeShipSpec('container', mulberry32(9), { L: 220 }), { ...scenario.start(spec), e: 3000 }),
-    { mode: 'helmed', status: 'underway', alive: true });
+    { mode: 'helmed', status: 'underway' });
   traffic.add(helmed);
   // Own ship leaves at once (40 km off): the vessels around the helmed one stay.
+  const home = own.e;
   own.e += 40000;
   const near = traffic.ships.filter((s) => s !== helmed && s.mode === 'route' && distance(s, helmed) < 8000).map((s) => s.id);
   assert.ok(near.length >= 1, 'some traffic starts near her');
   for (let t = 0; t < 30; t += 0.5) traffic.step(0.5, own);
   for (const id of near) assert.ok(traffic.byId(id), `vessel ${id} near her is kept`);
+  // Own ship back; the helmed vessel goes while a vessel is giving way to her.
+  own.e = home;
+  let giving = null;
+  for (let t = 0; t < 1800 && !giving; t += 0.5) {
+    stepOwnShip(own, 0.5); stepOwnShip(helmed, 0.5); traffic.step(0.5, own);
+    giving = traffic.ships.find((s) => s.avoid?.of === helmed.id && s.avoid.until > traffic.time) ?? null;
+  }
+  assert.ok(giving, 'a vessel gives way to her');
   assert.equal(traffic.remove(helmed.id), true);
   assert.equal(traffic.remove(helmed.id), false);
   assert.equal(traffic.byId(helmed.id), undefined);
   assert.ok(!traffic.ships.includes(helmed));
-  for (let t = 0; t < 30; t += 0.5) traffic.step(0.5, own);
-  assert.ok(traffic.ships.every((s) => Number.isFinite(s.e) && Number.isFinite(s.n)));
+  assert.equal(giving.avoid, null, 'her manoeuvre for the removed vessel ends');
+  for (let t = 0; t < 30; t += 0.5) { stepOwnShip(own, 0.5); traffic.step(0.5, own); }
+  assert.ok(traffic.ships.length > 0 && traffic.ships.every((s) => Number.isFinite(s.e) && Number.isFinite(s.n)));
+});
+
+test('a tow goes with her tug, and a tug whose tow is removed is under way again', () => {
+  const scenario = SCENARIOS.strait;
+  const start = (seed) => {
+    const spec = makeShipSpec('container', mulberry32(seed), { L: 220 });
+    const own = createOwnShip(spec, scenario.start(spec));
+    const traffic = createTraffic(scenario, { seed, density: 'heavy', own });
+    const tug = traffic.ships.find((s) => s.tow);
+    assert.ok(tug, `strait seed ${seed} starts with a tow`);
+    return { own, traffic, tug, barge: traffic.byId(tug.tow.barge) };
+  };
+  const a = start(1);
+  assert.equal(a.traffic.remove(a.tug.id), true);
+  assert.equal(a.traffic.byId(a.barge.id), undefined, 'the tow goes with her tug');
+  assert.ok(!a.traffic.ships.includes(a.barge));
+  const b = start(1);
+  assert.equal(b.traffic.remove(b.barge.id), true);
+  assert.equal(b.tug.tow, null);
+  assert.equal(b.tug.status, 'underway');
+  for (const { own, traffic } of [a, b]) {
+    for (let t = 0; t < 60; t += 0.5) { stepOwnShip(own, 0.5); traffic.step(0.5, own); }
+    assert.ok(traffic.ships.every((s) => !s.towedBy || traffic.byId(s.towedBy)));
+  }
+});
+
+test('a helmed vessel at anchor is passed clear, not given way to across her bow', () => {
+  // An empty sea (Imazu with its vessels removed); a vessel at 14 kn bound past her at −250…250 m, her heading all round.
+  let least = Infinity, lastMoment = 0;
+  for (const off of [-250, -150, -60, 0, 60, 150, 250]) {
+    for (let hdg = 0; hdg < 360; hdg += 30) {
+      const spec = makeShipSpec('container', mulberry32(1), { L: 220 });
+      const traffic = createTraffic(SCENARIOS.imazu, { seed: 1, own: createOwnShip(spec, SCENARIOS.imazu.start(spec)) });
+      for (const s of [...traffic.ships]) traffic.remove(s.id);
+      const ai = traffic.add(entity('container', mulberry32(5), { mode: 'route', route: [[off, -6000], [off, 60000]], speedKn: 14 }));
+      const her = traffic.add(Object.assign(createOwnShip(makeShipSpec('container', mulberry32(3), { L: 220 }), { e: 0, n: 0, heading: hdg }),
+        { mode: 'helmed', status: 'anchored', speed: 0 }));
+      for (let t = 0; t < 1500; t += 0.5) {
+        traffic.step(0.5, null);
+        least = Math.min(least, distance(ai, her) - (ai.spec.L + her.spec.L) / 2);
+        if (ai.avoid?.level === 2 && ai.avoid.until > traffic.time) lastMoment++;
+      }
+    }
+  }
+  assert.equal(lastMoment, 0, 'no vessel is left to act at the last moment');
+  assert.ok(least > 100, `a vessel passed the anchored helmed vessel ${Math.round(least)} m off`);
+});
+
+test('a vessel overtaking a helmed vessel stays the overtaking vessel until past and clear (Rule 13(d))', () => {
+  // Up her wake at 15–20 kn while she makes 6–10 kn: once past her beam, it must not come back across her bow.
+  const rng = mulberry32(13);
+  let close = 0;
+  for (let i = 0; i < 60; i++) {
+    const g = { aiKn: 15 + rng() * 5, v: (6 + rng() * 4) * 0.514444, off: (rng() - 0.5) * 500, hdg: (360 + (rng() - 0.5) * 30) % 360 };
+    const spec = makeShipSpec('container', mulberry32(1), { L: 220 });
+    const traffic = createTraffic(SCENARIOS.imazu, { seed: 1, own: createOwnShip(spec, SCENARIOS.imazu.start(spec)) });
+    for (const s of [...traffic.ships]) traffic.remove(s.id);
+    const ai = traffic.add(entity('container', mulberry32(5), { mode: 'route', route: [[0, -3500], [0, 60000]], speedKn: g.aiKn }));
+    const her = traffic.add(Object.assign(createOwnShip(makeShipSpec('container', mulberry32(3), { L: 220 }), { e: g.off, n: 0, heading: g.hdg }),
+      { mode: 'helmed', status: 'underway', speed: g.v }));
+    let prevLat = null, bow = Infinity;
+    for (let t = 0; t < 1500; t += 0.5) {
+      her.e += Math.sin(her.heading * Math.PI / 180) * her.speed * 0.5;
+      her.n += Math.cos(her.heading * Math.PI / 180) * her.speed * 0.5;
+      traffic.step(0.5, null);
+      const h = her.heading * Math.PI / 180, de = ai.e - her.e, dn = ai.n - her.n;
+      const ahead = de * Math.sin(h) + dn * Math.cos(h), lat = de * Math.cos(h) - dn * Math.sin(h);
+      if (prevLat !== null && Math.sign(lat) !== Math.sign(prevLat) && ahead > 0) bow = Math.min(bow, ahead);
+      prevLat = lat;
+    }
+    if (bow < 300) close++;
+  }
+  assert.equal(close, 0, `${close} of 60 overtaking vessels crossed her bow inside 300 m`);
+});
+
+test('new vessels join out of sight of a helmed vessel, as of own ship', () => {
+  let least = Infinity;
+  for (let seed = 1; seed <= 3; seed++) {
+    const scenario = SCENARIOS.strait;
+    const spec = makeShipSpec('container', mulberry32(seed), { L: 220 });
+    const own = createOwnShip(spec, scenario.start(spec));
+    const traffic = createTraffic(scenario, { seed, density: 'heavy', own });
+    const h = own.heading * Math.PI / 180;
+    const her = traffic.add(Object.assign(createOwnShip(makeShipSpec('container', mulberry32(seed + 9), { L: 220 }),
+      { e: own.e + Math.sin(h) * 8500, n: own.n + Math.cos(h) * 8500, heading: own.heading }), { mode: 'helmed', status: 'underway' }));
+    const known = new Set(traffic.ships.map((s) => s.id));
+    for (let t = 0; t < 3600; t += 0.5) {
+      stepOwnShip(own, 0.5); stepOwnShip(her, 0.5); traffic.step(0.5, own);
+      for (const s of traffic.ships) {
+        if (known.has(s.id)) continue;
+        known.add(s.id);
+        if (!s.towedBy) least = Math.min(least, distance(s, her));
+      }
+    }
+  }
+  assert.ok(least > 2000, `a vessel joined ${Math.round(least)} m from her`);
 });
 
 test('a helmed vessel far off changes nothing in the traffic around own ship', () => {
