@@ -197,7 +197,7 @@ export async function initLights(ctx) {
     let shapeIndex = 0;
     for (const shapeDef of cfg.dayShapes || []) {
       const root = buildDayShape(THREE, shapeDef, shapeIndex);
-      shapeIndex += shapeDef.count ?? 1;
+      if (!/obstruction side|safe-pass side/.test(shapeDef.arrangement ?? '')) shapeIndex += shapeDef.count ?? 1;
       root.visible = shapesVisible;
       anchor.add(root);
       shapes.push({ def: shapeDef, root });
@@ -545,6 +545,16 @@ export function dayShapeLayout(def, index = 0) {
   return Array.from({ length: count }, (_, i) => {
     if (def.arrangement?.includes('fore yard')) {
       return { position: [i === 0 ? 0 : i === 1 ? 6 : -6, y - (i === 0 ? 0 : 4), z], rotation: 0 };
+    }
+    /* Rule 27(d)(i)/(ii): two balls on the obstruction side (port here, matching
+       obstruction-upper/lower) and two diamonds on the safe-pass side (starboard),
+       outboard of the wheelhouse and above the lights on those sides, so the house
+       does not hide them and the lights do not glow on them. */
+    if (def.arrangement?.includes('obstruction side')) {
+      return { position: [-STARBOARD_X * (VESSEL.beam / 2 + 2), 23 - i * 4, 2], rotation: 0 };
+    }
+    if (def.arrangement?.includes('safe-pass side')) {
+      return { position: [STARBOARD_X * (VESSEL.beam / 2 + 2), 23 - i * 4, 2], rotation: 0 };
     }
     const paired = def.shape === 'cone' && def.arrangement === 'apexes-together';
     const rotation = def.shape === 'cone' &&

@@ -35,6 +35,8 @@ export const IMAZU_RUN = 6;
 export const IMAZU_SAFE = 0.5 * NM;
 /** Own ship has arrived within this of the waypoint (m): this exercise's guide. */
 export const IMAZU_ARRIVE = 0.5 * NM;
+/** Distance past the waypoint at which the drill ends as missed (m): this exercise's guide, not a COLREG number. */
+export const IMAZU_PAST = 1 * NM;
 
 /**
  * Table 4 as printed: per case, each target's [X, Y, ψ] with X north and

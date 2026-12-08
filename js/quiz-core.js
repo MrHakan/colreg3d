@@ -32,6 +32,21 @@ export function lightSignature(entry, bearing) {
     .map((light) => `${light.colour}:${light.flashing === true ? 'flashing' : 'steady'}`).sort().join('|');
 }
 
+/** True when `parent` is a broader rule citation encompassing `child` (e.g. Rule 27(a) and Rule 27(a)(iii)). */
+export function isParentRule(parent, child) {
+  const p = String(parent ?? '').trim();
+  const c = String(child ?? '').trim();
+  if (!p || !c || p === c) return false;
+  return c.startsWith(p) && c[p.length] === '(';
+}
+
+/** True when two rule citations are equal or one is a sub-paragraph of the other. */
+export function rulesOverlap(a, b) {
+  const x = String(a ?? '').trim();
+  const y = String(b ?? '').trim();
+  return x === y || isParentRule(x, y) || isParentRule(y, x);
+}
+
 export function createQuestion(mode, entries, { random = Math.random } = {}) {
   if (!entries?.length) throw new Error('Cannot create a question without validated entries');
   const rnd = (n) => Math.floor(random() * n);
@@ -138,13 +153,11 @@ export function createQuestion(mode, entries, { random = Math.random } = {}) {
     const correct = pick(entries);
 
     const correctRule = correct.rule.citation;
-    const texts = new Set([correctRule]);
     const options = [{ id: correct.id, text: correctRule, entry: correct }];
 
     for (const e of [...distractorsFor(correct, 6), ...shuffle(entries)]) {
       if (options.length >= 4) break;
-      if (texts.has(e.rule.citation)) continue;
-      texts.add(e.rule.citation);
+      if (options.some((o) => rulesOverlap(o.text, e.rule.citation))) continue;
       options.push({ id: e.id, text: e.rule.citation, entry: e });
     }
 

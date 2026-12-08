@@ -34,7 +34,7 @@ import { initQuiz }       from './quiz.js';
 import { initSimulator }  from './simulator.js';
 import { initVoyage }     from './voyage.js';
 
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.8.1';
 
 /** App-wide event bus. Modules listen instead of importing each other. */
 export const bus = new EventTarget();
@@ -263,10 +263,10 @@ document.addEventListener('keydown', (ev) => {
   if (helpDialog?.open && ev.key !== 'Escape') return;
 
   switch (ev.key) {
-    case '1': setMode('learn'); break;
-    case '2': setMode('quiz'); break;
-    case '3': setMode('simulator'); break;
-    case '4': setMode('voyage'); break;
+    case '1': case '2': case '3': case '4':
+      if (prefs.mode === 'quiz') return;
+      setMode(MODES[Number(ev.key) - 1]);
+      break;
     case 'd': case 'D': setDaylight(prefs.daylight === 'day' ? 'night' : 'day'); break;
     case 'p': case 'P': setPerf(prefs.perf === 'lite' ? 'full' : 'lite'); break;
     case 'r': case 'R': emit('camera:reset'); break;

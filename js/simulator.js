@@ -11,6 +11,16 @@ export function formatTime(seconds) {
   return minutes ? `${minutes}m ${String(rounded % 60).padStart(2, '0')}s` : `${rounded}s`;
 }
 
+/** Responsibility labels for the Encounters panel; head-on has no stand-on vessel. */
+export function roleLabels(verdict) {
+  if (/^Rule 14/.test(verdict.rule)) {
+    const label = `Both alter to starboard (${verdict.rule})`;
+    return { own: label, target: label };
+  }
+  const roles = { standon: 'Stand-on — keep course and speed', giveway: 'Give-way — keep out of the way', none: 'Continue monitoring' };
+  return { own: roles[verdict.ownRole] ?? '—', target: roles[verdict.targetRole] ?? '—' };
+}
+
 export async function initSimulator({ bus, scene, lights, data }) {
   const $ = (id) => document.getElementById(`sim-${id}`);
   const inputs = Object.fromEntries(['bearing', 'heading', 'range', 'speed'].map((key) => [key, $(key)]));
@@ -34,8 +44,8 @@ export async function initSimulator({ bus, scene, lights, data }) {
       inputs[key].setAttribute('aria-valuetext', `${state[key]} ${unit}`);
     text('rule', verdict.rule); text('situation', verdict.situation);
     if ($('verdict')) $('verdict').dataset.state = verdict.ownRole;
-    const roles = { standon: 'Stand-on — keep course and speed', giveway: 'Give-way — keep out of the way', none: 'Continue monitoring' };
-    text('own-role', roles[verdict.ownRole]); text('target-role', roles[verdict.targetRole]);
+    const roles = roleLabels(verdict);
+    text('own-role', roles.own); text('target-role', roles.target);
     text('aspect', `${degrees(verdict.aspectFromTarget)} on her`);
     const visible = $('visible-lights');
     if (visible) {

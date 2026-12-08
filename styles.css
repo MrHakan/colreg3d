@@ -377,6 +377,8 @@ kbd {
   box-shadow: inset 0 0 0 1px var(--line-2), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 .mode[aria-selected="true"] .mode__idx { color: var(--text-2); border-color: var(--line-3); }
+/* In Quiz the number keys pick answers, not modes. */
+[data-mode="quiz"] .mode__idx { visibility: hidden; }
 
 .topbar__tools { display: flex; align-items: center; gap: var(--s-2); }
 
@@ -859,6 +861,8 @@ kbd {
     transform var(--t-fast) var(--ease);
 }
 .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.btn[hidden],
+.voy-debrief [hidden] { display: none !important; }
 .btn kbd { height: 18px; min-width: 18px; font-size: 10px; }
 
 /* On dark, the primary action is off-white with dark text */
@@ -1618,6 +1622,7 @@ kbd {
 }
 .voy-debrief[hidden] { display: none; }
 .voy-debrief__title { font-size: 22px; line-height: 28px; font-weight: 600; color: var(--ok); }
+.voy-debrief[data-kind="missed"] .voy-debrief__title { color: var(--warn); }
 .voy-debrief[data-kind="collision"] .voy-debrief__title,
 .voy-debrief[data-kind="grounding"] .voy-debrief__title { color: var(--err); }
 .voy-debrief__text { margin-top: var(--s-2); font-size: 14px; line-height: 21px; color: var(--text-1); }
@@ -2286,7 +2291,7 @@ button.voy-target[aria-pressed="true"] { background: var(--accent-soft); box-sha
   .aspect__value { font-size: 24px; line-height: 28px; }
 }
 
-/* Tablets: stack the viewport over a row of panels. */
+/* Tablets: stack the viewport over a row of panels that both fit inside the viewport. */
 @media (max-width: 1023px) {
   .stage {
     grid-template-columns: minmax(0, 1fr);
@@ -2294,13 +2299,12 @@ button.voy-target[aria-pressed="true"] { background: var(--accent-soft); box-sha
   }
   .panels {
     flex-direction: row;
-    overflow-x: auto;
+    overflow-x: hidden;
     overflow-y: hidden;
     border-left: 0;
     border-top: 1px solid var(--line);
-    scroll-snap-type: x proximity;
   }
-  .panel, .panel--grow { flex: 1 0 min(420px, 82vw); scroll-snap-align: start; }
+  .panel, .panel--grow { flex: 1 1 0; min-width: 0; }
   .panel + .panel { border-top: 0; border-left: 1px solid var(--line); }
   .panel__body { overflow-y: auto; }
   .mode__idx { display: none; }
@@ -2311,11 +2315,15 @@ button.voy-target[aria-pressed="true"] { background: var(--accent-soft); box-sha
   .viewtool { padding: 0 10px; }
 }
 
-/* Narrow tablets: four mode tabs, the brand and the tools share one row. */
+/* Narrow tablets: four mode tabs, the brand and the tools share one row,
+   and tighter side padding keeps both side-by-side panels inside the viewport. */
 @media (max-width: 900px) and (min-width: 601px) {
   .topbar { gap: var(--s-3); }
   .brand__text small { display: none; }
   .mode { padding: 0 var(--s-3); }
+  .panel__head { padding: var(--s-4) var(--s-4) 0; }
+  .panel__body { padding: var(--s-3) var(--s-4) var(--s-4); }
+  .score { padding: var(--s-2); }
 }
 
 /* Phones: keep the header and both panels inside the viewport. */
