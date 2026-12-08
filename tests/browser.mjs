@@ -23,7 +23,7 @@ await new Promise((done) => server.listen(0, '127.0.0.1', done));
 const origin = `http://127.0.0.1:${server.address().port}`;
 const base = `${origin}/colreg3d/`;
 const browser = await chromium.launch({ executablePath: process.env.BROWSER_EXECUTABLE_PATH || undefined,
-  headless: true, args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+  headless: true, args: ['--no-sandbox', '--mute-audio', '--disable-audio-output', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
 const errors = [], external = [];
 const ready = async (page) => {
   await page.waitForFunction(() => window.__COLREG__?.simulator && document.getElementById('boot').classList.contains('is-gone'));
