@@ -1374,6 +1374,37 @@ export function closestApproach(a, b) {
 
 const asUnderway = (s) => ({ e: s.e, n: s.n, heading: s.heading, speed: Math.max(0, s.speed), status: 'underway' });
 
+/*
+ * A traffic vessel with `holdsCourse: true` (an instructor's target ship) keeps the course and speed
+ * she is given: no rule, spacing or last-moment action steers or slows her, and the rest of the
+ * traffic keeps clear of her by the rules, as of any vessel that does not give way. The numbers below
+ * are the exercise's guides, not COLREG figures.
+ */
+
+/**
+ * Under this speed through the water (kn) a vessel that holds her course shows no course to cross or
+ * meet by: the traffic passes her clear (Rules 2, 8 and 16), as a vessel at anchor, HOLD_PASS_M off.
+ */
+export const HOLD_STOPPED_KN = 2;
+/** How far beyond both half lengths the traffic passes a vessel that holds her course lying stopped (m). */
+export const HOLD_PASS_M = 500;
+/** The same in a channel or fairway, where the water across is the limit. */
+export const HOLD_PASS_NARROW_M = 250;
+/**
+ * Steerage way (kn): a vessel that holds her course, ordered a new course while slower than this,
+ * kicks ahead and gathers it to turn, then settles back to her ordered speed.
+ */
+export const STEERAGE_KN = 3;
+/** Her turning radius with the helm hard over, in ship lengths: half the tactical diameter of handlingOf's 3.8 L. */
+const TURN_RADIUS_L = 1.9;
+/**
+ * The rudder's grip in the screw race while she kicks ahead with little way on, as a share of her
+ * full rate of turn (the own-ship model's race at slow ahead: half of 0.38).
+ */
+const KICK_FLOW = 0.2;
+/** A course change bigger than this (°) is one she kicks ahead for; she stops kicking within KICK_DONE of it. */
+const KICK_DEG = 5, KICK_DONE = 1;
+
 /**
  * Traffic manager. `step` advances every vessel, keeps spacing on shared
  * routes, makes the vessel that the rules make give way act (towards other
@@ -1388,6 +1419,15 @@ const asUnderway = (s) => ({ e: s.e, n: s.n, heading: s.heading, speed: Math.max
  * helmed vessel sets only her e, n, heading, speed, drift and status.
  * `own` is needed to build the traffic (it is placed around her) even when
  * the steps go on without one (`step(dt, null)`, around the helmed vessels).
+ *
+ * A route vessel added with `holdsCourse: true` (an instructor's target) keeps
+ * her ordered course and speed: the traffic never steers, slows or swings her,
+ * and keeps clear of her by the rules. Where the rules make her the give-way
+ * vessel, the stand-on vessel acts once it is apparent she will not (Rule
+ * 17(a)(ii)); lying stopped or barely making way (HOLD_STOPPED_KN) she is
+ * passed clear, as a vessel at anchor. She turns like a ship: her rate of
+ * turn goes with her way through the water, and from rest she kicks ahead to
+ * gather steerage way (STEERAGE_KN) instead of pivoting on the spot.
  */
 export function createTraffic(scenario, { seed = 1, density = 'moderate', own, drillCase = 1 }) {
   const rng = mulberry32(seed);
@@ -1443,6 +1483,10 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
   const precedenceOf = (s) => STATUSES[s.status]?.precedence ?? 1;
   const narrowAt = (e, n) => (scenario.narrowAt ? scenario.narrowAt(e, n) : !!scenario.narrow);
   const moving = (s) => s.alive && s.mode === 'route' && !s.towedBy;
+  /** A vessel that holds her course, lying stopped or barely making way. */
+  const heldStopped = (s) => s.holdsCourse === true && Math.abs(s.speed) < HOLD_STOPPED_KN * KN;
+  /** How far ahead a vessel starts to pass one of them clear. */
+  const heldReach = (s) => Math.max(2000, s.spec.L * 10);
 
   function setStatus(s, status) {
     s.status = status;
@@ -1499,6 +1543,43 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
     }
   }
 
+  /** Whether a route vessel is past her next waypoint along the leg to it. */
+  function wentBy(s) {
+    const r = s.route;
+    if (s.wp < 1) return false;
+    const a = r[s.wp - 1], b = r[s.wp];
+    return (s.e - b[0]) * (b[0] - a[0]) + (s.n - b[1]) * (b[1] - a[1]) > 0;
+  }
+
+  /**
+   * The course to pass a stopped vessel that holds her course `room` clear: her route's course if it
+   * already passes clear on the chosen side, else the tangent to that ring of water round her. The side
+   * is chosen once: in a channel her starboard side of it when there is water (Rule 9(a)), elsewhere
+   * the way the route already leans; and the side with water when only one has it.
+   */
+  function passHeld(s, o, desired) {
+    const clearance = o.spec.L / 2 + s.spec.L / 2 + s.avoid.room;
+    const d = Math.max(1, distance(s, o));
+    const brg = trueBearingTo(s, o);
+    const rel = angleDelta(brg, desired);   // + = her route runs to the right of her
+    // Once she is abaft the beam the pass is made: back to the route, never round for her again.
+    if (Math.abs(angleDelta(s.heading, brg)) > 90) return desired;
+    if (s.avoid.side === undefined) {
+      s.avoid.side = rel >= 0 ? 1 : -1;
+      if (scenario.isLand) {
+        const hr = brg * RAD, out = clearance + Math.max(150, s.spec.L);   // with sea room beyond the ring
+        const wet = (side) => !scenario.isLand(o.e + Math.cos(hr) * out * side, o.n - Math.sin(hr) * out * side);
+        if (narrowAt(o.e, o.n) && wet(1)) s.avoid.side = 1;
+        else if (!wet(s.avoid.side) && wet(-s.avoid.side)) s.avoid.side = -s.avoid.side;
+      }
+      // Kept for her: a pass that has to start again (another action came between) keeps its side.
+      s.heldPass = { of: o.id, side: s.avoid.side };
+    }
+    const half = d > clearance ? Math.asin(clearance / d) / RAD : 90 + 45 * (1 - d / clearance);
+    if (Math.abs(rel) >= half && Math.sign(rel) === s.avoid.side) return desired;
+    return norm360(brg + s.avoid.side * half);
+  }
+
   function follow(s, dt) {
     if (s.waitUntil > time) { s.speed = Math.max(0, s.speed - 0.15 * dt); return; }
     if (s.ferry && !s.committed) {
@@ -1508,7 +1589,9 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
     const r = s.route;
     const target = r[s.wp];
     const dist = Math.hypot(target[0] - s.e, target[1] - s.n);
-    if (dist < Math.max(70, s.spec.L * 0.7)) {
+    // Once she has passed a stopped vessel that holds her course wide, a waypoint she has gone by
+    // abeam counts as reached, so she does not turn back for it.
+    if (dist < Math.max(70, s.spec.L * 0.7) || (s.heldPass && wentBy(s))) {
       if (s.wp < r.length - 1) s.wp++;
       else if (s.loop === 'loop') s.wp = 0;
       else if (s.loop === 'pingpong') { s.route = r.slice().reverse(); s.wp = 1; s.waitUntil = time + s.dwell; s.committed = false; }
@@ -1517,6 +1600,8 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
         return;
       } else { s.alive = false; return; }
     }
+    // A vessel that holds her course takes no avoiding action, whoever set one.
+    if (s.holdsCourse && s.avoid) s.avoid = null;
     let avoiding = s.avoid && s.avoid.until > time;
     const other = !avoiding ? null : s.avoid.obstacle ?? (s.avoid.of ? find(s.avoid.of) : null);
     // Once the other vessel is passing clear, the manoeuvre is over; and no
@@ -1526,10 +1611,11 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
       s.avoid = null; avoiding = false;
     }
     let desired = trueBearingTo(s, { e: r[s.wp][0], n: r[s.wp][1] });
-    if (avoiding && s.avoid.aim && other) {
+    if (avoiding && s.avoid.room !== undefined && other) desired = passHeld(s, other, desired);
+    else if (avoiding && s.avoid.aim && other) {
       // Steer for a point clear of her: astern when crossing, abeam when overtaking.
       const ho = other.heading * RAD;
-      const clearance = other.spec.L / 2 + s.spec.L / 2 + 250;
+      const clearance = other.spec.L / 2 + s.spec.L / 2 + (s.avoid.room ?? 250);
       let ae, an;
       if (s.avoid.aim === 'astern') { ae = other.e - Math.sin(ho) * clearance; an = other.n - Math.cos(ho) * clearance; }
       else if (s.avoid.aim === 'clear') {
@@ -1556,9 +1642,21 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
       const hd = desired * RAD;
       if (scenario.isLand(s.e + Math.sin(hd) * look, s.n + Math.cos(hd) * look)) desired = trueBearingTo(s, { e: r[s.wp][0], n: r[s.wp][1] });
     }
-    const turn = clamp(angleDelta(s.heading, desired), -s.rotMax * dt, s.rotMax * dt);
-    s.heading = norm360(s.heading + turn);
+    let rate = s.rotMax;
     let want = s.targetSpeed;
+    if (s.holdsCourse) {
+      // She turns like a ship, on a circle of TURN_RADIUS_L lengths: her rate of turn goes with her way
+      // and reaches the traffic's full rate at service speed. Ordered round with less than steerage way,
+      // she kicks ahead: the screw race gives the rudder some grip and she gathers way to turn.
+      const off = Math.abs(angleDelta(s.heading, desired));
+      if (!s.kick && off > KICK_DEG && want < STEERAGE_KN * KN) s.kick = true;
+      else if (s.kick && off < KICK_DONE) s.kick = false;
+      if (s.kick) want = Math.max(want, STEERAGE_KN * KN);
+      const full = s.rotMax * RAD * TURN_RADIUS_L * s.spec.L;   // speed (m/s) for her full rate of turn
+      rate = s.rotMax * clamp(Math.max(Math.max(0, s.speed) / full, s.kick ? KICK_FLOW : 0), 0, 1);
+    }
+    const turn = clamp(angleDelta(s.heading, desired), -rate * dt, rate * dt);
+    s.heading = norm360(s.heading + turn);
     if (s.slowZone && s.n > s.slowZone.n) want = Math.min(want, s.slowZone.speedKn * KN);
     if (avoiding && s.avoid.slow !== undefined) want *= s.avoid.slow;
     if (s.berth && s.wp === r.length - 1) want = Math.min(want, Math.max(0.5, dist / 150));
@@ -1604,6 +1702,7 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
    * cannot dither as the geometry changes.
    */
   function avoid(s, action) {
+    if (s.holdsCourse) return;   // she holds her course and speed
     const cur = s.avoid && s.avoid.until > time ? s.avoid : null;
     if (cur && (cur.level ?? 0) > (action.level ?? 0)) return;
     if (cur && action.of && cur.of === action.of && (cur.level ?? 0) === (action.level ?? 0)) {
@@ -1671,6 +1770,24 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
     }
   }
 
+  /**
+   * Rule 17(a)(ii): the stand-on vessel acts once it is apparent that the give-way vessel, one that holds
+   * her course, is not taking action: six minutes out (three for small craft). Forward of the beam she
+   * eases down and alters to starboard (never to port for a vessel on her port side, Rule 17(c)); in a
+   * channel she eases down only. Abaft the beam she keeps her way and opens from her side.
+   */
+  function standOn(s, other, tcpa, narrow) {
+    if (tcpa > (s.spec.L < 25 ? 180 : 360)) return;
+    const h = s.heading * RAD;
+    const de = other.e - s.e, dn = other.n - s.n;
+    const ahead = de * Math.sin(h) + dn * Math.cos(h);
+    const lateral = de * Math.cos(h) - dn * Math.sin(h);   // + = she is to starboard
+    const forward = ahead > Math.abs(lateral) * 0.5;
+    const until = time + Math.min(360, tcpa + 60);
+    if (forward) avoid(s, { of: other.id, until, slow: narrow ? 0.3 : 0.5, turn: narrow ? 0 : 40, level: 1 });
+    else avoid(s, { of: other.id, until, turn: narrow ? 0 : lateral > 0 ? -30 : 30, slow: narrow ? 1.15 : undefined, level: 1 });
+  }
+
   /** Rule 17(b): when collision cannot be avoided by the give-way vessel alone. */
   function lastMoment(s, other, tcpa, narrow) {
     if (s.ferry && s.committed) { avoid(s, { until: time + 60, slow: 1.15, level: 2 }); return; }
@@ -1713,7 +1830,7 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
     for (const s of ships) if (s.mode === 'route') s.targetSpeed = s.cruiseSpeed;
     // Spacing on shared routes: follow the vessel ahead at her speed.
     for (const s of ships) {
-      if (!moving(s) || !s.routeKey) continue;
+      if (!moving(s) || !s.routeKey || s.holdsCourse) continue;
       const h = s.heading * RAD;
       for (const o of ships) {
         if (o === s || !moving(o) || o.routeKey !== s.routeKey) continue;
@@ -1732,8 +1849,13 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
       for (let j = i + 1; j < pairs.length; j++) {
         const a = pairs[i], b = pairs[j];
         if (a.tow?.barge === b.id || b.tow?.barge === a.id) continue;
-        // Drill targets keep their straight tracks even through one another, as in the paper.
+        // Drill targets keep their straight tracks even through one another, as in the paper;
+        // so do two vessels that both hold their course.
         if (a.drill && b.drill) continue;
+        const holdA = !!a.holdsCourse, holdB = !!b.holdsCourse;
+        if (holdA && holdB) continue;
+        // Lying stopped or barely making way she is passed clear, or waited for, below.
+        if ((holdA && heldStopped(a)) || (holdB && heldStopped(b))) continue;
         if (Math.abs(a.e - b.e) > 5000 || Math.abs(a.n - b.n) > 5000) continue;
         const { cpa, tcpa } = closestApproach(a, b);
         const narrow = narrowAt((a.e + b.e) / 2, (a.n + b.n) / 2);
@@ -1745,7 +1867,8 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
           if (!towB) lastMoment(b, a, tcpa, narrow);
           continue;
         }
-        if (a.drill || b.drill) continue;   // drill targets hold course and speed
+        // Drill targets hold course and speed; one that holds her course (holdsCourse) is given way to by the rules.
+        if ((a.drill && !holdA) || (b.drill && !holdB)) continue;
         const ra = assessTarget(asUnderway(a), asUnderway(b));
         if (!ra.closing) continue;
         let giveA = ra.ownRole === 'giveway', giveB = ra.targetRole === 'giveway';
@@ -1761,6 +1884,11 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
         if (towB || (b.ferry && b.committed)) { giveB = false; giveA = !towA && !(a.ferry && a.committed); }
         if (a.ferry && a.committed) avoid(a, { of: b.id, until: time + 60, slow: 1.15, level: 1 });
         if (b.ferry && b.committed) avoid(b, { of: a.id, until: time + 60, slow: 1.15, level: 1 });
+        // She who holds her course never gives way: the other, stand-on, acts under Rule 17(a)(ii).
+        if (holdA && giveA && !giveB && !towB && !(b.ferry && b.committed)) standOn(b, a, tcpa, narrow);
+        if (holdB && giveB && !giveA && !towA && !(a.ferry && a.committed)) standOn(a, b, tcpa, narrow);
+        if (holdA) giveA = false;
+        if (holdB) giveB = false;
         if (giveA) giveWay(a, b, ra.rule, tcpa, narrow);
         if (giveB) giveWay(b, a, ra.rule, tcpa, narrow);
         if (narrow) { blocked(a, b); blocked(b, a); }
@@ -1780,6 +1908,60 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
         }
       }
     }
+    // A vessel that holds her course lying stopped or barely making way shows no course to cross or
+    // meet by: the traffic keeps clear of her and passes HOLD_PASS_M off (Rules 2, 8 and 16), as firmly
+    // as a charted danger (level 3, over a last-moment action between two others). With her hull still
+    // across the bow (no water to pass), a vessel eases down to stop short of her.
+    for (const s of live) {
+      const o = s.heldPass && byId.get(s.heldPass.of);
+      if (s.heldPass && !(o && o.alive && heldStopped(o) && distance(s, o) < heldReach(s) + o.spec.L + 1000)) s.heldPass = null;
+    }
+    for (const o of ships) {
+      if (!o.alive || !heldStopped(o)) continue;
+      const { bow, stern } = footprint(o);
+      for (const s of live) {
+        if (s === o || s.holdsCourse) continue;
+        const h = s.heading * RAD;
+        const de = o.e - s.e, dn = o.n - s.n;
+        const ahead = de * Math.sin(h) + dn * Math.cos(h);
+        const lateral = de * Math.cos(h) - dn * Math.sin(h);
+        const narrow = narrowAt(o.e, o.n);
+        const room = narrow ? HOLD_PASS_NARROW_M : HOLD_PASS_M;
+        const clear = o.spec.L / 2 + s.spec.L / 2 + room;
+        if (!(ahead > 0 && ahead < heldReach(s) && Math.abs(lateral) < clear)) continue;
+        const lat = (p) => (p[0] - s.e) * Math.cos(h) - (p[1] - s.n) * Math.sin(h);
+        const reach = (s.spec.B + o.spec.B) / 2 + 40;
+        const inWay = Math.min(lat(bow), lat(stern)) - reach < 0 && Math.max(lat(bow), lat(stern)) + reach > 0;
+        let slow = inWay ? clamp((ahead - s.spec.L) / 1500, 0, 0.6) : undefined;
+        // Rule 9 in a channel: of two vessels meeting in the gap she leaves on one side, the one with
+        // her more nearly across her track waits short of it for the other, who has the clearer water,
+        // and neither enters while the other is in it.
+        if (narrow && ahead > clear) {
+          const side = s.heldPass?.of === o.id ? s.heldPass.side : lateral > 0 ? -1 : 1;
+          // When she would be in the gap at her own speed, and when the other would.
+          const vs = Math.max(1, s.cruiseSpeed ?? s.targetSpeed), gs = clear + s.spec.L / 2;
+          const sIn = (ahead - gs) / vs, sOut = (ahead + gs) / vs;
+          for (const q of live) {
+            if (q === s || q.holdsCourse || Math.abs(angleDelta(q.heading, s.heading)) < 135) continue;
+            if (((q.e - o.e) * Math.cos(h) - (q.n - o.n) * Math.sin(h)) * side <= 0) continue;   // the other gap
+            if (distance(q, o) > 6000) continue;
+            const hq = q.heading * RAD;
+            const qAhead = (o.e - q.e) * Math.sin(hq) + (o.n - q.n) * Math.cos(hq);
+            const vq = Math.max(0.5, q.speed), gq = o.spec.L / 2 + q.spec.L / 2 + room;
+            if ((qAhead + gq) / vq < sIn || (qAhead - gq) / vq > sOut) continue;   // not there together
+            const qLat = Math.abs((o.e - q.e) * Math.cos(hq) - (o.n - q.n) * Math.sin(hq));
+            // One already in the gap goes on through it.
+            if (Math.abs(qAhead) < gq || qLat > Math.abs(lateral) || (qLat === Math.abs(lateral) && q.id < s.id)) {
+              slow = Math.min(slow ?? 1, clamp((ahead - clear - s.spec.L) / 1500, 0, 0.6));
+              break;
+            }
+          }
+        }
+        const side = s.heldPass?.of === o.id ? s.heldPass.side : undefined;
+        avoid(s, { of: o.id, until: time + (ahead + clear) / Math.max(1, s.speed), aim: 'clear', room, side, slow, level: 3 });
+        if (s.avoid?.of === o.id && s.avoid.room !== undefined) s.avoid.slow = slow;   // the same pass: speed by the geometry now
+      }
+    }
     // Charted dangers: a point of land is passed like a ship at anchor.
     for (const ob of scenario.obstacles ?? []) {
       const obstacle = { e: ob.e, n: ob.n, heading: 0, speed: 0, spec: { L: ob.r * 2, B: ob.r * 2 } };
@@ -1797,7 +1979,8 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
     // Towards own ship and the helmed vessels: strictly by the rules, so the trainees see them work.
     for (const human of humans(own)) {
       for (const s of live) {
-        if (s.drill || distance(s, human) > 7000) continue;   // drill targets never give way to her
+        // Drill targets, and vessels that hold their course, never give way to her.
+        if (s.drill || s.holdsCourse || distance(s, human) > 7000) continue;
         const { cpa, tcpa } = closestApproach(s, human);
         if (!(tcpa > 0 && tcpa < 900)) continue;
         const narrow = narrowAt(s.e, s.n);
@@ -1831,17 +2014,24 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
         const a = live[i], b = live[j];
         if (a.tow?.barge === b.id || b.tow?.barge === a.id) continue;
         if (a.drill && b.drill) continue;
+        // A vessel that holds her course is never put back, stopped or turned: only the other is.
+        if (a.holdsCourse && b.holdsCourse) continue;
         if (!shipsCollide(a, b)) continue;
-        for (const s of [a, b]) if (s.prev) { s.e = s.prev[0]; s.n = s.prev[1]; }
+        for (const s of [a, b]) if (s.prev && !s.holdsCourse) { s.e = s.prev[0]; s.n = s.prev[1]; }
         if (shipsCollide(a, b)) {
           // Already overlapping: ease them apart.
           const de = b.e - a.e, dn = b.n - a.n;
           const d = Math.hypot(de, dn) || 1;
           const push = 2 * dt;
-          a.e -= (de / d) * push; a.n -= (dn / d) * push;
-          b.e += (de / d) * push; b.n += (dn / d) * push;
+          if (a.holdsCourse) { b.e += (de / d) * push * 2; b.n += (dn / d) * push * 2; }
+          else if (b.holdsCourse) { a.e -= (de / d) * push * 2; a.n -= (dn / d) * push * 2; }
+          else {
+            a.e -= (de / d) * push; a.n -= (dn / d) * push;
+            b.e += (de / d) * push; b.n += (dn / d) * push;
+          }
         }
         for (const [s, o] of [[a, b], [b, a]]) {
+          if (s.holdsCourse) continue;
           s.speed = 0;
           const h = s.heading * RAD;
           const lateral = (o.e - s.e) * Math.cos(h) - (o.n - s.n) * Math.sin(h);

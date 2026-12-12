@@ -5,7 +5,7 @@ a two-vessel encounter explorer and a ship-handling simulation with random
 traffic. Three.js is vendored; the application makes no third-party requests and
 works on GitHub Pages project paths.
 
-**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.9.0
+**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.9.1
 
 ![Night passage in the ship-handling simulation: a container ship under way at half ahead with the conning panel and radar](docs/night-passage.jpg)
 
@@ -56,7 +56,15 @@ power-driven vessel underway), take avoiding action early and in ample time
 (Rule 8) and fall back on Rule 17(b) action at close quarters. A vessel added to
 the traffic with `mode: 'helmed'` (another trainee's ship, steered from outside,
 as in a multiplayer bridge) is treated like the own ship: given way to by the
-rules, never retired, and the traffic around her is kept. The vessels' lights come
+rules, never retired, and the traffic around her is kept. A route vessel added
+with `holdsCourse: true` (an instructor's target) keeps her ordered course and
+speed: the traffic never steers, slows or swings her and keeps clear of her by
+the rules, the stand-on vessel acting under Rule 17(a)(ii) when she is the one to
+give way. Stopped or barely making way she is passed clear like a vessel at
+anchor (0.27 nm beyond both half lengths in open water, 250 m in a channel, where
+a vessel waits for one already in the gap). She turns like a ship: her rate of
+turn goes with her speed, and from rest she kicks ahead to gather steerage way
+instead of pivoting on the spot. The vessels' lights come
 straight from the rule database: each status maps to a configuration (for
 example `constrained-by-draught`, `fishing-trawling`, `towing-under-200m`) whose
 lights are placed on the hull per Annex I and shown to their Rule 22 ranges.
