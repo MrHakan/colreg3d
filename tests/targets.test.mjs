@@ -72,8 +72,10 @@ test('traffic: a stopped vessel that holds her course is passed clear and never 
     }
   }
   // The strait in heavy traffic: a stopped 235 m tanker lying across the northbound lane.
-  // The guide (seeded probe, eight seeds: least 174 m): every AI ship 150 m clear, hull to hull.
-  for (const seed of [1, 2]) {
+  // The guides (seeded probe, 24 seeds: least 234 m; waits mostly under 7 minutes): every AI ship
+  // 150 m clear, hull to hull, and none kept waiting 10 minutes for the gap beside her (seeds 4 and 5
+  // locked for 35 minutes before the vessels took turns).
+  for (const seed of [1, 2, 4, 5]) {
     const scenario = SCENARIOS.strait;
     const spec = makeShipSpec('container', mulberry32(seed), { L: 220 });
     const own = createOwnShip(spec, scenario.start(spec));
@@ -83,16 +85,20 @@ test('traffic: a stopped vessel that holds her course is passed clear and never 
     const her = traffic.add(held('tanker', seed + 70, { e: e0, n: n0, course: 90, kn: 0, L: 235 }));
     const placedBy = new Set(traffic.ships.filter((s) => s !== her && distance(s, her) < 1500).map((s) => s.id));
     let least = Infinity, passed = 0;
+    const stopped = new Map();
     for (let t = 0; t < 2400; t += 0.5) {
       traffic.step(0.5, own);
       for (const s of traffic.ships) {
         if (s === her || placedBy.has(s.id) || s.mode !== 'route' || s.towedBy || distance(s, her) > 1500) continue;
         least = Math.min(least, hullClearance(s, her));
         passed++;
+        if (s.speed < 0.5 * KN && !s.ferry && distance(s, her) < 1000) stopped.set(s.id, (stopped.get(s.id) ?? 0) + 0.5);
       }
     }
     assert.ok(passed > 0, 'traffic came by');
     assert.ok(least > 150, `seed ${seed}: ${Math.round(least)} m hull to hull`);
+    const longest = Math.max(0, ...stopped.values());
+    assert.ok(longest < 600, `seed ${seed}: an AI ship waited ${longest} s`);
     assert.equal(her.heading, 90, 'she was not swung');
     assert.deepEqual([her.e, her.n], [e0, n0], 'she was not moved');
   }

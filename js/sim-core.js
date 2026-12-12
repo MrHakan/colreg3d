@@ -1391,6 +1391,12 @@ export const HOLD_PASS_M = 500;
 /** The same in a channel or fairway, where the water across is the limit. */
 export const HOLD_PASS_NARROW_M = 250;
 /**
+ * In a channel, how long a vessel waits short of the gap beside one lying stopped before it is her
+ * turn (s): she goes through, and the vessels coming the other way that can still stop short of it
+ * wait for her, as a VTS would sort it out.
+ */
+export const HOLD_TURN_S = 240;
+/**
  * Steerage way (kn): a vessel that holds her course, ordered a new course while slower than this,
  * kicks ahead and gathers it to turn, then settles back to her ordered speed.
  */
@@ -1915,7 +1921,10 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
     for (const s of live) {
       const o = s.heldPass && byId.get(s.heldPass.of);
       if (s.heldPass && !(o && o.alive && heldStopped(o) && distance(s, o) < heldReach(s) + o.spec.L + 1000)) s.heldPass = null;
+      if (s.gapWait && s.gapWait.of !== s.heldPass?.of) s.gapWait = null;
     }
+    /** How long she has waited short of the gap beside `o`, waiting her turn (s). */
+    const waited = (x, o) => (x.gapWait?.of === o.id ? time - x.gapWait.since : 0);
     for (const o of ships) {
       if (!o.alive || !heldStopped(o)) continue;
       const { bow, stern } = footprint(o);
@@ -1936,8 +1945,12 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
         // Rule 9 in a channel: of two vessels meeting in the gap she leaves on one side, the one with
         // her more nearly across her track waits short of it for the other, who has the clearer water,
         // and neither enters while the other is in it.
-        if (narrow && ahead > clear) {
+        // One too close to stop short of the gap (inside a minute and a half at her speed) goes on through it.
+        if (narrow && ahead - clear > Math.max(0, s.speed) * 90) {
           const side = s.heldPass?.of === o.id ? s.heldPass.side : lateral > 0 ? -1 : 1;
+          const mine = waited(s, o), myTurn = mine >= HOLD_TURN_S;
+          const giveTurn = [];
+          let waits = false;
           // When she would be in the gap at her own speed, and when the other would.
           const vs = Math.max(1, s.cruiseSpeed ?? s.targetSpeed), gs = clear + s.spec.L / 2;
           const sIn = (ahead - gs) / vs, sOut = (ahead + gs) / vs;
@@ -1947,16 +1960,35 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
             if (distance(q, o) > 6000) continue;
             const hq = q.heading * RAD;
             const qAhead = (o.e - q.e) * Math.sin(hq) + (o.n - q.n) * Math.cos(hq);
-            const vq = Math.max(0.5, q.speed), gq = o.spec.L / 2 + q.spec.L / 2 + room;
+            // One waiting her turn would go at her own speed.
+            const vq = Math.max(0.5, waited(q, o) > 0 ? Math.max(q.speed, q.cruiseSpeed ?? q.targetSpeed) : q.speed);
+            const gq = o.spec.L / 2 + q.spec.L / 2 + room;
             if ((qAhead + gq) / vq < sIn || (qAhead - gq) / vq > sOut) continue;   // not there together
             const qLat = Math.abs((o.e - q.e) * Math.cos(hq) - (o.n - q.n) * Math.sin(hq));
-            // One already in the gap goes on through it.
-            if (Math.abs(qAhead) < gq || qLat > Math.abs(lateral) || (qLat === Math.abs(lateral) && q.id < s.id)) {
+            const inGap = Math.abs(qAhead) < gq || qAhead - gq < q.speed * 90;
+            // Then the one that has waited her turn; then the one with her less nearly across her track.
+            const theirs = waited(q, o), qTurn = theirs >= HOLD_TURN_S;
+            const first = inGap || (qTurn && (!myTurn || theirs > mine)) ||
+              (!myTurn && !qTurn && (qLat > Math.abs(lateral) || (qLat === Math.abs(lateral) && q.id < s.id)));
+            if (first) {
+              waits = true;
               slow = Math.min(slow ?? 1, clamp((ahead - clear - s.spec.L) / 1500, 0, 0.6));
+              // Her turn: she waits only for the ones already committed to it, and holds the rest back.
+              if (myTurn && inGap) continue;
+              giveTurn.length = 0;
               break;
             }
+            if (myTurn) giveTurn.push({ q, stop: clamp((qAhead - gq - q.spec.L) / 1500, 0, 0.6) });
+          }
+          if (waits) s.gapWait ??= { of: o.id, since: time };
+          if (s.gapWait?.of === o.id) s.gapWait.waits = waits;
+          // Her turn: the vessels coming the other way stop short of the gap until she has passed them.
+          for (const { q, stop } of giveTurn) {
+            avoid(q, { of: s.id, until: time + 120, slow: stop, level: 3 });
+            if (q.avoid?.of === s.id) q.avoid.slow = stop;
           }
         }
+        if (s.gapWait?.of === o.id && ahead < clear) s.gapWait = null;   // into the gap: her turn is spent
         const side = s.heldPass?.of === o.id ? s.heldPass.side : undefined;
         avoid(s, { of: o.id, until: time + (ahead + clear) / Math.max(1, s.speed), aim: 'clear', room, side, slow, level: 3 });
         if (s.avoid?.of === o.id && s.avoid.room !== undefined) s.avoid.slow = slow;   // the same pass: speed by the geometry now

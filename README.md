@@ -62,7 +62,8 @@ speed: the traffic never steers, slows or swings her and keeps clear of her by
 the rules, the stand-on vessel acting under Rule 17(a)(ii) when she is the one to
 give way. Stopped or barely making way she is passed clear like a vessel at
 anchor (0.27 nm beyond both half lengths in open water, 250 m in a channel, where
-a vessel waits for one already in the gap). She turns like a ship: her rate of
+a vessel waits for one already in the gap; after four minutes' wait it is her
+turn and the vessels coming the other way stop short of it). She turns like a ship: her rate of
 turn goes with her speed, and from rest she kicks ahead to gather steerage way
 instead of pivoting on the spot. The vessels' lights come
 straight from the rule database: each status maps to a configuration (for
