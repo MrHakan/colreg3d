@@ -8,6 +8,8 @@ import { classifyEncounter } from '../js/encounter.js';
 import { createQuestion, lightSignature, describeShapes, isParentRule, rulesOverlap } from '../js/quiz-core.js';
 import { toSceneConfig, dayShapeLayout, buildDayShape, STARBOARD_X } from '../js/lights.js';
 import { formatTime, roleLabels } from '../js/simulator.js';
+import { makeRipples } from '../js/scene.js';
+import { buildWorld } from '../js/sim-world.js';
 import * as THREE from '../vendor/three/three.module.min.js';
 const doc = JSON.parse(readFileSync(new URL('../data/colreg-rules.json', import.meta.url)));
 const memory = (value) => ({ getItem: () => JSON.stringify(value), setItem() {} });
@@ -199,4 +201,54 @@ test('Encounters role labels show both altering to starboard for head-on', () =>
   const crossing = roleLabels(encounter({ relBearing: 55, targetHeading: 300 }));
   assert.match(crossing.own, /^Give-way/);
   assert.match(crossing.target, /^Stand-on/);
+});
+
+test('the ripple tile repeats without a seam, lies level on the whole and runs with the wind', () => {
+  const size = 64, d = makeRipples(size), at = (x, y, c) => d[((y % size) * size + (x % size)) * 4 + c];
+  assert.equal(d.length, size * size * 4);
+  assert.deepEqual(makeRipples(size), d, 'the same tile every time');
+  for (let c = 0; c < 4; c++) {
+    let sum = 0, inside = 0, seam = 0;
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        sum += at(x, y, c);
+        const step = (at(x + 1, y, c) - at(x, y, c)) ** 2 + (at(x, y + 1, c) - at(x, y, c)) ** 2;
+        if (x === size - 1 || y === size - 1) seam += step / (2 * size - 1); else inside += step / (size - 1) ** 2;
+      }
+    }
+    assert.ok(Math.abs(sum / (size * size) - 127.5) < 3, `channel ${c} is level: ${sum / (size * size)}`);
+    assert.ok(seam < inside * 1.6, `channel ${c} has no seam: ${seam.toFixed(0)} against ${inside.toFixed(0)}`);
+  }
+  // The crests lie across the wind: the slope along it (R) changes faster along the wind than across it.
+  let along = 0, across = 0;
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) { along += Math.abs(at(x + 1, y, 0) - at(x, y, 0)); across += Math.abs(at(x, y + 1, 0) - at(x, y, 0)); }
+  assert.ok(along > across * 1.15, `${along} against ${across}`);
+});
+
+test('the finer ground near a shore finds what the coarse grid misses and leaves no crack', () => {
+  // A straight coast on the west, and off it an islet that falls between the coarse grid's lines.
+  const heightAt = (e, n) => Math.max(-20, Math.min(60, (-600 - e) * 0.05), 12 - Math.hypot(e - 340, n - 360) / 6);
+  const scenario = { id: 'shore', heightAt, terrain: { e0: -2000, e1: 2000, n0: -2000, n1: 2000, step: 250 }, aids: () => [] };
+  const world = (terrain, lite = false) => buildWorld(THREE, { ...scenario, terrain }, { lite, glowTexture: new THREE.Texture(), materials: {} });
+  const coarse = world(scenario.terrain), fine = world({ ...scenario.terrain, fine: 50 });
+  const islet = [340, 360];
+  assert.ok(coarse.groundAt(...islet) < 0, 'the coarse grid has no islet');
+  // Its top is 12 m, and lies between the 50 m lines.
+  assert.ok(fine.groundAt(...islet) > 7, `the finer one has it: ${fine.groundAt(...islet)}`);
+  const count = (w) => w.group.getObjectByName('terrain').geometry.index.count / 3;
+  assert.ok(count(fine) > count(coarse));
+  assert.equal(count(world({ ...scenario.terrain, fine: 50 }, true)), count(world(scenario.terrain, true)), 'Lite FX keeps the coarse grid');
+  // Every edge above the sea's floor joins two triangles, unless it lies on the box's own side.
+  const { index, attributes: { position: p } } = fine.group.getObjectByName('terrain').geometry;
+  const edges = new Map();
+  for (let i = 0; i < index.count; i += 3) {
+    const [a, b, c] = [0, 1, 2].map((k) => index.getX(i + k));
+    assert.ok((p.getX(b) - p.getX(a)) * (p.getZ(c) - p.getZ(a)) - (p.getZ(b) - p.getZ(a)) * (p.getX(c) - p.getX(a)) < 0, 'faces up');
+    for (const [u, v] of [[a, b], [b, c], [c, a]]) { const key = u < v ? `${u},${v}` : `${v},${u}`; edges.set(key, (edges.get(key) ?? 0) + 1); }
+  }
+  const rim = (i) => Math.abs(p.getX(i)) > 1999 || Math.abs(p.getZ(i)) > 1999;
+  for (const [key, uses] of edges) {
+    const [a, b] = key.split(',').map(Number);
+    if (uses !== 2) assert.ok(uses === 1 && ((rim(a) && rim(b)) || Math.max(p.getY(a), p.getY(b)) < -4.9), `${key} is used ${uses} times`);
+  }
 });

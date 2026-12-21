@@ -102,6 +102,7 @@ const WATER_VERT = /* glsl */`
   varying vec3  vNormal;
   varying float vDist;
   varying float vCrest;      // 0 in a trough … 1 on the highest crest
+  varying vec2  vWind;       // where the longest swell, and so the wind, comes from
 
   const float G = 9.81;
 
@@ -144,18 +145,34 @@ const WATER_VERT = /* glsl */`
     vWorld  = world.xyz;
     vNormal = normalize(vec3(-dhdx, 1.0, -dhdz));
     vDist   = length(world.xyz - cameraPosition);
+    vWind   = normalize(uWaves[0].xy);
 
     gl_Position = projectionMatrix * viewMatrix * world;
   }
 `;
 
+/* The sky without its clouds and its sun: one gradient for the dome and for the sea that mirrors it. */
+const SKY_GRADIENT_GLSL = /* glsl */`
+  vec3 skyGradient(vec3 dir, vec3 L, vec3 zenith, vec3 horizon, float dayMix, out float dusk) {
+    float h = clamp(dir.y * 1.6 + 0.08, 0.0, 1.0);
+    vec3 col = mix(horizon, zenith, pow(h, 0.7));
+
+    /* While day and night blend, the horizon on the sun's side warms
+       through orange: the toggle passes through a dusk instead of a fade. */
+    dusk = smoothstep(0.04, 0.35, dayMix) * (1.0 - smoothstep(0.45, 0.92, dayMix));
+    float side = length(dir.xz) > 1e-3 && length(L.xz) > 1e-3
+      ? pow(max(dot(normalize(dir.xz), normalize(L.xz)), 0.0), 2.0) : 0.0;
+    return mix(col, vec3(0.98, 0.46, 0.2), dusk * (0.35 + 0.65 * side) * (1.0 - smoothstep(-0.02, 0.32, dir.y)) * 0.8);
+  }
+`;
+
 /* Fragment uniform vector budget (<= 60 for older mobile GPUs):
-   16 scalar/vec uniforms (uTime, uDeep, uHorizon, uFogColor, uSunColor, uSunDir,
+   19 scalar/vec uniforms (uTime, uDeep, uHorizon, uFogColor, uSunColor, uSunDir,
      uFogNear, uFogFar, uSpecular, uDayMix, uChop, uShallow, uSeabedBox,
-     uLampCount, uWaterLite, uShipCount)
+     uLampCount, uWaterLite, uShipCount, uZenith, uCloud, uHaze)
    + 32 array vectors (uLamp[8] + uLampCol[8] + uShipA[8] + uShipB[8])
    +  1 active Three.js built-in (cameraPosition; fog:false, no tonemap uniform)
-   = 49 active uniform vectors (+1 sampler uSeabed; 54 even if counting unused
+   = 52 active uniform vectors (+2 samplers uSeabed, uRipple; 57 even if counting unused
      built-ins viewMatrix + isOrthographic). */
 const WATER_FRAG = /* glsl */`
   precision highp float;
@@ -181,11 +198,18 @@ const WATER_FRAG = /* glsl */`
   uniform vec4  uShipA[8];    // xy = world (x, z), z = heading (rad), w = rot (rad/s, +stbd)
   uniform vec4  uShipB[8];    // x = length (m), y = beam (m), z = speed (kn), w = engine (-1..1)
   uniform int   uShipCount;
+  uniform vec3  uZenith;      // the sky's own (the same uniforms as the dome's)
+  uniform float uCloud;
+  uniform float uHaze;
+  uniform sampler2D uRipple;  // makeRipples: RG slopes, B froth, A gusts
 
   varying vec3  vWorld;
   varying vec3  vNormal;
   varying float vDist;
   varying float vCrest;
+  varying vec2  vWind;
+
+  ${SKY_GRADIENT_GLSL}
 
   float hash12(vec2 p) {
     vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -198,19 +222,6 @@ const WATER_FRAG = /* glsl */`
     return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x),
                mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x), u.y);
   }
-  // Analytic value-noise gradient (df/dx, df/dy) from a single 4-tap lattice lookup.
-  vec2 vnoiseGrad(vec2 p) {
-    vec2 i = floor(p), f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    vec2 du = 6.0 * f * (1.0 - f);
-    float a = hash12(i);
-    float b = hash12(i + vec2(1.0, 0.0));
-    float c = hash12(i + vec2(0.0, 1.0));
-    float d = hash12(i + vec2(1.0, 1.0));
-    float k1 = b - a, k2 = c - a, k3 = a - b - c + d;
-    return vec2(du.x * (k1 + k3 * u.y), du.y * (k2 + k3 * u.x));
-  }
-
   /* Vessel wakes: bow cushion & normal-mapped bow shoulders, hull-side foam,
      curved aerated stern wake (3–6 L), normal-mapped Kelvin divergent arms
      (Full FX), and animated astern prop wash when engine < -0.1.
@@ -453,59 +464,39 @@ const WATER_FRAG = /* glsl */`
     return 30.0 - texture2D(uSeabed, uv).r * 40.0;
   }
 
-  /* Ripples far too small to tessellate — a 12.5 m grid quad would smear the
-     moon path into one blown-out streak. Perturbing the normal per pixel puts
-     the glitter back for the cost of a few instructions and no triangles.
-     Detail fades out with distance so it cannot alias near the horizon.
-     Perf: precomputed k = 2*pi/len and w = sqrt(G*k) save 3 div + 3 sqrt (~12 ALU)
-     per close pixel; Lite FX skips the 2.2 m octave (saves 1 cos + 5 ALU). */
-  void addDetail(vec2 p, float t, bool isLite, inout float dhdx, inout float dhdz) {
-    float c0 = 0.032707 * cos(0.860710 * dot(vec2( 0.86,  0.51), p) + t * 2.905782);
-    dhdx += c0 *  0.86; dhdz += c0 *  0.51;
-    float c1 = 0.035247 * cos(1.532484 * dot(vec2(-0.42,  0.91), p) + t * 3.877328);
-    dhdx += c1 * -0.42; dhdz += c1 *  0.91;
-    if (!isLite) {
-      float c2 = 0.037128 * cos(2.855993 * dot(vec2( 0.31, -0.95), p) + t * 5.293137);
-      dhdx += c2 *  0.31; dhdz += c2 * -0.95;
-    }
+  /* The sea too small to tessellate: a tile of small waves (makeRipples), laid over itself at sizes that
+     share no factor, each running downwind at its own waves' speed. Its mipmaps average it out where it is
+     smaller than a pixel, so it neither aliases nor shimmers towards the horizon; what the average loses is
+     given back as roughness (main). The gusts push the smaller ones about, so that no tile is seen repeated. */
+  vec4 ripple(vec2 p, float tile, float speed) {
+    return texture2D(uRipple, vec2((p.x + uTime * speed) / tile, p.y / tile));
   }
 
   void main() {
     bool isLite = uWaterLite > 0.5;
-    // Lite FX shortens ripple fade (50..280 m vs 70..420 m), skipping addDetail on mid-range pixels (~20 ALU).
-    float fade = isLite ? (1.0 - smoothstep(50.0, 280.0, vDist))
-                        : (1.0 - smoothstep(70.0, 420.0, vDist));
+    float sea = clamp(uChop, 0.0, 2.5);
 
-    float dx = 0.0;
-    float dz = 0.0;
-    if (fade > 0.001) addDetail(vWorld.xz, uTime, isLite, dx, dz);
-
-    // Daytime fine wind-ripple normal perturbation: two crossed scrolling noise
-    // octaves (~1/28 m and ~1/11 m; one octave + 950 m range cap in Lite FX,
-    // saving 1–2 vnoiseGrad / ~32–64 ALU on mid/far daytime pixels).
-    vec2 windN = vec2(0.0);
-    float windFar = isLite ? (1.0 - smoothstep(180.0, 950.0, vDist))
-                           : (1.0 - smoothstep(260.0, 1450.0, vDist));
-    float windDay = smoothstep(0.08, 0.65, uDayMix);
-    if (windFar > 0.001 && windDay > 0.001) {
-      float windAmp = windDay * (0.045 + 0.095 * clamp(uChop, 0.0, 2.5));
-      vec2 d1 = vec2(0.82, 0.57), p1 = vec2(-0.57, 0.82);
-      vec2 uv1 = vec2(dot(vWorld.xz, d1), dot(vWorld.xz, p1) * 0.78) * (1.0 / 28.0)
-               + vec2(uTime * 0.055, uTime * 0.012);
-      vec2 g1 = vnoiseGrad(uv1);
-      windN += (g1.x * d1 + g1.y * p1 * 0.78) * windFar * 0.65;
-      if (!isLite) {
-        float windNear = 1.0 - smoothstep(90.0, 560.0, vDist);
-        if (windNear > 0.001) {
-          vec2 d2 = vec2(-0.48, 0.88), p2 = vec2(-0.88, -0.48);
-          vec2 uv2 = vec2(dot(vWorld.xz, d2), dot(vWorld.xz, p2) * 0.82) * (1.0 / 11.0)
-                   + vec2(uTime * 0.11, -uTime * 0.025);
-          vec2 g2 = vnoiseGrad(uv2);
-          windN += (g2.x * d2 + g2.y * p2 * 0.82) * windNear * 0.55;
-        }
-      }
-      windN *= windAmp;
+    // Along and across the wind (the ripples are laid along it).
+    vec2 across = vec2(-vWind.y, vWind.x);
+    vec2 w = vec2(dot(vWorld.xz, vWind), dot(vWorld.xz, across));
+    vec4 r0 = ripple(w, 433.0, 6.0);
+    vec2 s0 = r0.rg * 2.0 - 1.0;
+    float gust = r0.a;                                  // cat's paws: darker, rougher patches of wind
+    float steep = (0.045 + 0.075 * sea) * (0.6 + 0.8 * gust);
+    vec2 w1 = vec2(0.97, 0.24) * w.x + vec2(-0.24, 0.97) * w.y + vec2(11.0, -8.0) * gust;
+    vec4 r1 = ripple(w1, 71.0, 2.8);
+    vec2 s1 = r1.rg * 2.0 - 1.0;
+    vec2 slope = s0 * 0.45 + s1 * 0.95 * (1.0 - smoothstep(500.0, 2200.0, vDist));
+    float froth = r1.b;
+    if (!isLite) {
+      // The finest, for the water near her: Lite FX goes without.
+      vec4 r2 = ripple(vec2(0.88, -0.47) * w.x + vec2(0.47, 0.88) * w.y + vec2(-5.0, 7.0) * gust, 17.3, 1.2);
+      vec2 s2 = r2.rg * 2.0 - 1.0;
+      slope += vec2(0.88 * s2.x + 0.47 * s2.y, -0.47 * s2.x + 0.88 * s2.y) * 0.9 * (1.0 - smoothstep(60.0, 330.0, vDist));
+      froth = froth * 0.55 + r2.b * 0.45;
     }
+    slope *= steep;
+    vec2 tilt = slope.x * vWind + slope.y * across;
 
     float depth = depthAt(vWorld.xz);
     float wakeNear = isLite ? (1.0 - smoothstep(400.0, 1400.0, vDist))
@@ -523,16 +514,20 @@ const WATER_FRAG = /* glsl */`
       wakeAero *= wakeVis;
     }
 
-    vec3 N = normalize(vec3(vNormal.x - dx * fade - windN.x - wakeSlope.x,
+    vec3 N = normalize(vec3(vNormal.x - tilt.x - wakeSlope.x,
                             vNormal.y,
-                            vNormal.z - dz * fade - windN.y - wakeSlope.y));
+                            vNormal.z - tilt.y - wakeSlope.y));
     vec3 V = normalize(cameraPosition - vWorld);
     vec3 L = normalize(uSunDir);
 
-    // Schlick-style fresnel: two multiplies replace pow(..., 4.0) (~3 ALU saved/px).
+    // How rough the sea is within this pixel: nothing close by, where the waves are drawn, all of it far off.
+    float rough = steep * 1.6 * smoothstep(60.0, 1600.0, vDist);
+
+    // Schlick's fresnel. A rough sea never lies flat to the eye: towards the horizon it is the wavelets'
+    // near faces that are seen, so it mirrors less of the sky, and a higher part of it, than still water.
     float f1 = 1.0 - clamp(dot(N, V), 0.0, 1.0);
     float f2 = f1 * f1;
-    float fres = mix(0.04, 1.0, f2 * f2);
+    float fres = 0.02 + 0.98 * f2 * f2 * f1 / (1.0 + 3.2 * rough + 1.1 * steep);
 
     /* Shoaling water turns from deep blue to a lighter green-blue over the
        last ~12 m of depth, mostly where we look down into it; a breaking
@@ -540,12 +535,31 @@ const WATER_FRAG = /* glsl */`
     float shoal = (1.0 - smoothstep(1.0, 12.0, depth)) * (1.0 - fres);
     vec3 deep = mix(uDeep, uShallow, shoal * mix(0.25, 0.7, uDayMix));
 
-    vec3 col = mix(deep, uHorizon, fres);
+    // Less light comes up out of the troughs; more through the backs of the waves, green, against the sun.
+    deep *= 1.0 + (vCrest - 0.5) * 0.5 * min(sea, 1.6);
+    float through = max(dot(-V.xz, normalize(L.xz + 1e-4)), 0.0);
+    deep += uShallow * uDayMix * through * smoothstep(0.55, 1.0, vCrest) * min(sea, 1.5) * 0.10;
 
-    // Sun/moon glitter path.
-    vec3  H    = normalize(L + V);
-    float spec = pow(max(dot(N, H), 0.0), mix(420.0, 150.0, uDayMix));
-    col += uSunColor * spec * uSpecular;
+    // The sky the wavelet faces: its gradient, and the wide glow round the sun.
+    vec3 R = reflect(-V, N);
+    R.y = abs(R.y) + rough;
+    R = normalize(R);
+    float dusk;
+    vec3 sky = skyGradient(R, L, uZenith, uHorizon, uDayMix, dusk);
+    // A rippled sea shows no cloud by itself, only how much of the sky they fill.
+    sky = mix(sky, mix(vec3(0.03, 0.04, 0.06), vec3(0.66, 0.77, 0.89), uDayMix), uCloud * 0.35 * smoothstep(0.0, 0.3, R.y));
+    sky = mix(uFogColor, sky, smoothstep(-0.02, 0.16, R.y));
+    float toSun = max(dot(R, L), 0.0);
+    sky += uSunColor * pow(toSun, mix(60.0, 14.0, uDayMix)) * mix(0.10, 0.16, uDayMix) * (1.0 - uCloud * 0.5);
+    sky = mix(sky, uFogColor, uHaze);
+
+    vec3 col = mix(deep, sky, fres);
+
+    // Sun/moon glitter path: sharp sparks close by, spread into a broad sheen where the wavelets are lost.
+    vec3  H     = normalize(L + V);
+    float shine = mix(420.0, 220.0, uDayMix) / (1.0 + 26.0 * rough);
+    float spec  = pow(max(dot(N, H), 0.0), shine);
+    col += uSunColor * spec * uSpecular * (0.35 + 0.65 / (1.0 + 26.0 * rough)) * mix(1.0, 1.7, uDayMix);
 
     /* Navigation lights and beacons laid on the water: the same glossy
        reflection as the moon's path, so the wavelets stretch each into a
@@ -578,19 +592,19 @@ const WATER_FRAG = /* glsl */`
     float near = isLite ? (1.0 - smoothstep(150.0, 850.0, vDist))
                         : (1.0 - smoothstep(250.0, 1400.0, vDist));
     bool wantSurf = depth < 2.8;
-    bool wantCrest = uChop > 0.7 && vCrest > 0.72;
-    // Perf: gating on wantSurf || wantCrest skips 1–2 vnoise + sin (~30–55 ALU) on ~85% of open-sea pixels;
-    // Lite FX also skips the 2nd white-horse noise octave (saves 1 vnoise / ~24 ALU per crest pixel).
+    bool wantCrest = uChop > 0.95 && vCrest > 0.55;
     if (near > 0.001 && (wantSurf || wantCrest)) {
-      float grain = vnoise(vWorld.xz * 0.35 + vec2(uTime * 0.21, -uTime * 0.13));
+      // Lite FX has no fine tile to take its froth from.
+      if (isLite) froth = vnoise(w * vec2(0.22, 0.6) + vec2(uTime * 0.25, 0.0));
+      float grain = froth;
       float surf = wantSurf
         ? (1.0 - smoothstep(0.2, 2.6, depth)) * smoothstep(0.35, 0.75,
           grain * 0.6 + 0.4 * (0.5 + 0.5 * sin(uTime * 1.3 - depth * 2.4)))
         : 0.0;
       float crest = 0.0;
       if (wantCrest) {
-        float cNoise = isLite ? grain : (vnoise(vWorld.xz * 0.12 + uTime * 0.05) * 0.5 + grain * 0.5);
-        crest = smoothstep(0.72, 0.97, vCrest) * smoothstep(0.7, 2.0, uChop) * smoothstep(0.55, 0.8, cNoise);
+        // White horses: on the crests, where the gusts are, torn into streaks downwind.
+        crest = smoothstep(0.58, 0.88, vCrest + (gust - 0.5) * 0.3) * smoothstep(0.95, 2.0, uChop) * smoothstep(0.50, 0.70, froth);
       }
       foam = max(surf * 0.85, crest * 0.75) * near;
     }
@@ -660,19 +674,13 @@ const SKY_FRAG = /* glsl */`
   uniform float uHaze;     // 0 clear air … 1 the sky is lost in fog
   varying vec3  vDir;
   ${CLOUD_GLSL}
+  ${SKY_GRADIENT_GLSL}
 
   void main() {
     vec3 dir = normalize(vDir);
     vec3 L = normalize(uSunDir);
-    float h = clamp(dir.y * 1.6 + 0.08, 0.0, 1.0);
-    vec3 col = mix(uHorizon, uZenith, pow(h, 0.7));
-
-    /* While day and night blend, the horizon on the sun's side warms
-       through orange: the toggle passes through a dusk instead of a fade. */
-    float dusk = smoothstep(0.04, 0.35, uDayMix) * (1.0 - smoothstep(0.45, 0.92, uDayMix));
-    float side = length(dir.xz) > 1e-3 && length(L.xz) > 1e-3
-      ? pow(max(dot(normalize(dir.xz), normalize(L.xz)), 0.0), 2.0) : 0.0;
-    col = mix(col, vec3(0.98, 0.46, 0.2), dusk * (0.35 + 0.65 * side) * (1.0 - smoothstep(-0.02, 0.32, dir.y)) * 0.8);
+    float dusk;
+    vec3 col = skyGradient(dir, L, uZenith, uHorizon, uDayMix, dusk);
 
     float d = max(dot(dir, L), 0.0);
 
@@ -731,6 +739,66 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const smoothstep01 = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const lerp = (a, b, t) => a + (b - a) * t;
 const norm360 = (deg) => ((deg % 360) + 360) % 360;
+
+/** Texels along the ripple tile's side. */
+const RIPPLE_SIZE = 256;
+
+/**
+ * A tile of small waves for the water's shader, RGBA: R, G the slopes along and across the wind (0.5 = level),
+ * B the froth's grain, drawn out along the wind, A the gusts' patches. Every wave has a whole number of
+ * crests along each side, so the tile repeats without a seam. The same tile every time.
+ */
+export function makeRipples(size = RIPPLE_SIZE) {
+  let seed = 0x5ea;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const cosine = new Float32Array(size);
+  for (let i = 0; i < size; i++) cosine[i] = Math.cos(2 * Math.PI * i / size);
+  const turn = (i) => ((i % size) + size) % size;
+  const quarter = size / 4, n = size * size;
+  const data = new Uint8Array(n * 4);
+  /**
+   * One or two channels from every wave of up to `top` crests a side: `power(k, along)` is a wave's strength by
+   * its crests a side and the cosine of its angle to the wind, `share` what each channel takes of it. A row's
+   * waves are first added up by their crests along the row, so each texel sums `top` terms, not every wave.
+   */
+  const lay = (channels, top, power, share) => {
+    const waves = [];
+    for (let kx = 0; kx <= top; kx++) {
+      for (let ky = kx ? -top : 1; ky <= top; ky++) {
+        const k = Math.hypot(kx, ky), a = k <= top ? power(k, kx / k, kx, ky) * (0.4 + 1.2 * rnd()) : 0;
+        if (a > 1e-4) waves.push({ kx, ky, phase: Math.floor(rnd() * size), a: share.map((s) => a * s(kx / k, ky / k)) });
+      }
+    }
+    channels.forEach((channel, c) => {
+      const field = new Float32Array(n), re = new Float32Array(top + 1), im = new Float32Array(top + 1);
+      let sum = 0;
+      for (let y = 0; y < size; y++) {
+        re.fill(0); im.fill(0);
+        for (const w of waves) {
+          const p = turn(w.ky * y + w.phase);
+          re[w.kx] += w.a[c] * cosine[p]; im[w.kx] += w.a[c] * cosine[turn(p - quarter)];
+        }
+        for (let kx = 0; kx <= top; kx++) {
+          const p = re[kx], q = im[kx];
+          if (!p && !q) continue;
+          for (let x = 0, i = y * size, u = 0; x < size; x++, i++) {
+            field[i] += p * cosine[u] - q * cosine[u >= quarter ? u - quarter : u - quarter + size];
+            u += kx; if (u >= size) u -= size;
+          }
+        }
+      }
+      for (let i = 0; i < n; i++) sum += field[i] * field[i];
+      // Three standard deviations to the full range: the slopes' own scale is the shader's.
+      const scale = 127.5 / (3 * Math.sqrt(sum / n));
+      for (let i = 0; i < n; i++) data[i * 4 + channel] = Math.max(0, Math.min(255, Math.round(127.5 + field[i] * scale)));
+    });
+  };
+  // Every octave of the ripples as steep as the next, as in a wind sea, most of them running near the wind.
+  lay([0, 1], 34, (k, along) => (k < 3 ? 0 : along ** 1.5 / k * Math.exp(-((k / 24) ** 4))), [(x) => x, (x, y) => y]);
+  lay([2], 36, (k, along, kx, ky) => { const m = Math.hypot(kx * 2.4, ky); return m < 5 || m > 34 ? 0 : 1 / Math.sqrt(m); }, [() => 1]);
+  lay([3], 6, (k) => 1 / k, [() => 1]);
+  return data;
+}
 
 /* ── Entry point ───────────────────────────────────────────────────────── */
 
@@ -869,12 +937,24 @@ export async function initScene(ctx) {
     uWaterLite: { value: lite ? 1 : 0 },
     uShipA: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) },
     uShipB: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) },
-    uShipCount: { value: 0 }
+    uShipCount: { value: 0 },
+    uZenith: skyUniforms.uZenith,
+    uCloud: skyUniforms.uCloud,
+    uHaze: skyUniforms.uHaze,
+    uRipple: { value: null }
   };
   // A 1×1 "deep everywhere" stand-in until a world supplies its seabed.
   const noSeabed = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
   noSeabed.needsUpdate = true;
   waterUniforms.uSeabed.value = noSeabed;
+  const ripples = new THREE.DataTexture(makeRipples(RIPPLE_SIZE), RIPPLE_SIZE, RIPPLE_SIZE, THREE.RGBAFormat);
+  ripples.wrapS = ripples.wrapT = THREE.RepeatWrapping;
+  ripples.magFilter = THREE.LinearFilter;
+  ripples.minFilter = THREE.LinearMipmapLinearFilter;
+  ripples.generateMipmaps = true;
+  ripples.anisotropy = Math.min(lite ? 1 : 2, renderer.capabilities.getMaxAnisotropy());
+  ripples.needsUpdate = true;
+  waterUniforms.uRipple.value = ripples;
 
   let waterGeo = makeWaterGeometry(THREE, lite ? SEA_SEGMENTS.lite : SEA_SEGMENTS.full);
   const waterMat = new THREE.ShaderMaterial({
@@ -1268,6 +1348,7 @@ export async function initScene(ctx) {
     });
 
     noSeabed.dispose();
+    ripples.dispose();
     renderer.dispose();
     renderer.forceContextLoss?.();
     renderer.domElement.remove();
