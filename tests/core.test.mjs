@@ -8,7 +8,7 @@ import { classifyEncounter } from '../js/encounter.js';
 import { createQuestion, lightSignature, describeShapes, isParentRule, rulesOverlap } from '../js/quiz-core.js';
 import { toSceneConfig, dayShapeLayout, buildDayShape, STARBOARD_X } from '../js/lights.js';
 import { formatTime, roleLabels } from '../js/simulator.js';
-import { makeRipples } from '../js/scene.js';
+import { heapLevel, makeClouds, makeRipples } from '../js/scene.js';
 import { buildWorld } from '../js/sim-world.js';
 import * as THREE from '../vendor/three/three.module.min.js';
 const doc = JSON.parse(readFileSync(new URL('../data/colreg-rules.json', import.meta.url)));
@@ -223,6 +223,33 @@ test('the ripple tile repeats without a seam, lies level on the whole and runs w
   let along = 0, across = 0;
   for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) { along += Math.abs(at(x + 1, y, 0) - at(x, y, 0)); across += Math.abs(at(x, y + 1, 0) - at(x, y, 0)); }
   assert.ok(along > across * 1.15, `${along} against ${across}`);
+});
+
+test('the cloud tile repeats without a seam, is the same every time, and the sky fills as the weather asks', () => {
+  const size = 128, d = makeClouds(size), at = (x, y, c) => d[((y % size) * size + (x % size)) * 4 + c];
+  assert.equal(d.length, size * size * 4);
+  assert.deepEqual(makeClouds(size), d, 'the same tile every time');
+  for (let c = 0; c < 4; c++) {
+    let lo = 255, hi = 0, inside = 0, seam = 0;
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        lo = Math.min(lo, at(x, y, c)); hi = Math.max(hi, at(x, y, c));
+        const step = (at(x + 1, y, c) - at(x, y, c)) ** 2 + (at(x, y + 1, c) - at(x, y, c)) ** 2;
+        if (x === size - 1 || y === size - 1) seam += step / (2 * size - 1); else inside += step / (size - 1) ** 2;
+      }
+    }
+    assert.deepEqual([lo, hi], [0, 255], `channel ${c} uses its whole range`);
+    assert.ok(seam < inside * 1.6, `channel ${c} has no seam: ${seam.toFixed(0)} against ${inside.toFixed(0)}`);
+  }
+  // As the shader has it (heapFrom), with the billows level: how much of the sky a heap stands over.
+  const filled = (cloud) => {
+    let n = 0;
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (at(x, y, 0) / 255 + (at(x, y, 3) / 255 - 0.5) * (0.55 - 0.33 * cloud) > heapLevel(cloud)) n++;
+    return n / (size * size);
+  };
+  assert.equal(filled(0), 0, 'a clear sky');
+  const amounts = [0.2, 0.45, 0.8, 1].map(filled);
+  for (const [i, [lo, hi]] of [[0.04, 0.2], [0.18, 0.42], [0.5, 0.75], [0.9, 1]].entries()) assert.ok(amounts[i] >= lo && amounts[i] <= hi, `the sky filled: ${amounts}`);
 });
 
 test('the finer ground near a shore finds what the coarse grid misses and leaves no crack', () => {
