@@ -74,6 +74,13 @@ const PROFILES = {
   voyage: { near: 1, far: SEA_FAR, sky: 11, fogNear: 1500, fogFar: 14000, minDistance: 6, maxDistance: 9000 }
 };
 
+/**
+ * The sea and the sky are the dearest things to draw and stand behind the rest: the solid things are drawn first
+ * (0), so that not a pixel of sea is worked out for a hull, a wheelhouse or a house to cover. The land (2) comes after
+ * the sea, which hides most of its bed (sim-world.js), and the sky last.
+ */
+const ORDER = { water: 1, sky: 3 };
+
 const PALETTE = {
   night: {
     zenith: 0x030711, horizon: 0x0a1c2e, deep: 0x020509,
@@ -624,7 +631,8 @@ const SKY_VERT = /* glsl */`
   varying vec3 vDir;
   void main() {
     vDir = normalize(position);
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    // Drawn last and as far as can be, so behind whatever is farther than the dome.
+    gl_Position = (projectionMatrix * modelViewMatrix * vec4(position, 1.0)).xyww;
   }
 `;
 
@@ -876,6 +884,7 @@ export async function initScene(ctx) {
     fog: false
   });
   const sky = new THREE.Mesh(skyGeo, skyMat);
+  sky.renderOrder = ORDER.sky;
   scene.add(sky);
 
   /* ── Stars ── */
@@ -964,12 +973,14 @@ export async function initScene(ctx) {
     fog: false
   });
   const water = new THREE.Mesh(waterGeo, waterMat);
+  water.renderOrder = ORDER.water;
   scene.add(water);
 
   /* Flat water from the grid's edge to the horizon, with a square hole that
      the grid fills exactly. Both move together, snapped to whole grid cells. */
   const farWater = new THREE.Mesh(makeFarWaterGeometry(THREE), waterMat);
   farWater.frustumCulled = false;
+  farWater.renderOrder = ORDER.water;
   scene.add(farWater);
   let seaCell = SEA_SIZE / (lite ? SEA_SEGMENTS.lite : SEA_SEGMENTS.full);
 

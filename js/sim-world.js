@@ -239,6 +239,7 @@ function buildTerrain(THREE, scenario, { lite, urbanAt }) {
   const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96, metalness: 0 });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = 'terrain';
+  mesh.renderOrder = 2; // after the sea, which covers the bed, and before the sky (scene.js, ORDER)
 
   /** Bilinear sample of the cached grid, the finer one near a shore; deep water outside it. */
   function groundAt(e, n) {
