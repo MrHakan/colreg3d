@@ -86,11 +86,21 @@ const PALETTE = {
     zenith: 0x030711, horizon: 0x0a1c2e, deep: 0x020509,
     fog: 0x060d18, sun: 0xaec6e8, sunIntensity: 0.22, ambient: 0.17, stars: 1, shallow: 0x0b2a2e
   },
+  // The sun on the horizon: half-way (DUSK_MIX) between the other two.
+  dusk: {
+    zenith: 0x2a4877, horizon: 0x958fa0, deep: 0x0a1e2f,
+    fog: 0x878294, sun: 0xff9448, sunIntensity: 1.05, ambient: 0.36, stars: 0, shallow: 0x225a5c
+  },
   day: {
     zenith: 0x2f7fc4, horizon: 0xa9cbe4, deep: 0x0d3550,
     fog: 0x9dc0dc, sun: 0xfff3dd, sunIntensity: 1.55, ambient: 0.55, stars: 0, shallow: 0x2f8f8a
   }
 };
+
+/** Day (1) and night (0) blend through dusk here. */
+export const DUSK_MIX = 0.5;
+/** The colour of the air towards the sun at dusk (linear), for a view with haze of its own. */
+export const DUSK_GLOW = Object.freeze([0.96, 0.4, 0.15]);
 
 /* ── Shaders ───────────────────────────────────────────────────────────── */
 
@@ -190,6 +200,21 @@ export const CLOUD_SHADE_GLSL = /* glsl */`
 
 /* The sky without its clouds and its sun: one gradient for the dome and for the sea that mirrors it. */
 const SKY_GRADIENT_GLSL = /* glsl */`
+  /* How much of dusk's colour there is: none by day and by night, little under an overcast. */
+  float duskOf(float dayMix) {
+    return smoothstep(0.04, 0.35, dayMix) * (1.0 - smoothstep(0.55, 0.95, dayMix)) * (1.0 - 0.85 * smoothstep(0.55, 1.0, uCloud));
+  }
+  /* How bright its colours burn: they sink with the sun. */
+  float ember(float dayMix) { return mix(0.10, 1.0, smoothstep(0.02, 0.50, dayMix)); }
+  /* 1 towards the sun … 0 a right angle off and behind. */
+  float sunSide(vec3 dir, vec3 L) {
+    return length(dir.xz) > 1e-3 && length(L.xz) > 1e-3 ? pow(max(dot(normalize(dir.xz), normalize(L.xz)), 0.0), 2.0) : 0.0;
+  }
+  /* The air at the horizon, which the sea fades into and the sky rises from: at dusk it glows on the sun's side.
+     In fog there are no sides. */
+  vec3 airTowards(vec3 air, vec3 dir, vec3 L, float dusk, float thick) {
+    return mix(air, vec3(${DUSK_GLOW.map((c) => c.toFixed(2)).join(', ')}) * ember(uDayMix), dusk * (0.05 + 0.77 * sunSide(dir, L)) * (1.0 - smoothstep(0.1, 0.6, thick)));
+  }
   vec3 skyGradient(vec3 dir, vec3 L, vec3 zenith, vec3 horizon, float dayMix, out float dusk) {
     float h = clamp(dir.y * 1.6 + 0.08, 0.0, 1.0);
     vec3 col = mix(horizon, zenith, pow(h, 0.7));
@@ -199,12 +224,14 @@ const SKY_GRADIENT_GLSL = /* glsl */`
     col *= 1.0 + dayMix * (0.30 * c * c - 0.16) * (1.0 - low * 0.75);
     col = mix(col, vec3(0.90, 0.92, 0.92), dayMix * pow(max(c, 0.0), 3.0) * (0.10 + 0.26 * low));
 
-    /* While day and night blend, the horizon on the sun's side warms
-       through orange: the toggle passes through a dusk instead of a fade. */
-    dusk = smoothstep(0.04, 0.35, dayMix) * (1.0 - smoothstep(0.45, 0.92, dayMix));
-    float side = length(dir.xz) > 1e-3 && length(L.xz) > 1e-3
-      ? pow(max(dot(normalize(dir.xz), normalize(L.xz)), 0.0), 2.0) : 0.0;
-    return mix(col, vec3(0.98, 0.46, 0.2), dusk * (0.35 + 0.65 * side) * (1.0 - smoothstep(-0.02, 0.32, dir.y)) * 0.8);
+    /* As the sun goes down the horizon on its side burns orange, a rose band stands over it, and the light goes
+       out of the sky opposite first. */
+    dusk = duskOf(dayMix);
+    float side = sunSide(dir, L);
+    col *= 1.0 - dusk * 0.28 * (1.0 - side) * (1.0 - low * 0.6);
+    float burn = ember(dayMix), up = mix(0.45, 1.0, smoothstep(0.06, 0.45, dayMix));
+    col = mix(col, vec3(0.80, 0.34, 0.35) * burn, dusk * (0.10 + 0.45 * side) * smoothstep(0.02, 0.14 * up, dir.y) * (1.0 - smoothstep(0.16 * up, 0.55 * up, dir.y)));
+    return mix(col, vec3(1.00, 0.42, 0.14) * burn, dusk * (0.06 + 0.86 * side) * (1.0 - smoothstep(-0.02, 0.26 * up, dir.y)));
   }
 `;
 
@@ -595,12 +622,12 @@ const WATER_FRAG = /* glsl */`
     // A rippled sea shows a cloud only as a paler patch, and in Lite FX only how much of the sky they fill.
     float over = uCloud * 0.35;
     if (!isLite && uCloud > 0.0) over = 0.6 * smoothstep(-0.15, 0.45, heapFrom(textureLod(uClouds, R.xz / max(R.y, 0.08) * CLOUD_BASE / CLOUD_TILE + cloudDrift(), 3.0 + rough * 3.0), 0.6));
-    vec3 pale = mix(mix(vec3(0.03, 0.04, 0.06), vec3(0.52, 0.65, 0.80) * (1.0 - 0.18 * uCloud), uDayMix), vec3(0.74, 0.47, 0.38), dusk * 0.6);
+    vec3 pale = mix(mix(vec3(0.03, 0.04, 0.06), vec3(0.52, 0.65, 0.80) * (1.0 - 0.18 * uCloud), uDayMix), vec3(0.74, 0.47, 0.38) * ember(uDayMix), dusk * 0.6);
     sky = mix(sky, pale, over * smoothstep(0.0, 0.3, R.y));
-    sky = mix(uFogColor, sky, smoothstep(-0.02, 0.16, R.y));
+    sky = mix(airTowards(uFogColor, R, L, dusk, uHaze), sky, smoothstep(-0.02, 0.16, R.y));
     float toSun = max(dot(R, L), 0.0);
     sky += uSunColor * pow(toSun, mix(60.0, 14.0, uDayMix)) * mix(0.10, 0.16, uDayMix) * (1.0 - uCloud * 0.5);
-    sky = mix(sky, uFogColor, uHaze);
+    sky = mix(sky, airTowards(uFogColor, R, L, dusk, uHaze), uHaze);
 
     vec3 col = mix(deep, sky, fres);
 
@@ -662,7 +689,7 @@ const WATER_FRAG = /* glsl */`
     if (foam > 0.001) col = mix(col, foamCol, clamp(foam, 0.0, 1.0));
 
     float fog = smoothstep(uFogNear, uFogFar, vDist);
-    col = mix(col, uFogColor, fog);
+    col = mix(col, airTowards(uFogColor, -V, L, dusk, uHaze), fog);
 
     gl_FragColor = vec4(col, 1.0);
     #include <colorspace_fragment>
@@ -751,7 +778,8 @@ const SKY_FRAG = /* glsl */`
     float d2 = d * d, d8 = d2 * d2 * d2 * d2;
     float veil = smoothstep(0.45, 1.05, fine.b * 0.8 + fine.a * 0.4) * smoothstep(0.03, 0.30, dir.y) * min(1.0, uCloud * 2.5) * 0.5;
     vec3 ice = mix(vec3(0.05, 0.062, 0.09), vec3(0.93, 0.95, 0.97), uDayMix) + uSunColor * d8 * 0.22;
-    col = mix(col, mix(ice, vec3(1.0, 0.60, 0.42), dusk * 0.8), veil);
+    float burn = ember(uDayMix), side = sunSide(dir, L);
+    col = mix(col, mix(ice, mix(vec3(0.62, 0.50, 0.56), vec3(1.0, 0.58, 0.38), side) * burn, dusk * 0.85), veil);
     float cover = veil * 0.5;
 
     if (heap.x > 0.0) {
@@ -763,15 +791,16 @@ const SKY_FRAG = /* glsl */`
       float lit = smoothstep(0.0, 1.0, 0.66 + heap.y * 1.4 - heap.z * 0.80 - rise * 0.7 + (fine.g - 0.6) * 0.7);
       vec3 shade = mix(vec3(0.030, 0.037, 0.055), vec3(0.44, 0.51, 0.60), uDayMix);
       vec3 light = mix(vec3(0.095, 0.112, 0.150), vec3(1.0, 0.985, 0.96), uDayMix);
-      light = mix(light, vec3(1.0, 0.56, 0.36), dusk * 0.75);
-      shade = mix(shade, vec3(0.40, 0.28, 0.34), dusk * 0.6);
+      // At dusk lit from the side, orange towards the sun and rose away from it, and slate where it does not reach.
+      light = mix(light, mix(vec3(0.80, 0.52, 0.50), vec3(1.0, 0.54, 0.32), side) * burn, dusk * 0.9);
+      shade = mix(shade, vec3(0.27, 0.22, 0.31) * burn, dusk * 0.85);
       vec3 cloud = mix(shade, light, lit);
       // Overcast, less light comes through: a darker ceiling.
       cloud *= 1.0 - 0.24 * smoothstep(0.6, 1.0, uCloud);
       cloud += uSunColor * d8 * (1.0 - heap.z) * 0.45;
       // The farther off, the more air stands before them.
       float air = 0.045 / (dir.y + 0.045);
-      cloud = mix(cloud, mix(uHorizon, uFogColor, 0.4), air);
+      cloud = mix(cloud, airTowards(mix(uHorizon, uFogColor, 0.4), dir, L, dusk, 0.0), air);
       float hid = heap.x * smoothstep(0.015, 0.07, dir.y);
       col = mix(col, cloud, hid);
       cover = max(cover, hid);
@@ -779,14 +808,14 @@ const SKY_FRAG = /* glsl */`
 
     /* The sea fades to fog colour at its far edge, so the sky has to meet it
        in the same colour or a hard band appears along the horizon. */
-    col = mix(uFogColor, col, smoothstep(-0.02, 0.16, dir.y));
+    col = mix(airTowards(uFogColor, dir, L, dusk, uHaze), col, smoothstep(-0.02, 0.16, dir.y));
 
     // Glow around the sun/moon, tighter at night, and the disc itself.
     col += uSunColor * pow(d, mix(160.0, 24.0, uDayMix)) * mix(0.5, 0.9, uDayMix) * (1.0 - cover * 0.6);
     float r0 = mix(0.99993, 0.99990, uDayMix), r1 = mix(0.99997, 0.99994, uDayMix);
-    col += uSunColor * smoothstep(r0, r1, d) * mix(1.4, 5.0, uDayMix) * (1.0 - cover);
+    col += uSunColor * smoothstep(r0, r1, d) * mix(1.4, 5.0, uDayMix) * (1.0 - cover) * (1.0 - smoothstep(0.8, 1.0, uCloud)) * (1.0 - smoothstep(0.2, 0.8, uHaze));
 
-    col = mix(col, uFogColor, uHaze);
+    col = mix(col, airTowards(uFogColor, dir, L, dusk, uHaze), uHaze);
     gl_FragColor = vec4(col, 1.0);
     #include <colorspace_fragment>
   }
@@ -1175,59 +1204,62 @@ export async function initScene(ctx) {
   resetCamera();
 
   /* ── Day / night blending ── */
-  let dayMix = prefs?.daylight === 'day' ? 1 : 0;
+  const mixOf = (mode) => (typeof mode === 'number' ? clamp(mode, 0, 1) : mode === 'day' ? 1 : mode === 'dusk' ? DUSK_MIX : 0);
+  let dayMix = mixOf(prefs?.daylight);
   let dayTarget = dayMix;
-  const cNight = {
-    zenith: new THREE.Color(PALETTE.night.zenith),
-    horizon: new THREE.Color(PALETTE.night.horizon),
-    deep: new THREE.Color(PALETTE.night.deep),
-    fog: new THREE.Color(PALETTE.night.fog),
-    sun: new THREE.Color(PALETTE.night.sun),
-    shallow: new THREE.Color(PALETTE.night.shallow)
-  };
-  const cDay = {
-    zenith: new THREE.Color(PALETTE.day.zenith),
-    horizon: new THREE.Color(PALETTE.day.horizon),
-    deep: new THREE.Color(PALETTE.day.deep),
-    fog: new THREE.Color(PALETTE.day.fog),
-    sun: new THREE.Color(PALETTE.day.sun),
-    shallow: new THREE.Color(PALETTE.day.shallow)
-  };
-  const cGrey = new THREE.Color(0x9fabb4);
+  const inks = (p) => Object.fromEntries(['zenith', 'horizon', 'deep', 'fog', 'sun', 'shallow'].map((k) => [k, new THREE.Color(p[k])]));
+  const cNight = inks(PALETTE.night), cDusk = inks(PALETTE.dusk), cDay = inks(PALETTE.day);
+  /** `out` = night's, dusk's or day's `key`, or between two of them; a view may bring its own night and day. */
+  function light(out, key, night = cNight, day = cDay, t = dayMix) {
+    return t < DUSK_MIX ? out.copy(night[key]).lerp(cDusk[key], t / DUSK_MIX) : out.copy(cDusk[key]).lerp(day[key], (t - DUSK_MIX) / (1 - DUSK_MIX));
+  }
+  const level = (key, t) => (t < DUSK_MIX ? lerp(PALETTE.night[key], PALETTE.dusk[key], t / DUSK_MIX) : lerp(PALETTE.dusk[key], PALETTE.day[key], (t - DUSK_MIX) / (1 - DUSK_MIX)));
+  const cHemi = new THREE.Color(0x9fc4e8), cHemiDusk = new THREE.Color(0xb7a3c0), cWhite = new THREE.Color(0xffffff);
+  const cGrey = new THREE.Color(0x9fabb4), cGreyNow = new THREE.Color();
   let haze = 0;
+  // How much of the sun (or, by night, the moon) there is over the horizon to light the sea and all on it: setSun.
+  let sunUp = 1;
+  let duskNow = 0, emberNow = 0;
 
   // Under an overcast the day is duller: greyer air, less sun and no glitter, the light from all round.
   let dull = 0;
   /** Greys a colour of the air by day as the clouds close over, for a view that sets its own. */
-  function overcast(color) { return color.lerp(cGrey, dull * dayMix * 0.6); }
+  function overcast(color) { return color.lerp(cGreyNow.copy(cGrey).multiplyScalar(dayMix), dull * 0.6 * smoothstep01(0, 0.6, dayMix)); }
 
   function applyDayMix(t) {
-    skyUniforms.uZenith.value.copy(cNight.zenith).lerp(cDay.zenith, t);
-    skyUniforms.uHorizon.value.copy(cNight.horizon).lerp(cDay.horizon, t);
-    skyUniforms.uSunColor.value.copy(cNight.sun).lerp(cDay.sun, t);
-    skyUniforms.uFogColor.value.copy(cNight.fog).lerp(cDay.fog, t);
+    light(skyUniforms.uZenith.value, 'zenith', cNight, cDay, t);
+    light(skyUniforms.uHorizon.value, 'horizon', cNight, cDay, t);
+    light(skyUniforms.uSunColor.value, 'sun', cNight, cDay, t);
+    light(skyUniforms.uFogColor.value, 'fog', cNight, cDay, t);
     skyUniforms.uDayMix.value = t;
 
-    waterUniforms.uDeep.value.copy(cNight.deep).lerp(cDay.deep, t);
-    waterUniforms.uHorizon.value.copy(cNight.horizon).lerp(cDay.horizon, t);
-    waterUniforms.uSunColor.value.copy(cNight.sun).lerp(cDay.sun, t);
-    waterUniforms.uFogColor.value.copy(cNight.fog).lerp(cDay.fog, t);
-    waterUniforms.uShallow.value.copy(cNight.shallow).lerp(cDay.shallow, t);
+    light(waterUniforms.uDeep.value, 'deep', cNight, cDay, t);
+    waterUniforms.uHorizon.value.copy(skyUniforms.uHorizon.value);
+    waterUniforms.uFogColor.value.copy(skyUniforms.uFogColor.value);
+    light(waterUniforms.uShallow.value, 'shallow', cNight, cDay, t);
     waterUniforms.uSpecular.value = lerp(0.95, 0.45, t) * (1 - haze * 0.85);
     waterUniforms.uDayMix.value = t;
 
-    scene.fog.color.copy(cNight.fog).lerp(cDay.fog, t);
+    scene.fog.color.copy(skyUniforms.uFogColor.value);
 
     overcast(skyUniforms.uFogColor.value); overcast(waterUniforms.uFogColor.value);
     overcast(skyUniforms.uHorizon.value); overcast(waterUniforms.uHorizon.value); overcast(scene.fog.color);
-    skyUniforms.uSunColor.value.multiplyScalar(1 - dull * 0.7);
-    waterUniforms.uSunColor.value.multiplyScalar(1 - dull * 0.7);
+    sun.color.copy(skyUniforms.uSunColor.value);
+    skyUniforms.uSunColor.value.multiplyScalar((1 - dull * 0.7) * sunUp);
+    waterUniforms.uSunColor.value.copy(skyUniforms.uSunColor.value);
     renderer.setClearColor(scene.fog.color, 1);
 
-    sun.intensity = lerp(PALETTE.night.sunIntensity, PALETTE.day.sunIntensity, t) * (1 - dull * 0.6);
-    hemi.intensity = lerp(PALETTE.night.ambient, PALETTE.day.ambient, t) * (1 + dull * 0.25);
+    // (As duskOf and ember have them in the shaders.)
+    const dusk = smoothstep01(0.04, 0.35, t) * (1 - smoothstep01(0.55, 0.95, t));
+    duskNow = dusk * (1 - 0.85 * smoothstep01(0.55, 1, skyUniforms.uCloud.value));
+    emberNow = lerp(0.1, 1, smoothstep01(0.02, 0.5, t));
+    // (The light itself is white by day, as the materials were made for.)
+    sun.color.lerp(cWhite, 1 - dusk);
+    sun.intensity = level('sunIntensity', t) * (1 - dull * 0.6) * sunUp;
+    hemi.color.copy(cHemi).lerp(cHemiDusk, dusk);
+    hemi.intensity = level('ambient', t) * (1 + dull * 0.25);
     // Stars are lost in haze long before the horizon is, and gone in fog.
-    starUniforms.uOpacity.value = (1 - t) * (1 - smoothstep01(0.05, 0.6, haze));
+    starUniforms.uOpacity.value = (1 - smoothstep01(0, 0.3, t)) * (1 - smoothstep01(0.05, 0.6, haze));
     stars.visible = starUniforms.uOpacity.value > 0.02;
   }
   applyDayMix(dayMix);
@@ -1365,7 +1397,18 @@ export async function initScene(ctx) {
 
   /* ── External controls (driven by main.js via the bus) ── */
 
-  function setDaylight(mode) { dayTarget = mode === 'day' ? 1 : 0; }
+  /** 'day', 'dusk' or 'night', or as far between them as a number from 1 to 0 says; in a second, or `now`. */
+  function setDaylight(mode, now = false) {
+    dayTarget = mixOf(mode);
+    if (now && dayMix !== dayTarget) { dayMix = dayTarget; applyDayMix(dayMix); }
+  }
+  /** Where the sun stands (a unit vector), and how much of its light comes over the horizon (0 … 1). */
+  function setSun(dir, up = 1) {
+    skyUniforms.uSunDir.value.copy(dir);
+    waterUniforms.uSunDir.value.copy(dir);
+    sun.position.copy(dir).multiplyScalar(600);
+    if (up !== sunUp) { sunUp = up; applyDayMix(dayMix); }
+  }
 
   /* ── Voyage hooks ── */
 
@@ -1559,7 +1602,7 @@ export async function initScene(ctx) {
     THREE, renderer, scene, camera, controls,
     vesselAnchor, targetAnchor,
     onFrame, resetCamera, lookFromBearing, frameArea, getBearing, getRange,
-    setDaylight, setPerf, setControlsDriven, setRangeProfile, setFog, setSeaState, setHaze, setClouds, setSeabed, setWaterLamps, setWaterShips, overcast, dispose,
+    setDaylight, setSun, light, setPerf, setControlsDriven, setRangeProfile, setFog, setSeaState, setHaze, setClouds, setSeabed, setWaterLamps, setWaterShips, overcast, dispose,
     /** What CLOUD_SHADE_GLSL asks for, for whatever else lies in the clouds' shade. */
     clouds: { uTime: skyUniforms.uTime, uCloud: skyUniforms.uCloud, uClouds: skyUniforms.uClouds, uHeaps: skyUniforms.uHeaps },
     get haze() { return haze; },
@@ -1569,6 +1612,9 @@ export async function initScene(ctx) {
     get fps() { return fps; },
     /** 0 = night … 1 = day, including the transition. */
     get dayMix() { return dayMix; },
+    /** How much of dusk's colour stands on the sun's side of the horizon (0 … 1), and how bright it burns. */
+    get dusk() { return duskNow; },
+    get ember() { return emberNow; },
     get lite() { return renderer.getPixelRatio() === 1 && waterGeo.parameters?.widthSegments === SEA_SEGMENTS.lite; }
   };
 }
