@@ -1682,3 +1682,9 @@ test('no duplicate ship names in any scenario, with numbered fallback when the l
   assert.equal(used.size, 40);
   assert.ok([...used].some((name) => /\s\d+$/.test(name)), 'falls back to numbered names once the pool is exhausted');
 });
+
+test('twin screws: the cruise ship, the pilot boat and the motor yacht have them, the bulk carrier one', () => {
+  for (const [type, twin] of [['cruise', true], ['pilot', true], ['motorboat', true], ['ferry', true], ['bulk', false], ['tanker', false], ['trawler', false]]) {
+    assert.equal(handlingOf({ type, L: 100, maxSpeedKn: 15 }).twin, twin, type);
+  }
+});
