@@ -940,7 +940,7 @@ export const SCENARIOS = Object.freeze({
         const route = rng() < 0.5 ? [west, east] : [east, west];
         const s = add(entity('ferry', rng, { L: between(rng, 48, 72), status: 'underway', route, mode: 'route', loop: 'pingpong', dwell: 50, speedKn: between(rng, 11, 14), yields: true }));
         // Crossing ferries wait at the slip for a gap in the lanes (Rule 10(c)).
-        s.ferry = true;
+        s.ferry = s.scheduled = true;
         setAt(s, 0);
         s.speed = 0;
         s.waitUntil = rng() * 60;
@@ -2096,7 +2096,9 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
     interact(own, overtaking);
     const near = humans(own);
     for (const s of ships) {
-      if (!near.length || !s.alive || s.mode !== 'route' || s.towedBy) continue;
+      // A ferry on her timetable (`scheduled`) is never done: she must be there when a ship comes to her crossing,
+      // however far off that is at the start, and nothing brings her back.
+      if (!near.length || !s.alive || s.mode !== 'route' || s.towedBy || s.scheduled) continue;
       // Retired only when done with every trainee's ship.
       // Drill targets start up to 12 nm off and stay until they are past and opening.
       s.alive = !near.every((h) => {

@@ -5,7 +5,7 @@ a two-vessel encounter explorer and a ship-handling simulation with random
 traffic. Three.js is vendored; the application makes no third-party requests and
 works on GitHub Pages project paths.
 
-**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.9.1
+**Live:** https://mrhakan.github.io/colreg3d/ · **Version:** 1.11.0
 
 ![Night passage in the ship-handling simulation: a container ship under way at half ahead with the conning panel and radar](docs/night-passage.jpg)
 
@@ -102,9 +102,11 @@ out of the turn — mind the quay when you let go. The strait runs a south-going
 current, strongest in mid-channel, and outside the harbour breakwater a weak
 set runs to the west: watch COG against heading.
 
-The world is drawn for the watch, not for show: a sky with sun and moon discs,
-drifting cloud by sea state and a dusk band while day turns to night; water
-that shoals to green-blue over the banks, with surf on the beaches and white
+The world is drawn for the watch, not for show: a sky brightest towards the sun,
+heaped cloud and a veil of ice cloud by sea state, a grey day under an overcast,
+stars of different brightness and a dusk band while day turns to night; water
+that mirrors that sky, lies in the clouds' shade (Full FX), ripples downwind with patches of stronger wind on it,
+shoals to green-blue over the banks, and has surf on the beaches and white
 horses in a rough sea; pine-covered hills; ribbed and seamed container stacks;
 moving ships throwing a bow wave, a stern wake and faint Kelvin arms on the
 water shader; quays with a marked concrete apron; and, at night, every lit

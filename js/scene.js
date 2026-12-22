@@ -74,6 +74,13 @@ const PROFILES = {
   voyage: { near: 1, far: SEA_FAR, sky: 11, fogNear: 1500, fogFar: 14000, minDistance: 6, maxDistance: 9000 }
 };
 
+/**
+ * The sea and the sky are the dearest things to draw and stand behind the rest: the solid things are drawn first
+ * (0), so that not a pixel of sea is worked out for a hull, a wheelhouse or a house to cover. The land (2) comes after
+ * the sea, which hides most of its bed (sim-world.js), and the sky last.
+ */
+const ORDER = { water: 1, sky: 3 };
+
 const PALETTE = {
   night: {
     zenith: 0x030711, horizon: 0x0a1c2e, deep: 0x020509,
@@ -102,6 +109,7 @@ const WATER_VERT = /* glsl */`
   varying vec3  vNormal;
   varying float vDist;
   varying float vCrest;      // 0 in a trough … 1 on the highest crest
+  varying vec2  vWind;       // where the longest swell, and so the wind, comes from
 
   const float G = 9.81;
 
@@ -144,23 +152,73 @@ const WATER_VERT = /* glsl */`
     vWorld  = world.xyz;
     vNormal = normalize(vec3(-dhdx, 1.0, -dhdz));
     vDist   = length(world.xyz - cameraPosition);
+    vWind   = normalize(uWaves[0].xy);
 
     gl_Position = projectionMatrix * viewMatrix * world;
   }
 `;
 
+/* Clouds, shared by the sky dome, the stars they hide and the sea that mirrors them and lies in their shade: heaps
+   with a flat base at CLOUD_BASE on a tile CLOUD_TILE across (makeClouds), as high as the tile says, under a thin
+   veil of ice cloud. They keep their place over the eye and drift with the wind. */
+export const CLOUD_GLSL = /* glsl */`
+  uniform float uTime;
+  uniform float uCloud;        // 0 clear … 1 overcast
+  uniform sampler2D uClouds;   // R height of the heaps, G their billows, B ice cloud, A where the weather gathers
+  uniform vec2 uHeaps;         // the tile's level a heap begins at, and how steeply it grows from there (setClouds)
+  const float CLOUD_BASE = 900.0;
+  const float CLOUD_TILE = 13000.0;
+
+  /* The heap over a point of the cloud plane (in tiles), 0 or less none … 1 as high as they grow. */
+  float heapFrom(vec4 a, float billow) {
+    return (a.r + (billow - 0.5) * 0.24 + (a.a - 0.5) * (0.55 - 0.33 * uCloud) - uHeaps.x) * uHeaps.y;
+  }
+  vec2 cloudDrift() { return vec2(uTime * 0.0011, uTime * 0.0004); }
+`;
+
+/* For what lies under them: fragment shaders only, for the texture's level of detail. */
+export const CLOUD_SHADE_GLSL = /* glsl */`
+  ${CLOUD_GLSL}
+  /* How much of the sun a cloud keeps from a point, given from the eye: 0 none … 1. Nothing of it under an
+     overcast, where the whole day is dull (applyDayMix), nor with the sun low. */
+  float cloudShade(vec3 fromEye, vec3 L) {
+    vec2 at = (fromEye.xz + L.xz / max(L.y, 0.15) * (CLOUD_BASE - fromEye.y)) / CLOUD_TILE + cloudDrift();
+    return smoothstep(-0.05, 0.40, heapFrom(texture2D(uClouds, at, 1.0), 0.6)) * smoothstep(0.06, 0.25, L.y)
+      * (1.0 - smoothstep(0.65, 1.0, uCloud)) * step(0.001, uCloud);
+  }
+`;
+
+/* The sky without its clouds and its sun: one gradient for the dome and for the sea that mirrors it. */
+const SKY_GRADIENT_GLSL = /* glsl */`
+  vec3 skyGradient(vec3 dir, vec3 L, vec3 zenith, vec3 horizon, float dayMix, out float dusk) {
+    float h = clamp(dir.y * 1.6 + 0.08, 0.0, 1.0);
+    vec3 col = mix(horizon, zenith, pow(h, 0.7));
+    // By day the air is brightest towards the sun and palest under it, and deepest blue a right angle off.
+    float c = dot(dir, L);
+    float low = 1.0 - smoothstep(0.0, 0.45, dir.y);
+    col *= 1.0 + dayMix * (0.30 * c * c - 0.16) * (1.0 - low * 0.75);
+    col = mix(col, vec3(0.90, 0.92, 0.92), dayMix * pow(max(c, 0.0), 3.0) * (0.10 + 0.26 * low));
+
+    /* While day and night blend, the horizon on the sun's side warms
+       through orange: the toggle passes through a dusk instead of a fade. */
+    dusk = smoothstep(0.04, 0.35, dayMix) * (1.0 - smoothstep(0.45, 0.92, dayMix));
+    float side = length(dir.xz) > 1e-3 && length(L.xz) > 1e-3
+      ? pow(max(dot(normalize(dir.xz), normalize(L.xz)), 0.0), 2.0) : 0.0;
+    return mix(col, vec3(0.98, 0.46, 0.2), dusk * (0.35 + 0.65 * side) * (1.0 - smoothstep(-0.02, 0.32, dir.y)) * 0.8);
+  }
+`;
+
 /* Fragment uniform vector budget (<= 60 for older mobile GPUs):
-   16 scalar/vec uniforms (uTime, uDeep, uHorizon, uFogColor, uSunColor, uSunDir,
+   20 scalar/vec uniforms (uTime, uDeep, uHorizon, uFogColor, uSunColor, uSunDir,
      uFogNear, uFogFar, uSpecular, uDayMix, uChop, uShallow, uSeabedBox,
-     uLampCount, uWaterLite, uShipCount)
+     uLampCount, uWaterLite, uShipCount, uZenith, uCloud, uHeaps, uHaze)
    + 32 array vectors (uLamp[8] + uLampCol[8] + uShipA[8] + uShipB[8])
    +  1 active Three.js built-in (cameraPosition; fog:false, no tonemap uniform)
-   = 49 active uniform vectors (+1 sampler uSeabed; 54 even if counting unused
+   = 53 active uniform vectors (+3 samplers uSeabed, uRipple, uClouds; 58 even if counting unused
      built-ins viewMatrix + isOrthographic). */
 const WATER_FRAG = /* glsl */`
   precision highp float;
 
-  uniform float uTime;
   uniform vec3  uDeep;
   uniform vec3  uHorizon;
   uniform vec3  uFogColor;
@@ -181,11 +239,18 @@ const WATER_FRAG = /* glsl */`
   uniform vec4  uShipA[8];    // xy = world (x, z), z = heading (rad), w = rot (rad/s, +stbd)
   uniform vec4  uShipB[8];    // x = length (m), y = beam (m), z = speed (kn), w = engine (-1..1)
   uniform int   uShipCount;
+  uniform vec3  uZenith;      // the sky's own (the same uniforms as the dome's)
+  uniform float uHaze;
+  uniform sampler2D uRipple;  // makeRipples: RG slopes, B froth, A gusts
 
   varying vec3  vWorld;
   varying vec3  vNormal;
   varying float vDist;
   varying float vCrest;
+  varying vec2  vWind;
+
+  ${CLOUD_SHADE_GLSL}
+  ${SKY_GRADIENT_GLSL}
 
   float hash12(vec2 p) {
     vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -198,19 +263,6 @@ const WATER_FRAG = /* glsl */`
     return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x),
                mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x), u.y);
   }
-  // Analytic value-noise gradient (df/dx, df/dy) from a single 4-tap lattice lookup.
-  vec2 vnoiseGrad(vec2 p) {
-    vec2 i = floor(p), f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    vec2 du = 6.0 * f * (1.0 - f);
-    float a = hash12(i);
-    float b = hash12(i + vec2(1.0, 0.0));
-    float c = hash12(i + vec2(0.0, 1.0));
-    float d = hash12(i + vec2(1.0, 1.0));
-    float k1 = b - a, k2 = c - a, k3 = a - b - c + d;
-    return vec2(du.x * (k1 + k3 * u.y), du.y * (k2 + k3 * u.x));
-  }
-
   /* Vessel wakes: bow cushion & normal-mapped bow shoulders, hull-side foam,
      curved aerated stern wake (3–6 L), normal-mapped Kelvin divergent arms
      (Full FX), and animated astern prop wash when engine < -0.1.
@@ -453,59 +505,39 @@ const WATER_FRAG = /* glsl */`
     return 30.0 - texture2D(uSeabed, uv).r * 40.0;
   }
 
-  /* Ripples far too small to tessellate — a 12.5 m grid quad would smear the
-     moon path into one blown-out streak. Perturbing the normal per pixel puts
-     the glitter back for the cost of a few instructions and no triangles.
-     Detail fades out with distance so it cannot alias near the horizon.
-     Perf: precomputed k = 2*pi/len and w = sqrt(G*k) save 3 div + 3 sqrt (~12 ALU)
-     per close pixel; Lite FX skips the 2.2 m octave (saves 1 cos + 5 ALU). */
-  void addDetail(vec2 p, float t, bool isLite, inout float dhdx, inout float dhdz) {
-    float c0 = 0.032707 * cos(0.860710 * dot(vec2( 0.86,  0.51), p) + t * 2.905782);
-    dhdx += c0 *  0.86; dhdz += c0 *  0.51;
-    float c1 = 0.035247 * cos(1.532484 * dot(vec2(-0.42,  0.91), p) + t * 3.877328);
-    dhdx += c1 * -0.42; dhdz += c1 *  0.91;
-    if (!isLite) {
-      float c2 = 0.037128 * cos(2.855993 * dot(vec2( 0.31, -0.95), p) + t * 5.293137);
-      dhdx += c2 *  0.31; dhdz += c2 * -0.95;
-    }
+  /* The sea too small to tessellate: a tile of small waves (makeRipples), laid over itself at sizes that
+     share no factor, each running downwind at its own waves' speed. Its mipmaps average it out where it is
+     smaller than a pixel, so it neither aliases nor shimmers towards the horizon; what the average loses is
+     given back as roughness (main). The gusts push the smaller ones about, so that no tile is seen repeated. */
+  vec4 ripple(vec2 p, float tile, float speed) {
+    return texture2D(uRipple, vec2((p.x + uTime * speed) / tile, p.y / tile));
   }
 
   void main() {
     bool isLite = uWaterLite > 0.5;
-    // Lite FX shortens ripple fade (50..280 m vs 70..420 m), skipping addDetail on mid-range pixels (~20 ALU).
-    float fade = isLite ? (1.0 - smoothstep(50.0, 280.0, vDist))
-                        : (1.0 - smoothstep(70.0, 420.0, vDist));
+    float sea = clamp(uChop, 0.0, 2.5);
 
-    float dx = 0.0;
-    float dz = 0.0;
-    if (fade > 0.001) addDetail(vWorld.xz, uTime, isLite, dx, dz);
-
-    // Daytime fine wind-ripple normal perturbation: two crossed scrolling noise
-    // octaves (~1/28 m and ~1/11 m; one octave + 950 m range cap in Lite FX,
-    // saving 1–2 vnoiseGrad / ~32–64 ALU on mid/far daytime pixels).
-    vec2 windN = vec2(0.0);
-    float windFar = isLite ? (1.0 - smoothstep(180.0, 950.0, vDist))
-                           : (1.0 - smoothstep(260.0, 1450.0, vDist));
-    float windDay = smoothstep(0.08, 0.65, uDayMix);
-    if (windFar > 0.001 && windDay > 0.001) {
-      float windAmp = windDay * (0.045 + 0.095 * clamp(uChop, 0.0, 2.5));
-      vec2 d1 = vec2(0.82, 0.57), p1 = vec2(-0.57, 0.82);
-      vec2 uv1 = vec2(dot(vWorld.xz, d1), dot(vWorld.xz, p1) * 0.78) * (1.0 / 28.0)
-               + vec2(uTime * 0.055, uTime * 0.012);
-      vec2 g1 = vnoiseGrad(uv1);
-      windN += (g1.x * d1 + g1.y * p1 * 0.78) * windFar * 0.65;
-      if (!isLite) {
-        float windNear = 1.0 - smoothstep(90.0, 560.0, vDist);
-        if (windNear > 0.001) {
-          vec2 d2 = vec2(-0.48, 0.88), p2 = vec2(-0.88, -0.48);
-          vec2 uv2 = vec2(dot(vWorld.xz, d2), dot(vWorld.xz, p2) * 0.82) * (1.0 / 11.0)
-                   + vec2(uTime * 0.11, -uTime * 0.025);
-          vec2 g2 = vnoiseGrad(uv2);
-          windN += (g2.x * d2 + g2.y * p2 * 0.82) * windNear * 0.55;
-        }
-      }
-      windN *= windAmp;
+    // Along and across the wind (the ripples are laid along it).
+    vec2 across = vec2(-vWind.y, vWind.x);
+    vec2 w = vec2(dot(vWorld.xz, vWind), dot(vWorld.xz, across));
+    vec4 r0 = ripple(w, 433.0, 6.0);
+    vec2 s0 = r0.rg * 2.0 - 1.0;
+    float gust = r0.a;                                  // cat's paws: darker, rougher patches of wind
+    float steep = (0.045 + 0.075 * sea) * (0.6 + 0.8 * gust);
+    vec2 w1 = vec2(0.97, 0.24) * w.x + vec2(-0.24, 0.97) * w.y + vec2(11.0, -8.0) * gust;
+    vec4 r1 = ripple(w1, 71.0, 2.8);
+    vec2 s1 = r1.rg * 2.0 - 1.0;
+    vec2 slope = s0 * 0.45 + s1 * 0.95 * (1.0 - smoothstep(500.0, 2200.0, vDist));
+    float froth = r1.b;
+    if (!isLite) {
+      // The finest, for the water near her: Lite FX goes without.
+      vec4 r2 = ripple(vec2(0.88, -0.47) * w.x + vec2(0.47, 0.88) * w.y + vec2(-5.0, 7.0) * gust, 17.3, 1.2);
+      vec2 s2 = r2.rg * 2.0 - 1.0;
+      slope += vec2(0.88 * s2.x + 0.47 * s2.y, -0.47 * s2.x + 0.88 * s2.y) * 0.9 * (1.0 - smoothstep(60.0, 330.0, vDist));
+      froth = froth * 0.55 + r2.b * 0.45;
     }
+    slope *= steep;
+    vec2 tilt = slope.x * vWind + slope.y * across;
 
     float depth = depthAt(vWorld.xz);
     float wakeNear = isLite ? (1.0 - smoothstep(400.0, 1400.0, vDist))
@@ -523,16 +555,20 @@ const WATER_FRAG = /* glsl */`
       wakeAero *= wakeVis;
     }
 
-    vec3 N = normalize(vec3(vNormal.x - dx * fade - windN.x - wakeSlope.x,
+    vec3 N = normalize(vec3(vNormal.x - tilt.x - wakeSlope.x,
                             vNormal.y,
-                            vNormal.z - dz * fade - windN.y - wakeSlope.y));
+                            vNormal.z - tilt.y - wakeSlope.y));
     vec3 V = normalize(cameraPosition - vWorld);
     vec3 L = normalize(uSunDir);
 
-    // Schlick-style fresnel: two multiplies replace pow(..., 4.0) (~3 ALU saved/px).
+    // How rough the sea is within this pixel: nothing close by, where the waves are drawn, all of it far off.
+    float rough = steep * 1.6 * smoothstep(60.0, 1600.0, vDist);
+
+    // Schlick's fresnel. A rough sea never lies flat to the eye: towards the horizon it is the wavelets'
+    // near faces that are seen, so it mirrors less of the sky, and a higher part of it, than still water.
     float f1 = 1.0 - clamp(dot(N, V), 0.0, 1.0);
     float f2 = f1 * f1;
-    float fres = mix(0.04, 1.0, f2 * f2);
+    float fres = 0.02 + 0.98 * f2 * f2 * f1 / (1.0 + 3.2 * rough + 1.1 * steep);
 
     /* Shoaling water turns from deep blue to a lighter green-blue over the
        last ~12 m of depth, mostly where we look down into it; a breaking
@@ -540,12 +576,39 @@ const WATER_FRAG = /* glsl */`
     float shoal = (1.0 - smoothstep(1.0, 12.0, depth)) * (1.0 - fres);
     vec3 deep = mix(uDeep, uShallow, shoal * mix(0.25, 0.7, uDayMix));
 
-    vec3 col = mix(deep, uHorizon, fres);
+    // The clouds' shade, on the light that comes up out of the water and on the sun's path. Lite FX goes without.
+    float sunlit = 1.0;
+    if (!isLite) sunlit -= uDayMix * cloudShade(vWorld - cameraPosition, L);
+    deep *= 0.62 + 0.38 * sunlit;
 
-    // Sun/moon glitter path.
-    vec3  H    = normalize(L + V);
-    float spec = pow(max(dot(N, H), 0.0), mix(420.0, 150.0, uDayMix));
-    col += uSunColor * spec * uSpecular;
+    // Less light comes up out of the troughs; more through the backs of the waves, green, against the sun.
+    deep *= 1.0 + (vCrest - 0.5) * 0.5 * min(sea, 1.6);
+    float through = max(dot(-V.xz, normalize(L.xz + 1e-4)), 0.0);
+    deep += uShallow * uDayMix * through * smoothstep(0.55, 1.0, vCrest) * min(sea, 1.5) * 0.10;
+
+    // The sky the wavelet faces: its gradient, and the wide glow round the sun.
+    vec3 R = reflect(-V, N);
+    R.y = abs(R.y) + rough;
+    R = normalize(R);
+    float dusk;
+    vec3 sky = skyGradient(R, L, uZenith, uHorizon, uDayMix, dusk);
+    // A rippled sea shows a cloud only as a paler patch, and in Lite FX only how much of the sky they fill.
+    float over = uCloud * 0.35;
+    if (!isLite && uCloud > 0.0) over = 0.6 * smoothstep(-0.15, 0.45, heapFrom(textureLod(uClouds, R.xz / max(R.y, 0.08) * CLOUD_BASE / CLOUD_TILE + cloudDrift(), 3.0 + rough * 3.0), 0.6));
+    vec3 pale = mix(mix(vec3(0.03, 0.04, 0.06), vec3(0.52, 0.65, 0.80) * (1.0 - 0.18 * uCloud), uDayMix), vec3(0.74, 0.47, 0.38), dusk * 0.6);
+    sky = mix(sky, pale, over * smoothstep(0.0, 0.3, R.y));
+    sky = mix(uFogColor, sky, smoothstep(-0.02, 0.16, R.y));
+    float toSun = max(dot(R, L), 0.0);
+    sky += uSunColor * pow(toSun, mix(60.0, 14.0, uDayMix)) * mix(0.10, 0.16, uDayMix) * (1.0 - uCloud * 0.5);
+    sky = mix(sky, uFogColor, uHaze);
+
+    vec3 col = mix(deep, sky, fres);
+
+    // Sun/moon glitter path: sharp sparks close by, spread into a broad sheen where the wavelets are lost.
+    vec3  H     = normalize(L + V);
+    float shine = mix(420.0, 220.0, uDayMix) / (1.0 + 26.0 * rough);
+    float spec  = pow(max(dot(N, H), 0.0), shine);
+    col += uSunColor * spec * uSpecular * (0.15 + 0.85 * sunlit) * (0.35 + 0.65 / (1.0 + 26.0 * rough)) * mix(1.0, 1.7, uDayMix);
 
     /* Navigation lights and beacons laid on the water: the same glossy
        reflection as the moon's path, so the wavelets stretch each into a
@@ -569,7 +632,7 @@ const WATER_FRAG = /* glsl */`
 
     // Subtle sub-surface lift on wave backs, daytime only.
     float lambert = max(dot(N, L), 0.0);
-    col += uHorizon * lambert * 0.06 * uDayMix;
+    col += uHorizon * lambert * 0.06 * uDayMix * sunlit;
 
     // Surf along the shore, white horses in a rough sea, and vessel bow waves / wakes.
     vec3 foamCol = mix(vec3(0.07, 0.09, 0.12), vec3(0.92, 0.95, 0.96), uDayMix);
@@ -578,19 +641,19 @@ const WATER_FRAG = /* glsl */`
     float near = isLite ? (1.0 - smoothstep(150.0, 850.0, vDist))
                         : (1.0 - smoothstep(250.0, 1400.0, vDist));
     bool wantSurf = depth < 2.8;
-    bool wantCrest = uChop > 0.7 && vCrest > 0.72;
-    // Perf: gating on wantSurf || wantCrest skips 1–2 vnoise + sin (~30–55 ALU) on ~85% of open-sea pixels;
-    // Lite FX also skips the 2nd white-horse noise octave (saves 1 vnoise / ~24 ALU per crest pixel).
+    bool wantCrest = uChop > 0.95 && vCrest > 0.55;
     if (near > 0.001 && (wantSurf || wantCrest)) {
-      float grain = vnoise(vWorld.xz * 0.35 + vec2(uTime * 0.21, -uTime * 0.13));
+      // Lite FX has no fine tile to take its froth from.
+      if (isLite) froth = vnoise(w * vec2(0.22, 0.6) + vec2(uTime * 0.25, 0.0));
+      float grain = froth;
       float surf = wantSurf
         ? (1.0 - smoothstep(0.2, 2.6, depth)) * smoothstep(0.35, 0.75,
           grain * 0.6 + 0.4 * (0.5 + 0.5 * sin(uTime * 1.3 - depth * 2.4)))
         : 0.0;
       float crest = 0.0;
       if (wantCrest) {
-        float cNoise = isLite ? grain : (vnoise(vWorld.xz * 0.12 + uTime * 0.05) * 0.5 + grain * 0.5);
-        crest = smoothstep(0.72, 0.97, vCrest) * smoothstep(0.7, 2.0, uChop) * smoothstep(0.55, 0.8, cNoise);
+        // White horses: on the crests, where the gusts are, torn into streaks downwind.
+        crest = smoothstep(0.58, 0.88, vCrest + (gust - 0.5) * 0.3) * smoothstep(0.95, 2.0, uChop) * smoothstep(0.50, 0.70, froth);
       }
       foam = max(surf * 0.85, crest * 0.75) * near;
     }
@@ -610,42 +673,8 @@ const SKY_VERT = /* glsl */`
   varying vec3 vDir;
   void main() {
     vDir = normalize(position);
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-  }
-`;
-
-/* Cloud layer shared by the sky dome and the stars (so clouds hide them):
-   fair-weather cumulus on a plane above the eye, thinning to the horizon.
-   Returns (cover, density). */
-const CLOUD_GLSL = /* glsl */`
-  uniform float uTime;
-  uniform float uCloud;    // 0 clear … 1 overcast
-  uniform float uOctaves;  // cloud noise octaves: 5, or 3 in Lite FX
-
-  float hash12(vec2 p) {
-    vec3 q = fract(vec3(p.xyx) * 0.1031);
-    q += dot(q, q.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
-  }
-  float vnoise(vec2 p) {
-    vec2 i = floor(p), f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x),
-               mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x), u.y);
-  }
-  float fbm(vec2 p) {
-    float s = 0.0, a = 0.5;
-    for (int i = 0; i < 5; i++) {
-      if (float(i) >= uOctaves) break;
-      s += a * vnoise(p); p = p * 2.03 + vec2(17.1, 9.2); a *= 0.5;
-    }
-    return s;
-  }
-  vec2 clouds(vec3 dir) {
-    if (dir.y <= 0.0 || uCloud <= 0.0) return vec2(0.0);
-    vec2 uv = dir.xz / (dir.y + 0.1) * 1.15 + vec2(uTime * 0.006, uTime * 0.002);
-    float n = fbm(uv);
-    return vec2(smoothstep(0.62 - uCloud * 0.3, 0.86 - uCloud * 0.2, n) * smoothstep(0.0, 0.18, dir.y), n);
+    // Drawn last and as far as can be, so behind whatever is farther than the dome.
+    gl_Position = (projectionMatrix * modelViewMatrix * vec4(position, 1.0)).xyww;
   }
 `;
 
@@ -659,32 +688,93 @@ const SKY_FRAG = /* glsl */`
   uniform float uDayMix;
   uniform float uHaze;     // 0 clear air … 1 the sky is lost in fog
   varying vec3  vDir;
+  uniform float uFull;     // 1 the heaps have sides, or 0, Lite FX, a base alone
   ${CLOUD_GLSL}
+  ${SKY_GRADIENT_GLSL}
+
+  /* Up through the heaps from their base: how much of the sky they hide (x), how high the light that reaches the
+     eye left them (y), and how thick they stand there (z); at is where, on the cloud plane. */
+  vec3 heaps(vec3 dir, out vec2 at, out vec4 fine) {
+    // The level of detail, taken before any branch: a derivative inside one is not to be relied on.
+    vec2 along = dir.xz / max(dir.y, 0.015) / CLOUD_TILE;
+    at = along * CLOUD_BASE + cloudDrift();
+    vec2 dx = dFdx(at), dy = dFdy(at);
+    float lod = 0.25 * log2(max(1e-20, dot(dx, dx) * dot(dy, dy))) + 7.7;
+    fine = vec4(0.0);
+    if (dir.y < 0.015 || uCloud <= 0.0) return vec3(0.0);
+    if (uFull < 0.5) {
+      fine = textureLod(uClouds, at * 5.0, lod + 2.3);
+      float h = heapFrom(textureLod(uClouds, at, lod), fine.g);
+      return vec3(clamp(h * 5.0, 0.0, 1.0), 0.0, clamp(h, 0.0, 1.0));
+    }
+    // Low down the ray runs far through the layer: it goes less high there, and sees no more of a heap than its steps do.
+    float rise = min(1.0, 0.12 + 2.6 * dir.y);
+    vec2 stride = along * 300.0 * rise;
+    fine = textureLod(uClouds, at * 5.0, lod + 2.3);
+    float billow = fine.g;
+    lod = max(lod, 0.5 * log2(dot(stride, stride)) + 7.4);
+    // Its base first, the thinner the clearer; then its side, if the ray meets one farther up. What lies between two
+    // samples is taken as straight, so that no step shows.
+    float below = heapFrom(textureLod(uClouds, at, lod), billow);
+    float solid = clamp(below * 5.0, 0.0, 1.0);
+    float clear = 1.0 - solid, height = 0.0, thick = solid * min(below, 1.0);
+    vec2 p = at, seen = solid * at;
+    if (clear > 0.05) {
+      for (int i = 1; i < 3; i++) {
+        p += stride;
+        float up = float(i) * rise / 3.0;
+        float h = heapFrom(textureLod(uClouds, p, lod), billow), now = h - up;
+        solid = clamp((max(below, now) + 0.02) / (abs(now - below) + 0.16), 0.0, 1.0) * clear;
+        height += solid * up; thick += solid * clamp(h, 0.0, 1.0); seen += solid * p;
+        clear -= solid;
+        below = now;
+      }
+    }
+    float hid = 1.0 - clear;
+    if (hid > 0.001) { height /= hid; thick /= hid; at = seen / hid; }
+    return vec3(hid, height, thick);
+  }
 
   void main() {
     vec3 dir = normalize(vDir);
     vec3 L = normalize(uSunDir);
-    float h = clamp(dir.y * 1.6 + 0.08, 0.0, 1.0);
-    vec3 col = mix(uHorizon, uZenith, pow(h, 0.7));
-
-    /* While day and night blend, the horizon on the sun's side warms
-       through orange: the toggle passes through a dusk instead of a fade. */
-    float dusk = smoothstep(0.04, 0.35, uDayMix) * (1.0 - smoothstep(0.45, 0.92, uDayMix));
-    float side = length(dir.xz) > 1e-3 && length(L.xz) > 1e-3
-      ? pow(max(dot(normalize(dir.xz), normalize(L.xz)), 0.0), 2.0) : 0.0;
-    col = mix(col, vec3(0.98, 0.46, 0.2), dusk * (0.35 + 0.65 * side) * (1.0 - smoothstep(-0.02, 0.32, dir.y)) * 0.8);
+    float dusk;
+    vec3 col = skyGradient(dir, L, uZenith, uHorizon, uDayMix, dusk);
 
     float d = max(dot(dir, L), 0.0);
 
-    vec2 cl = clouds(dir);
-    float cover = cl.x;
-    if (cover > 0.0) {
-      float n = cl.y;
-      vec3 lit = mix(vec3(0.075, 0.09, 0.125), vec3(0.97, 0.97, 0.96), uDayMix);
-      lit = mix(lit, vec3(1.0, 0.66, 0.46), dusk * 0.65);
-      float under = smoothstep(0.66, 1.0, n);            // darker cloud bases
-      vec3 cloud = lit * (1.0 - 0.32 * under) + uSunColor * pow(d, 6.0) * 0.35;
-      col = mix(col, cloud, cover * 0.92);
+    vec2 at;
+    vec4 fine;
+    vec3 heap = heaps(dir, at, fine);
+
+    // The veil of ice cloud, high up: thin, drawn out, whitest towards the sun.
+    float d2 = d * d, d8 = d2 * d2 * d2 * d2;
+    float veil = smoothstep(0.45, 1.05, fine.b * 0.8 + fine.a * 0.4) * smoothstep(0.03, 0.30, dir.y) * min(1.0, uCloud * 2.5) * 0.5;
+    vec3 ice = mix(vec3(0.05, 0.062, 0.09), vec3(0.93, 0.95, 0.97), uDayMix) + uSunColor * d8 * 0.22;
+    col = mix(col, mix(ice, vec3(1.0, 0.60, 0.42), dusk * 0.8), veil);
+    float cover = veil * 0.5;
+
+    if (heap.x > 0.0) {
+      // Sunlit where the heap falls away towards the sun, in its own shade where it rises; flat bases grey, the
+      // greyer the thicker they stand, and the edges thin enough for the sun to come through.
+      vec2 toSun = normalize(L.xz + 1e-4) * 0.018;
+      float rise = 0.0;
+      if (uFull > 0.5) rise = clamp(heapFrom(textureLod(uClouds, at + toSun, 1.0), 0.6), 0.0, 1.0) - heap.z;
+      float lit = smoothstep(0.0, 1.0, 0.66 + heap.y * 1.4 - heap.z * 0.80 - rise * 0.7 + (fine.g - 0.6) * 0.7);
+      vec3 shade = mix(vec3(0.030, 0.037, 0.055), vec3(0.44, 0.51, 0.60), uDayMix);
+      vec3 light = mix(vec3(0.095, 0.112, 0.150), vec3(1.0, 0.985, 0.96), uDayMix);
+      light = mix(light, vec3(1.0, 0.56, 0.36), dusk * 0.75);
+      shade = mix(shade, vec3(0.40, 0.28, 0.34), dusk * 0.6);
+      vec3 cloud = mix(shade, light, lit);
+      // Overcast, less light comes through: a darker ceiling.
+      cloud *= 1.0 - 0.24 * smoothstep(0.6, 1.0, uCloud);
+      cloud += uSunColor * d8 * (1.0 - heap.z) * 0.45;
+      // The farther off, the more air stands before them.
+      float air = 0.045 / (dir.y + 0.045);
+      cloud = mix(cloud, mix(uHorizon, uFogColor, 0.4), air);
+      float hid = heap.x * smoothstep(0.015, 0.07, dir.y);
+      col = mix(col, cloud, hid);
+      cover = max(cover, hid);
     }
 
     /* The sea fades to fog colour at its far edge, so the sky has to meet it
@@ -694,7 +784,7 @@ const SKY_FRAG = /* glsl */`
     // Glow around the sun/moon, tighter at night, and the disc itself.
     col += uSunColor * pow(d, mix(160.0, 24.0, uDayMix)) * mix(0.5, 0.9, uDayMix) * (1.0 - cover * 0.6);
     float r0 = mix(0.99993, 0.99990, uDayMix), r1 = mix(0.99997, 0.99994, uDayMix);
-    col += uSunColor * smoothstep(r0, r1, d) * mix(1.4, 5.0, uDayMix) * (1.0 - cover * 0.85);
+    col += uSunColor * smoothstep(r0, r1, d) * mix(1.4, 5.0, uDayMix) * (1.0 - cover);
 
     col = mix(col, uFogColor, uHaze);
     gl_FragColor = vec4(col, 1.0);
@@ -705,13 +795,25 @@ const SKY_FRAG = /* glsl */`
 const STAR_VERT = /* glsl */`
   uniform float uSize;
   uniform float uOpacity;
+  attribute float aBright;   // 1 the brightest … 0
   varying float vAlpha;
+  varying float vWarm;
   ${CLOUD_GLSL}
   void main() {
-    // Stars sit behind the clouds: fade each one by the cover in its direction.
-    vAlpha = uOpacity * (1.0 - clouds(normalize(position)).x);
+    vec3 dir = normalize(position);
+    // Stars sit behind the clouds, and near the horizon behind more air.
+    vec2 along = dir.xz / max(dir.y, 0.02) * CLOUD_BASE / CLOUD_TILE, at = along + cloudDrift();
+    float heap = 0.0;
+    if (uCloud > 0.0) {
+      // Behind a heap's base, or its side half-way up.
+      float billow = textureLod(uClouds, at * 5.0, 1.0).g, half_ = 0.5 * min(1.0, 0.12 + 2.6 * dir.y);
+      heap = max(heapFrom(textureLod(uClouds, at, 1.0), billow), heapFrom(textureLod(uClouds, at + along * half_, 1.0), billow) - half_);
+      heap = smoothstep(0.0, 0.2, heap);
+    }
+    vAlpha = uOpacity * (1.0 - heap) * (0.22 + 0.78 * aBright) * mix(0.55, 1.0, smoothstep(0.0, 0.35, dir.y));
+    vWarm = fract(aBright * 37.0 + position.x * 0.013);
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    gl_PointSize = uSize;
+    gl_PointSize = uSize * (0.75 + 0.9 * aBright);
   }
 `;
 
@@ -719,8 +821,11 @@ const STAR_FRAG = /* glsl */`
   precision mediump float;
   uniform vec3 uColor;
   varying float vAlpha;
+  varying float vWarm;
   void main() {
-    gl_FragColor = vec4(uColor, vAlpha);
+    // A round point with a soft edge, bluish or yellowish as stars are.
+    float a = 1.0 - smoothstep(0.35, 1.0, length(gl_PointCoord * 2.0 - 1.0));
+    gl_FragColor = vec4(uColor * mix(vec3(0.86, 0.94, 1.0), vec3(1.0, 0.92, 0.80), vWarm * vWarm), vAlpha * a);
     #include <colorspace_fragment>
   }
 `;
@@ -731,6 +836,137 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const smoothstep01 = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const lerp = (a, b, t) => a + (b - a) * t;
 const norm360 = (deg) => ((deg % 360) + 360) % 360;
+
+/** Texels along the ripple tile's side. */
+const RIPPLE_SIZE = 256;
+
+/**
+ * A tile of small waves for the water's shader, RGBA: R, G the slopes along and across the wind (0.5 = level),
+ * B the froth's grain, drawn out along the wind, A the gusts' patches. Every wave has a whole number of
+ * crests along each side, so the tile repeats without a seam. The same tile every time.
+ */
+export function makeRipples(size = RIPPLE_SIZE) {
+  let seed = 0x5ea;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const cosine = new Float32Array(size);
+  for (let i = 0; i < size; i++) cosine[i] = Math.cos(2 * Math.PI * i / size);
+  const turn = (i) => ((i % size) + size) % size;
+  const quarter = size / 4, n = size * size;
+  const data = new Uint8Array(n * 4);
+  /**
+   * One or two channels from every wave of up to `top` crests a side: `power(k, along)` is a wave's strength by
+   * its crests a side and the cosine of its angle to the wind, `share` what each channel takes of it. A row's
+   * waves are first added up by their crests along the row, so each texel sums `top` terms, not every wave.
+   */
+  const lay = (channels, top, power, share) => {
+    const waves = [];
+    for (let kx = 0; kx <= top; kx++) {
+      for (let ky = kx ? -top : 1; ky <= top; ky++) {
+        const k = Math.hypot(kx, ky), a = k <= top ? power(k, kx / k, kx, ky) * (0.4 + 1.2 * rnd()) : 0;
+        if (a > 1e-4) waves.push({ kx, ky, phase: Math.floor(rnd() * size), a: share.map((s) => a * s(kx / k, ky / k)) });
+      }
+    }
+    channels.forEach((channel, c) => {
+      const field = new Float32Array(n), re = new Float32Array(top + 1), im = new Float32Array(top + 1);
+      let sum = 0;
+      for (let y = 0; y < size; y++) {
+        re.fill(0); im.fill(0);
+        for (const w of waves) {
+          const p = turn(w.ky * y + w.phase);
+          re[w.kx] += w.a[c] * cosine[p]; im[w.kx] += w.a[c] * cosine[turn(p - quarter)];
+        }
+        for (let kx = 0; kx <= top; kx++) {
+          const p = re[kx], q = im[kx];
+          if (!p && !q) continue;
+          for (let x = 0, i = y * size, u = 0; x < size; x++, i++) {
+            field[i] += p * cosine[u] - q * cosine[u >= quarter ? u - quarter : u - quarter + size];
+            u += kx; if (u >= size) u -= size;
+          }
+        }
+      }
+      for (let i = 0; i < n; i++) sum += field[i] * field[i];
+      // Three standard deviations to the full range: the slopes' own scale is the shader's.
+      const scale = 127.5 / (3 * Math.sqrt(sum / n));
+      for (let i = 0; i < n; i++) data[i * 4 + channel] = Math.max(0, Math.min(255, Math.round(127.5 + field[i] * scale)));
+    });
+  };
+  // Every octave of the ripples as steep as the next, as in a wind sea, most of them running near the wind.
+  lay([0, 1], 34, (k, along) => (k < 3 ? 0 : along ** 1.5 / k * Math.exp(-((k / 24) ** 4))), [(x) => x, (x, y) => y]);
+  lay([2], 36, (k, along, kx, ky) => { const m = Math.hypot(kx * 2.4, ky); return m < 5 || m > 34 ? 0 : 1 / Math.sqrt(m); }, [() => 1]);
+  lay([3], 6, (k) => 1 / k, [() => 1]);
+  return data;
+}
+
+/** The tile's level at which the heaps begin, by the amount of cloud: a tenth of the sky at 0.2, a quarter at 0.45, all but gaps at 1. */
+const HEAP_LEVEL = [[0, 1.2], [0.2, 0.86], [0.45, 0.72], [0.8, 0.53], [0.9, 0.43], [1, 0.24]];
+export function heapLevel(cloud) {
+  const i = Math.max(1, HEAP_LEVEL.findIndex(([c]) => c >= cloud)), [c0, a] = HEAP_LEVEL[i - 1], [c1, b] = HEAP_LEVEL[i];
+  return lerp(a, b, (cloud - c0) / (c1 - c0));
+}
+
+/** Texels along the cloud tile's side. */
+const CLOUD_SIZE = 256;
+
+/**
+ * A tile of cloud for the sky's shader, RGBA: R how high the heaps stand, G the billows on them, B ice cloud drawn
+ * out along the wind, A where the weather gathers. It repeats without a seam. The same tile every time.
+ */
+export function makeClouds(size = CLOUD_SIZE) {
+  let seed = 0xc10d;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const n = size * size, data = new Uint8Array(n * 4);
+  /** Adds `gain` × smooth noise of cx by cy cells to `field`. */
+  const smooth = (field, cx, cy, gain) => {
+    const grid = Float32Array.from({ length: cx * cy }, rnd);
+    for (let y = 0, i = 0; y < size; y++) {
+      const v = y * cy / size, y0 = Math.floor(v), fy = v - y0, wy = fy * fy * (3 - 2 * fy), a = y0 * cx, b = ((y0 + 1) % cy) * cx;
+      for (let x = 0; x < size; x++, i++) {
+        const u = x * cx / size, x0 = Math.floor(u), fx = u - x0, wx = fx * fx * (3 - 2 * fx), x1 = (x0 + 1) % cx;
+        const p = grid[a + x0] + (grid[a + x1] - grid[a + x0]) * wx, q = grid[b + x0] + (grid[b + x1] - grid[b + x0]) * wx;
+        field[i] += gain * (p + (q - p) * wy);
+      }
+    }
+  };
+  /** Adds `gain` × round heads, one to each of c by c cells: 1 at a head's middle, 0 between them. */
+  const heads = (field, c, gain) => {
+    const px = Float32Array.from({ length: c * c }, rnd), py = Float32Array.from({ length: c * c }, rnd);
+    for (let y = 0, i = 0; y < size; y++) {
+      const v = y * c / size, y0 = Math.floor(v);
+      for (let x = 0; x < size; x++, i++) {
+        const u = x * c / size, x0 = Math.floor(u);
+        let near = 9;
+        for (let j = -1; j < 2; j++) {
+          const row = ((y0 + j + c) % c) * c;
+          for (let k = -1; k < 2; k++) {
+            const cell = row + (x0 + k + c) % c, dx = x0 + k + px[cell] - u, dy = y0 + j + py[cell] - v, dd = dx * dx + dy * dy;
+            if (dd < near) near = dd;
+          }
+        }
+        field[i] += gain * Math.max(0, 1 - near);
+      }
+    }
+  };
+  /** Stretches `field` over the channel's whole range. */
+  const store = (field, channel) => {
+    let lo = Infinity, hi = -Infinity;
+    for (const v of field) { if (v < lo) lo = v; if (v > hi) hi = v; }
+    for (let i = 0; i < n; i++) data[i * 4 + channel] = Math.round((field[i] - lo) / (hi - lo) * 255);
+  };
+  const heap = new Float32Array(n);
+  smooth(heap, 7, 7, 0.8); smooth(heap, 15, 15, 0.5);
+  heads(heap, 11, 0.36); heads(heap, 25, 0.22); heads(heap, 57, 0.12); smooth(heap, 40, 40, 0.14);
+  store(heap, 0);
+  const billow = new Float32Array(n);
+  smooth(billow, 5, 5, 0.55); smooth(billow, 11, 11, 0.4); heads(billow, 9, 0.32); heads(billow, 23, 0.26); heads(billow, 51, 0.18); smooth(billow, 60, 60, 0.12);
+  store(billow, 1);
+  const ice = new Float32Array(n);
+  smooth(ice, 3, 7, 0.5); smooth(ice, 7, 17, 0.42); smooth(ice, 15, 38, 0.32); smooth(ice, 34, 80, 0.22);
+  store(ice, 2);
+  const weather = new Float32Array(n);
+  smooth(weather, 3, 3, 1); smooth(weather, 6, 6, 0.5);
+  store(weather, 3);
+  return data;
+}
 
 /* ── Entry point ───────────────────────────────────────────────────────── */
 
@@ -786,6 +1022,12 @@ export async function initScene(ctx) {
   scene.add(hemi);
 
   /* ── Sky dome ── */
+  const cloudTile = new THREE.DataTexture(makeClouds(CLOUD_SIZE), CLOUD_SIZE, CLOUD_SIZE, THREE.RGBAFormat);
+  cloudTile.wrapS = cloudTile.wrapT = THREE.RepeatWrapping;
+  cloudTile.magFilter = THREE.LinearFilter;
+  cloudTile.minFilter = THREE.LinearMipmapLinearFilter;
+  cloudTile.generateMipmaps = true;
+  cloudTile.needsUpdate = true;
   const skyUniforms = {
     uZenith: { value: new THREE.Color(PALETTE.night.zenith) },
     uHorizon: { value: new THREE.Color(PALETTE.night.horizon) },
@@ -796,7 +1038,9 @@ export async function initScene(ctx) {
     uTime: { value: 0 },
     uCloud: { value: 0 },
     uHaze: { value: 0 },
-    uOctaves: { value: lite ? 3 : 5 }
+    uClouds: { value: cloudTile },
+    uHeaps: { value: new THREE.Vector2(2, 1) },
+    uFull: { value: lite ? 0 : 1 }
   };
   const skyGeo = new THREE.SphereGeometry(2600, 24, 16);
   const skyMat = new THREE.ShaderMaterial({
@@ -808,6 +1052,7 @@ export async function initScene(ctx) {
     fog: false
   });
   const sky = new THREE.Mesh(skyGeo, skyMat);
+  sky.renderOrder = ORDER.sky;
   scene.add(sky);
 
   /* ── Stars ── */
@@ -824,9 +1069,11 @@ export async function initScene(ctx) {
   }
   const starGeo = new THREE.BufferGeometry();
   starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+  // The brightest first, and ever more of them the fainter they are.
+  starGeo.setAttribute('aBright', new THREE.BufferAttribute(Float32Array.from({ length: STAR_COUNT }, (_, i) => Math.min(1, ((i + 1) / 40) ** -0.6)), 1));
   const starUniforms = {
-    uTime: skyUniforms.uTime, uCloud: skyUniforms.uCloud, uOctaves: skyUniforms.uOctaves,
-    uSize: { value: 2.3 * renderer.getPixelRatio() },
+    uTime: skyUniforms.uTime, uCloud: skyUniforms.uCloud, uClouds: skyUniforms.uClouds, uHeaps: skyUniforms.uHeaps,
+    uSize: { value: 2.6 * renderer.getPixelRatio() },
     uOpacity: { value: 1 },
     uColor: { value: new THREE.Color(0xdfe9ff) }
   };
@@ -869,12 +1116,24 @@ export async function initScene(ctx) {
     uWaterLite: { value: lite ? 1 : 0 },
     uShipA: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) },
     uShipB: { value: Array.from({ length: 8 }, () => new THREE.Vector4()) },
-    uShipCount: { value: 0 }
+    uShipCount: { value: 0 },
+    uZenith: skyUniforms.uZenith,
+    uCloud: skyUniforms.uCloud, uClouds: skyUniforms.uClouds, uHeaps: skyUniforms.uHeaps,
+    uHaze: skyUniforms.uHaze,
+    uRipple: { value: null }
   };
   // A 1×1 "deep everywhere" stand-in until a world supplies its seabed.
   const noSeabed = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
   noSeabed.needsUpdate = true;
   waterUniforms.uSeabed.value = noSeabed;
+  const ripples = new THREE.DataTexture(makeRipples(RIPPLE_SIZE), RIPPLE_SIZE, RIPPLE_SIZE, THREE.RGBAFormat);
+  ripples.wrapS = ripples.wrapT = THREE.RepeatWrapping;
+  ripples.magFilter = THREE.LinearFilter;
+  ripples.minFilter = THREE.LinearMipmapLinearFilter;
+  ripples.generateMipmaps = true;
+  ripples.anisotropy = Math.min(lite ? 1 : 2, renderer.capabilities.getMaxAnisotropy());
+  ripples.needsUpdate = true;
+  waterUniforms.uRipple.value = ripples;
 
   let waterGeo = makeWaterGeometry(THREE, lite ? SEA_SEGMENTS.lite : SEA_SEGMENTS.full);
   const waterMat = new THREE.ShaderMaterial({
@@ -884,12 +1143,14 @@ export async function initScene(ctx) {
     fog: false
   });
   const water = new THREE.Mesh(waterGeo, waterMat);
+  water.renderOrder = ORDER.water;
   scene.add(water);
 
   /* Flat water from the grid's edge to the horizon, with a square hole that
      the grid fills exactly. Both move together, snapped to whole grid cells. */
   const farWater = new THREE.Mesh(makeFarWaterGeometry(THREE), waterMat);
   farWater.frustumCulled = false;
+  farWater.renderOrder = ORDER.water;
   scene.add(farWater);
   let seaCell = SEA_SIZE / (lite ? SEA_SEGMENTS.lite : SEA_SEGMENTS.full);
 
@@ -932,7 +1193,13 @@ export async function initScene(ctx) {
     sun: new THREE.Color(PALETTE.day.sun),
     shallow: new THREE.Color(PALETTE.day.shallow)
   };
+  const cGrey = new THREE.Color(0x9fabb4);
   let haze = 0;
+
+  // Under an overcast the day is duller: greyer air, less sun and no glitter, the light from all round.
+  let dull = 0;
+  /** Greys a colour of the air by day as the clouds close over, for a view that sets its own. */
+  function overcast(color) { return color.lerp(cGrey, dull * dayMix * 0.6); }
 
   function applyDayMix(t) {
     skyUniforms.uZenith.value.copy(cNight.zenith).lerp(cDay.zenith, t);
@@ -950,10 +1217,15 @@ export async function initScene(ctx) {
     waterUniforms.uDayMix.value = t;
 
     scene.fog.color.copy(cNight.fog).lerp(cDay.fog, t);
+
+    overcast(skyUniforms.uFogColor.value); overcast(waterUniforms.uFogColor.value);
+    overcast(skyUniforms.uHorizon.value); overcast(waterUniforms.uHorizon.value); overcast(scene.fog.color);
+    skyUniforms.uSunColor.value.multiplyScalar(1 - dull * 0.7);
+    waterUniforms.uSunColor.value.multiplyScalar(1 - dull * 0.7);
     renderer.setClearColor(scene.fog.color, 1);
 
-    sun.intensity = lerp(PALETTE.night.sunIntensity, PALETTE.day.sunIntensity, t);
-    hemi.intensity = lerp(PALETTE.night.ambient, PALETTE.day.ambient, t);
+    sun.intensity = lerp(PALETTE.night.sunIntensity, PALETTE.day.sunIntensity, t) * (1 - dull * 0.6);
+    hemi.intensity = lerp(PALETTE.night.ambient, PALETTE.day.ambient, t) * (1 + dull * 0.25);
     // Stars are lost in haze long before the horizon is, and gone in fog.
     starUniforms.uOpacity.value = (1 - t) * (1 - smoothstep01(0.05, 0.6, haze));
     stars.visible = starUniforms.uOpacity.value > 0.02;
@@ -1195,7 +1467,14 @@ export async function initScene(ctx) {
   }
 
   /** Cloud cover for the sky dome, 0 … 1. */
-  function setClouds(c) { skyUniforms.uCloud.value = clamp(c, 0, 1); }
+  function setClouds(c) {
+    const cloud = clamp(c, 0, 1);
+    if (cloud === skyUniforms.uCloud.value) return;
+    skyUniforms.uCloud.value = cloud;
+    dull = smoothstep01(0.55, 1, cloud);
+    skyUniforms.uHeaps.value.set(heapLevel(cloud), lerp(2.7, 1.5, cloud));
+    applyDayMix(dayMix);
+  }
 
   /**
    * Depth under the sea for shoal colour and surf: an R8 texture of
@@ -1225,7 +1504,7 @@ export async function initScene(ctx) {
   function setPerf(mode) {
     const isLite = mode === 'lite';
     renderer.setPixelRatio(isLite ? 1 : Math.min(devicePixelRatio, 2));
-    skyUniforms.uOctaves.value = isLite ? 3 : 5;
+    skyUniforms.uFull.value = isLite ? 0 : 1;
     waterUniforms.uWaterLite.value = isLite ? 1 : 0;
     if (isLite && waterUniforms.uShipCount.value > 3) waterUniforms.uShipCount.value = 3;
     starUniforms.uSize.value = 2.3 * renderer.getPixelRatio();
@@ -1268,6 +1547,8 @@ export async function initScene(ctx) {
     });
 
     noSeabed.dispose();
+    ripples.dispose();
+    cloudTile.dispose();
     renderer.dispose();
     renderer.forceContextLoss?.();
     renderer.domElement.remove();
@@ -1278,7 +1559,9 @@ export async function initScene(ctx) {
     THREE, renderer, scene, camera, controls,
     vesselAnchor, targetAnchor,
     onFrame, resetCamera, lookFromBearing, frameArea, getBearing, getRange,
-    setDaylight, setPerf, setControlsDriven, setRangeProfile, setFog, setSeaState, setHaze, setClouds, setSeabed, setWaterLamps, setWaterShips, dispose,
+    setDaylight, setPerf, setControlsDriven, setRangeProfile, setFog, setSeaState, setHaze, setClouds, setSeabed, setWaterLamps, setWaterShips, overcast, dispose,
+    /** What CLOUD_SHADE_GLSL asks for, for whatever else lies in the clouds' shade. */
+    clouds: { uTime: skyUniforms.uTime, uCloud: skyUniforms.uCloud, uClouds: skyUniforms.uClouds, uHeaps: skyUniforms.uHeaps },
     get haze() { return haze; },
     get waterLamps() { return waterUniforms.uLampCount.value; },
     get waterShips() { return waterUniforms.uShipCount.value; },

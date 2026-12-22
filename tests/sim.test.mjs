@@ -574,6 +574,33 @@ test('a helmed vessel: the traffic gives way to her by the rules, as to own ship
   assert.ok(Math.min(...closest) > 400, `give-way vessels passed the helmed vessel at ${Math.round(Math.min(...closest))} m`);
 });
 
+test('a ferry on her timetable stays on her crossing, however far off or past; other traffic is retired', () => {
+  const scenario = SCENARIOS.strait;
+  const spec = makeShipSpec('container', mulberry32(3), { L: 220 });
+  const own = createOwnShip(spec, scenario.start(spec));
+  const traffic = createTraffic(scenario, { seed: 3, density: 'heavy', own });
+  const ferries = traffic.ships.filter((s) => s.scheduled);
+  assert.equal(ferries.length, scenario.ferryCrossings.length);
+  assert.ok(ferries.every((s) => s.ferry && s.loop === 'pingpong'));
+  const crossed = new Map(ferries.map((s) => [s.id, new Set()]));
+  // Own ship 40 km off, then back where she was.
+  const home = own.n, others = traffic.ships.filter((s) => s.mode === 'route' && !s.scheduled).map((s) => s.id);
+  own.n -= 40000;
+  traffic.step(0.5, own);
+  assert.ok(others.length > 5 && others.every((id) => !traffic.byId(id)), 'the rest of the traffic is done with her');
+  for (let t = 0; t < 1800; t += 0.5) {
+    traffic.step(0.5, own);
+    for (const s of ferries) if (s.speed > 1) crossed.get(s.id).add(Math.sign(Math.sin(s.heading * Math.PI / 180)));
+  }
+  for (const s of ferries) {
+    assert.equal(traffic.byId(s.id), s, `${s.spec.name} is still there`);
+    assert.equal(crossed.get(s.id).size, 2, `${s.spec.name} went over and back`);
+  }
+  own.n = home;
+  traffic.step(0.5, own);
+  assert.ok(ferries.every((s) => traffic.ships.includes(s)));
+});
+
 test('a helmed vessel keeps the traffic around her; removed, she is gone and it carries on', () => {
   const scenario = SCENARIOS.open;
   const spec = makeShipSpec('container', mulberry32(3), { L: 220 });

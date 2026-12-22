@@ -69,10 +69,74 @@ function terrainColour(e, n, h, slope, urban) {
   return c;
 }
 
+/** Cells of the coarse grid laid finer inland of the shore's own and out to sea of it. */
+const SHORE_CELLS = 2;
+
+/**
+ * The grid's cells near a shore, each as (split + 1)² heights at `split` times the grid's fineness; the shore is
+ * looked for at that fineness, so an inlet or an islet narrower than a cell is found too. Where a finer cell
+ * meets a coarse one, its edge runs straight between the corners the two share.
+ * @returns {{split:number, side:number, at:Int32Array, heights:Float32Array}|null} `at` is a cell's first height, or -1
+ */
+function shoreGrid(heightAt, es, ns, heights, split, apron) {
+  const nx = es.length, nz = ns.length, cx = nx - 1, cz = nz - 1, side = split + 1;
+  const along = (list, i, a) => (a === split ? list[i + 1] : list[i] + ((list[i + 1] - list[i]) * a) / split);
+  const shore = [];
+  // A row of the fine grid at a time, for the lowest and the highest of each cell.
+  const low = new Float32Array(cx).fill(Infinity), high = new Float32Array(cx).fill(-Infinity);
+  for (let j = apron; j < cz - apron; j++) {
+    low.fill(Infinity); high.fill(-Infinity);
+    for (let b = 0; b <= split; b++) {
+      const n = along(ns, j, b);
+      for (let i = apron; i < cx - apron; i++) {
+        for (let a = 0; a < side; a++) {
+          const h = heightAt(along(es, i, a), n);
+          if (h < low[i]) low[i] = h;
+          if (h > high[i]) high[i] = h;
+        }
+      }
+    }
+    for (let i = apron; i < cx - apron; i++) if (low[i] <= 0 && high[i] > 0) shore.push(i, j);
+  }
+  if (!shore.length) return null;
+  const at = new Int32Array(cx * cz).fill(-1);
+  let count = 0;
+  for (let s = 0; s < shore.length; s += 2) {
+    for (let j = Math.max(apron, shore[s + 1] - SHORE_CELLS); j <= Math.min(cz - apron - 1, shore[s + 1] + SHORE_CELLS); j++) {
+      for (let i = Math.max(apron, shore[s] - SHORE_CELLS); i <= Math.min(cx - apron - 1, shore[s] + SHORE_CELLS); i++) {
+        if (at[j * cx + i] < 0) at[j * cx + i] = side * side * count++;
+      }
+    }
+  }
+  const fine = new Float32Array(side * side * count);
+  const isFine = (i, j) => i >= 0 && j >= 0 && i < cx && j < cz && at[j * cx + i] >= 0;
+  for (let j = 0; j < cz; j++) {
+    for (let i = 0; i < cx; i++) {
+      const o = at[j * cx + i];
+      if (o < 0) continue;
+      const west = isFine(i - 1, j), east = isFine(i + 1, j), south = isFine(i, j - 1), north = isFine(i, j + 1);
+      const a0 = heights[j * nx + i], b0 = heights[j * nx + i + 1], c0 = heights[(j + 1) * nx + i], d0 = heights[(j + 1) * nx + i + 1];
+      for (let b = 0; b < side; b++) {
+        for (let a = 0; a < side; a++) {
+          const u = a / split, v = b / split;
+          fine[o + b * side + a] = a === 0 && !west ? a0 + (c0 - a0) * v
+            : a === split && !east ? b0 + (d0 - b0) * v
+              : b === 0 && !south ? a0 + (b0 - a0) * u
+                : b === split && !north ? c0 + (d0 - c0) * u
+                  : heightAt(along(es, i, a), along(ns, j, b));
+        }
+      }
+      fine[o] = a0; fine[o + split] = b0; fine[o + split * side] = c0; fine[o + side * side - 1] = d0;
+    }
+  }
+  return { split, side, at, heights: fine };
+}
+
 /**
  * Height-field mesh over the scenario's terrain box. Large boxes get an
  * apron of coarse cells out to the horizon so the land never ends in a
  * visible edge. Cells entirely below −5 m are skipped: the sea hides them.
+ * With `terrain.fine`, metres, the cells near a shore are laid that much finer.
  */
 function buildTerrain(THREE, scenario, { lite, urbanAt }) {
   const T = scenario.terrain;
@@ -80,7 +144,8 @@ function buildTerrain(THREE, scenario, { lite, urbanAt }) {
   const step = T.step * (lite ? 1.5 : 1);
   const es = axis(T.e0, T.e1, step);
   const ns = axis(T.n0, T.n1, step);
-  if (T.e1 - T.e0 > 6000) {
+  const apron = T.e1 - T.e0 > 6000 ? 2 : 0;
+  if (apron) {
     es.unshift(T.e0 - 18000, T.e0 - 6000);
     es.push(T.e1 + 6000, T.e1 + 18000);
     ns.unshift(T.n0 - 18000, T.n0 - 6000);
@@ -90,8 +155,16 @@ function buildTerrain(THREE, scenario, { lite, urbanAt }) {
   const heights = new Float32Array(nx * nz);
   for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) heights[j * nx + i] = scenario.heightAt(es[i], ns[j]);
 
-  const pos = new Float32Array(nx * nz * 3);
-  const col = new Float32Array(nx * nz * 3);
+  const split = T.fine && !lite ? clamp(Math.round(step / T.fine), 1, 6) : 1;
+  const shore = split > 1 ? shoreGrid((e, n) => scenario.heightAt(e, n), es, ns, heights, split, apron) : null;
+
+  const pos = [], col = [];
+  const vertex = (e, n, h, slope) => {
+    pos.push(X(e), h, n);
+    // Palette is sRGB; vertex colours are linear.
+    for (const v of terrainColour(e, n, h, slope, urbanAt(e, n))) col.push(v ** 2.2);
+    return pos.length / 3 - 1;
+  };
   for (let j = 0; j < nz; j++) {
     for (let i = 0; i < nx; i++) {
       const k = j * nx + i;
@@ -100,44 +173,93 @@ function buildTerrain(THREE, scenario, { lite, urbanAt }) {
       const hz = heights[Math.min(nz - 1, j + 1) * nx + i] - heights[Math.max(0, j - 1) * nx + i];
       const run = Math.max(1, (es[Math.min(nx - 1, i + 1)] - es[Math.max(0, i - 1)] + ns[Math.min(nz - 1, j + 1)] - ns[Math.max(0, j - 1)]) / 2);
       const slope = Math.hypot(hx, hz) / run;
-      pos[k * 3] = X(es[i]); pos[k * 3 + 1] = h; pos[k * 3 + 2] = ns[j];
-      // Palette is sRGB; vertex colours are linear.
-      const c = terrainColour(es[i], ns[j], h, slope, urbanAt(es[i], ns[j]));
-      col[k * 3] = c[0] ** 2.2; col[k * 3 + 1] = c[1] ** 2.2; col[k * 3 + 2] = c[2] ** 2.2;
+      vertex(es[i], ns[j], h, slope);
     }
   }
   const index = [];
+  // The finer cells' own vertices, by their place in the grid at that fineness; neighbours share an edge's.
+  const known = new Map();
+  const finer = (i, j, a, b) => {
+    if (a % split === 0 && b % split === 0) return (j + b / split) * nx + i + a / split;
+    const key = (j * split + b) * (nx * split) + i * split + a;
+    let v = known.get(key);
+    if (v === undefined) {
+      const { at, side, heights: H } = shore;
+      const o = at[j * (nx - 1) + i], h = (u, w) => H[o + clamp(w, 0, split) * side + clamp(u, 0, split)];
+      const de = (es[i + 1] - es[i]) / split, dn = (ns[j + 1] - ns[j]) / split;
+      const slope = Math.hypot((h(a + 1, b) - h(a - 1, b)) / (a % split ? 2 * de : de), (h(a, b + 1) - h(a, b - 1)) / (b % split ? 2 * dn : dn));
+      v = vertex(a === split ? es[i + 1] : es[i] + de * a, b === split ? ns[j + 1] : ns[j] + dn * b, h(a, b), slope);
+      known.set(key, v);
+    }
+    return v;
+  };
+  const isFine = (i, j) => shore !== null && i >= 0 && j >= 0 && i < nx - 1 && j < nz - 1 && shore.at[j * (nx - 1) + i] >= 0;
+  const rim = [];
   for (let j = 0; j < nz - 1; j++) {
     for (let i = 0; i < nx - 1; i++) {
       const a = j * nx + i, b = a + 1, c = a + nx, d = c + 1;
-      if (Math.max(heights[a], heights[b], heights[c], heights[d]) < -5) continue;
       // x = −e mirrors the grid, so (a, b, c) is counter-clockwise from above.
-      index.push(a, b, c, b, d, c);
+      if (isFine(i, j)) {
+        const o = shore.at[j * (nx - 1) + i], H = shore.heights, side = shore.side;
+        for (let v = 0; v < split; v++) {
+          for (let u = 0; u < split; u++) {
+            const q = o + v * side + u;
+            if (Math.max(H[q], H[q + 1], H[q + side], H[q + side + 1]) < -5) continue;
+            const p0 = finer(i, j, u, v), p1 = finer(i, j, u + 1, v), p2 = finer(i, j, u, v + 1), p3 = finer(i, j, u + 1, v + 1);
+            index.push(p0, p1, p2, p1, p3, p2);
+          }
+        }
+        continue;
+      }
+      if (Math.max(heights[a], heights[b], heights[c], heights[d]) < -5) continue;
+      const south = isFine(i, j - 1), east = isFine(i + 1, j), north = isFine(i, j + 1), west = isFine(i - 1, j);
+      if (!south && !east && !north && !west) { index.push(a, b, c, b, d, c); continue; }
+      // Beside a finer cell: the same two planes as a fan round the middle of their shared side, with that
+      // cell's vertices on the edge, so no crack opens between the two.
+      rim.length = 0;
+      rim.push(a);
+      if (south) for (let u = 1; u < split; u++) rim.push(finer(i, j - 1, u, split));
+      rim.push(b);
+      if (east) for (let v = 1; v < split; v++) rim.push(finer(i + 1, j, 0, v));
+      rim.push(d);
+      if (north) for (let u = split - 1; u > 0; u--) rim.push(finer(i, j + 1, u, 0));
+      rim.push(c);
+      if (west) for (let v = split - 1; v > 0; v--) rim.push(finer(i - 1, j, split, v));
+      const mid = vertex((es[i] + es[i + 1]) / 2, (ns[j] + ns[j + 1]) / 2, (heights[b] + heights[c]) / 2,
+        Math.hypot(heights[b] - heights[a], heights[c] - heights[a]) / (es[i + 1] - es[i]));
+      for (let r = 0; r < rim.length; r++) index.push(mid, rim[r], rim[(r + 1) % rim.length]);
     }
   }
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
   geo.setIndex(index);
   geo.computeVertexNormals();
   geo.computeBoundingSphere();
   const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96, metalness: 0 });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = 'terrain';
+  mesh.renderOrder = 2; // after the sea, which covers the bed, and before the sky (scene.js, ORDER)
 
-  /** Bilinear sample of the cached grid; deep water outside it. */
+  /** Bilinear sample of the cached grid, the finer one near a shore; deep water outside it. */
   function groundAt(e, n) {
     if (e < es[0] || e > es[nx - 1] || n < ns[0] || n > ns[nz - 1]) return -40;
     const i = cell(es, e), j = cell(ns, n);
     const fx = (e - es[i]) / (es[i + 1] - es[i]);
     const fz = (n - ns[j]) / (ns[j + 1] - ns[j]);
+    const o = shore ? shore.at[j * (nx - 1) + i] : -1;
+    if (o >= 0) {
+      const u = Math.min(split - 1, Math.floor(fx * split)), v = Math.min(split - 1, Math.floor(fz * split));
+      const x = fx * split - u, z = fz * split - v, H = shore.heights, q = o + v * shore.side + u, r = q + shore.side;
+      return (H[q] * (1 - x) + H[q + 1] * x) * (1 - z) + (H[r] * (1 - x) + H[r + 1] * x) * z;
+    }
     const h00 = heights[j * nx + i], h10 = heights[j * nx + i + 1];
     const h01 = heights[(j + 1) * nx + i], h11 = heights[(j + 1) * nx + i + 1];
     return (h00 * (1 - fx) + h10 * fx) * (1 - fz) + (h01 * (1 - fx) + h11 * fx) * fz;
   }
 
   const depthAt = scenario.seabedAt ? (e, n) => scenario.seabedAt(e, n) : groundAt;
-  const seabed = seabedTexture(THREE, T, depthAt, lite ? 128 : 256);
+  const seabed = seabedTexture(THREE, T, depthAt, lite ? 128 : T.fine ? 512 : 256);
   return {
     mesh, groundAt, seabed,
     dispose() { geo.dispose(); mat.dispose(); seabed.texture.dispose(); }
