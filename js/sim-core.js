@@ -1408,6 +1408,8 @@ const TURN_RADIUS_L = 1.9;
  * full rate of turn (the own-ship model's race at slow ahead: half of 0.38).
  */
 const KICK_FLOW = 0.2;
+// A ferry at her terminal (this simulation's guide): how hard she comes off her way, m/s², and her speed alongside.
+const FERRY_BRAKE = 0.15, FERRY_CRAWL_KN = 2;
 /** A course change bigger than this (°) is one she kicks ahead for; she stops kicking within KICK_DONE of it. */
 const KICK_DEG = 5, KICK_DONE = 1;
 
@@ -1586,8 +1588,22 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
     return norm360(brg + s.avoid.side * half);
   }
 
+  /** A ferry stopped at her terminal swings on the spot for the crossing back. True once her bow is on it. */
+  function swing(s, dt) {
+    const [e, n] = s.route[s.wp];
+    const off = angleDelta(s.heading, trueBearingTo(s, { e, n }));
+    s.heading = norm360(s.heading + clamp(off, -s.rotMax * dt, s.rotMax * dt));
+    return Math.abs(off) < 5;
+  }
+
   function follow(s, dt) {
-    if (s.waitUntil > time) { s.speed = Math.max(0, s.speed - 0.15 * dt); return; }
+    if (s.waitUntil > time) {
+      s.speed = Math.max(0, s.speed - FERRY_BRAKE * dt);
+      if (s.ferry && s.speed === 0) swing(s, dt);
+      return;
+    }
+    // A ferry leaves her terminal with her bow on the crossing, not in a wide turn under way.
+    if (s.ferry && !s.committed && s.speed === 0 && !swing(s, dt)) return;
     if (s.ferry && !s.committed) {
       if (!gapToCross(s)) { s.waitUntil = time + 15; return; }
       s.committed = true;
@@ -1667,7 +1683,14 @@ export function createTraffic(scenario, { seed = 1, density = 'moderate', own, d
     if (avoiding && s.avoid.slow !== undefined) want *= s.avoid.slow;
     if (s.berth && s.wp === r.length - 1) want = Math.min(want, Math.max(0.5, dist / 150));
     const accel = 0.02 + 2 / s.spec.L;
-    s.speed += clamp(want - s.speed, -accel * 1.6 * dt, accel * dt);
+    let brake = accel * 1.6;
+    if (s.ferry && s.loop === 'pingpong' && s.wp === r.length - 1) {
+      // Off her way in time: she comes to her terminal at a crawl and stops there, not over the shore beyond.
+      const left = Math.max(0, dist - Math.max(70, s.spec.L * 0.7));
+      want = Math.min(want, Math.max(FERRY_CRAWL_KN * KN, Math.sqrt(2 * 0.8 * FERRY_BRAKE * left)));
+      brake = Math.max(brake, FERRY_BRAKE);
+    }
+    s.speed += clamp(want - s.speed, -brake * dt, accel * dt);
     const h = s.heading * RAD;
     s.e += Math.sin(h) * s.speed * dt;
     s.n += Math.cos(h) * s.speed * dt;

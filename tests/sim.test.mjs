@@ -601,6 +601,32 @@ test('a ferry on her timetable stays on her crossing, however far off or past; o
   assert.ok(ferries.every((s) => traffic.ships.includes(s)));
 });
 
+test('a ferry comes to her terminal at a crawl, swings there and leaves with her bow on the crossing', () => {
+  const scenario = SCENARIOS.strait;
+  const spec = makeShipSpec('container', mulberry32(3), { L: 220 });
+  const own = createOwnShip(spec, scenario.start(spec));
+  const traffic = createTraffic(scenario, { seed: 3, density: 'heavy', own });
+  const ferries = traffic.ships.filter((s) => s.scheduled);
+  const last = new Map(ferries.map((s) => [s.id, { route: s.route, committed: s.committed }]));
+  let turns = 0, starts = 0;
+  for (let t = 0; t < 2400; t += 0.5) {
+    traffic.step(0.5, own);
+    for (const s of ferries) {
+      const was = last.get(s.id);
+      if (s.route !== was.route) { turns++; assert.ok(s.speed < 3 * KN, `at her terminal with ${(s.speed / KN).toFixed(1)} kn`); }
+      if (s.committed && !was.committed && turns) {
+        starts++;
+        const [e, n] = s.route[s.wp];
+        const off = Math.abs(((Math.atan2(e - s.e, n - s.n) * 180 / Math.PI - s.heading + 540) % 360) - 180);
+        assert.ok(off < 10, `leaves ${off.toFixed(0)}° off the crossing`);
+      }
+      if (scenario.isLand) assert.ok(!scenario.isLand(s.e, s.n), 'afloat');
+      last.set(s.id, { route: s.route, committed: s.committed });
+    }
+  }
+  assert.ok(turns >= 4 && starts >= 3, `${turns} arrivals, ${starts} departures`);
+});
+
 test('a helmed vessel keeps the traffic around her; removed, she is gone and it carries on', () => {
   const scenario = SCENARIOS.open;
   const spec = makeShipSpec('container', mulberry32(3), { L: 220 });
