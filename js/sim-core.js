@@ -336,6 +336,8 @@ const HANDLING = Object.freeze({
   coaster: { stopL: 6, tacticalL: 3.8, reversal: 10, yawTau: 10, twin: false },
   tug: { stopL: 3, tacticalL: 2.6, reversal: 3, yawTau: 3, twin: true }
 });
+/** Of the other types, those with twin screws as they are built: cruise ships, pilot boats, motor yachts. */
+const TWIN_SCREW = new Set(['cruise', 'pilot', 'motorboat']);
 
 /** Extra hull drag in a turn at full rate: a hard-over turn bleeds speed to about 73 %. */
 const TURN_DRAG = 1.6;
@@ -361,7 +363,7 @@ function crashStopLengths(tau, h, L, V) {
 export function handlingOf(spec) {
   const { L, maxSpeedKn } = spec;
   const base = HANDLING[spec.type] ?? {
-    stopL: clamp(L / 28, 3, 10), tacticalL: 3.8, reversal: clamp(L / 11, 3, 20), yawTau: 3 + L * 0.04, twin: false
+    stopL: clamp(L / 28, 3, 10), tacticalL: 3.8, reversal: clamp(L / 11, 3, 20), yawTau: 3 + L * 0.04, twin: TWIN_SCREW.has(spec.type)
   };
   const h = { ...base, ramp: clamp(25 / L, 0.1, 0.5) };   // engine load change per second (fraction of full)
   const V = Math.max(1, maxSpeedKn) * KN;
