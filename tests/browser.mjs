@@ -261,6 +261,17 @@ try {
   await page.waitForFunction(() => __COLREG__.scene.dayMix < 0.05 && __COLREG__.scene.waterLamps > 0, null, { timeout: 15000 });
   assert.equal(await page.evaluate(() => __COLREG__.scene.haze), 0);
   if (daylight === 'day') await page.click('#btn-daylight');
+  // Dusk, for a view that asks for it: half-way between night and day, its glow on, no stars yet; the sun under, no light of its own.
+  assert.deepEqual(await page.evaluate(async () => {
+    const s = __COLREG__.scene, was = s.dayMix, { THREE } = s, lamp = s.scene.children.find((o) => o.isDirectionalLight);
+    s.setDaylight('dusk', true);
+    const dir = lamp.position.clone().normalize(), up = lamp.intensity, seen = [s.dayMix, s.dusk > 0.9, s.starOpacity];
+    s.setSun(new THREE.Vector3(0.9, -0.05, 0.43).normalize(), 0);
+    seen.push(up > 0.5, lamp.intensity, lamp.position.y < 0);
+    s.setSun(dir, 1);
+    s.setDaylight(was, true);
+    return [...seen, s.dayMix === was];
+  }), [0.5, true, 0, true, 0, true, true]);
   // Imazu drill: the case list, one case's ships, and a score on her debrief row.
   const drillUi = await page.evaluate(() => {
     document.querySelector('[data-voy-scenario="imazu"]').click();
