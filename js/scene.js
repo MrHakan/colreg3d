@@ -1321,6 +1321,7 @@ export async function initScene(ctx) {
   }
 
   /* ── Resize ── */
+  let drawn = false;
   function resize() {
     const w = host.clientWidth;
     const h = host.clientHeight;
@@ -1328,6 +1329,9 @@ export async function initScene(ctx) {
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+    // A new size clears the canvas, and this runs after the frame's own drawing: without
+    // drawing again here the view is black for one frame.
+    if (drawn) renderer.render(scene, camera);
   }
   const ro = new ResizeObserver(resize);
   ro.observe(host);
@@ -1385,6 +1389,7 @@ export async function initScene(ctx) {
     stars.position.copy(camera.position);
 
     renderer.render(scene, camera);
+    drawn = true;
 
     fpsFrames++;
     fpsAccum += dt;
