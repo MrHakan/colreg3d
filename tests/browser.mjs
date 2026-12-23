@@ -309,6 +309,23 @@ try {
   assert.equal(await page.evaluate(() => [__COLREG__.scene.vesselAnchor.visible, document.getElementById('voy-hud').hidden].join()), 'true,true');
   console.log('PASS: simulation session, conning controls, steering gear lag, rule assessment, views, radar, fog alerts and haze, night reflections, persistence');
 
+  // A view that changes size is drawn again in that same frame, not black until the next one.
+  const lit = await page.evaluate(() => new Promise((done) => {
+    const canvas = [...document.querySelectorAll('canvas')].find((c) => c.getContext('webgl2')), host = canvas.parentElement;
+    let calls = 0;
+    const seen = new ResizeObserver(() => {
+      if (!calls++) { requestAnimationFrame(() => { host.style.width = `${host.clientWidth - 40}px`; }); return; }
+      const copy = Object.assign(document.createElement('canvas'), { width: 40, height: 40 }).getContext('2d');
+      copy.drawImage(canvas, 0, 0, 40, 40);
+      seen.disconnect();
+      host.style.width = '';
+      done(copy.getImageData(0, 0, 40, 40).data.filter((v, i) => i % 4 < 3 && v > 8).length);
+    });
+    seen.observe(host);
+  }));
+  assert.ok(lit > 400, `the resized view is blank in its first frame (${lit} lit values)`);
+  console.log('PASS: a resized view has no black frame');
+
   for (const width of [1440, 768, 390]) {
     await page.setViewportSize({ width, height: 844 });
     for (const mode of ['learn', 'quiz', 'simulator', 'voyage']) {
